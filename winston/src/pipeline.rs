@@ -11,11 +11,7 @@ use std::{
 use futures::channel::{mpsc as fmpsc, oneshot};
 use futures::StreamExt;
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
-use whatwg_streams::{
-    CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
-    WritableStreamDefaultWriter,
-};
-use winston_transport::{Transport, TransportSink};
+use winston_transport::{Transport, TransportError};
 
 use crate::{
     logger::TransportHandle,
@@ -43,6 +39,10 @@ pub struct TransportStats {
     /// (policy drops); always 0 for sync `log` and when the `async-log`
     /// feature is off.
     pub cancelled_total: u64,
+    /// `start`, `log`, `flush` or `close` calls on the transport that returned
+    /// an error. The failed entry is not retried, and the transport keeps
+    /// receiving later entries.
+    pub failed_total: u64,
 }
 
 #[derive(Default)]
@@ -50,14 +50,24 @@ pub(crate) struct TransportStatsInner {
     dispatched_total: AtomicU64,
     dropped_total: AtomicU64,
     cancelled_total: AtomicU64,
+    failed_total: AtomicU64,
 }
 
 impl TransportStatsInner {
+    fn record_failure(&self, op: &str, err: &TransportError) {
+        let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
+        // First failure, then every 1000th, so a dead sink does not flood stderr.
+        if n == 1 || n % 1000 == 0 {
+            eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> TransportStats {
         TransportStats {
             dispatched_total: self.dispatched_total.load(Ordering::Relaxed),
             dropped_total: self.dropped_total.load(Ordering::Relaxed),
             cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -217,114 +227,49 @@ pub fn pooled_spawner(n: usize) -> SpawnFn {
 }
 
 
-/// Sink-type-erased view of a `WritableStreamDefaultWriter<FormattedEntry, _>`.
-///
-/// Each transport has a different concrete `Sink` type, so the slot pump
-/// can't store its writer behind a homogeneous interface directly. The
-/// pump needs:
-/// - `enqueue_when_ready` — fire chunks into the stream queue (bounded by
-///   HWM via `ready()`), so multiple writes can pipeline through the sink.
-/// - `flush` — wait until every queued + in-flight chunk has been processed
-///   by the sink, without closing the stream.
-/// - `close` — drive `WritableSink::close` at teardown.
-pub(crate) trait ErasedWriter: Send + Sync {
-    fn enqueue_when_ready<'a>(
-        &'a self,
-        entry: FormattedEntry,
-    ) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>>;
+/// Starts a transport's worker. Captures the typed transport and erases its
+/// type behind a boxed future, so slots of different transports share one type.
+pub type TransportWorkerBuilder = Box<
+    dyn FnOnce(
+            MailboxReceiver<SlotMessage>,
+            oneshot::Sender<()>,
+            Arc<TransportStatsInner>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>
+        + Send,
+>;
 
-    fn flush<'a>(&'a self) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>>;
+/// Default per-transport mailbox capacity — the buffer that bears the slot's
+/// [`OverflowPolicy`]. Used when the transport doesn't override it via
+/// `LoggerTransport::with_queue_capacity`.
+pub const DEFAULT_TRANSPORT_QUEUE_CAPACITY: usize = 1024;
 
-    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>>;
-}
-
-impl<Sink> ErasedWriter for WritableStreamDefaultWriter<FormattedEntry, Sink>
+/// Construct the type-erased worker builder used by `LoggerTransport`.
+pub(crate) fn make_worker_builder<T>(transport: T) -> TransportWorkerBuilder
 where
-    Sink: WritableSink<FormattedEntry> + Send + Sync + 'static,
+    T: Transport,
 {
-    fn enqueue_when_ready<'a>(
-        &'a self,
-        entry: FormattedEntry,
-    ) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>> {
-        Box::pin(WritableStreamDefaultWriter::enqueue_when_ready(self, entry))
-    }
-
-    fn flush<'a>(&'a self) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>> {
-        Box::pin(WritableStreamDefaultWriter::flush(self))
-    }
-
-    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = StreamResult<()>> + Send + 'a>> {
-        Box::pin(WritableStreamDefaultWriter::close(self))
-    }
+    Box::new(move |mailbox_rx, done, stats| {
+        Box::pin(slot_worker(transport, mailbox_rx, done, stats))
+    })
 }
 
-/// One-shot factory the fanout invokes when admitting a transport.
-///
-/// Captures the typed transport. The fanout supplies the `SpawnFn` and the
-/// per-transport queue high-water mark at call time (the latter taken from
-/// the `LoggerTransport`'s `queue_capacity`), spawns the `WritableStream`
-/// pump task, and returns the sink-erased writer.
+/// Message sent from the dispatch path to a slot's worker.
+pub(crate) enum SlotMessage {
+    /// A fully-rendered entry (format applied on the caller at dispatch).
+    Entry(FormattedEntry),
+    /// Barrier: the worker has written every earlier `Entry`, calls the
+    /// transport's `flush`, then acks. Used to implement logger-level flush.
+    Flush(oneshot::Sender<()>),
+    /// The worker calls the transport's `close` and exits.
+    Close,
+}
+
 impl SlotMessage {
     /// Only log entries may be evicted by `DropOldest`; barriers carry an ack
     /// or a teardown that must reach the pump.
     pub(crate) fn is_droppable(&self) -> bool {
         matches!(self, SlotMessage::Entry(_))
     }
-}
-
-pub type TransportWriterBuilder =
-    Box<dyn FnOnce(SpawnFn, usize) -> Box<dyn ErasedWriter> + Send>;
-
-/// Default per-transport mailbox capacity — the deep buffer that bears the
-/// slot's [`OverflowPolicy`]. Used when the transport doesn't override it via
-/// `LoggerTransport::with_queue_capacity`.
-pub const DEFAULT_TRANSPORT_QUEUE_CAPACITY: usize = 1024;
-
-/// Default WritableStream high-water mark for a slot — a fixed cache-fit
-/// constant rather than the mailbox capacity (a transport may override it via
-/// `LoggerTransport::with_ws_high_water_mark`). The WS queue is the
-/// pump↔controller throttle, not a policy buffer, and its sustained-throughput
-/// optimum is an absolute count ≈ `L1 / sizeof(FormattedEntry)` — independent of
-/// capacity. A shallow WS keeps the pump→controller handoff cache-warm; a deep
-/// one makes the controller read cold, evicted data. Capped below by the mailbox
-/// so a tiny `queue_capacity` is never out-deepened. See ADR 0007 and
-/// `docs/queue-depth-investigation.md`.
-pub(crate) const DEFAULT_WS_HWM: usize = 64;
-
-/// Construct the type-erased builder used by `LoggerTransport`.
-///
-/// Wraps the typed transport in a `WritableStream` (whose pump task runs on
-/// the spawner supplied at admission time), takes its writer, and erases the
-/// Sink type parameter via `ErasedWriter`.
-pub(crate) fn make_writer_builder<T>(transport: T) -> TransportWriterBuilder
-where
-    T: Transport,
-{
-    Box::new(move |spawn_fn: SpawnFn, hwm: usize| {
-        let stream = WritableStream::builder(TransportSink(transport))
-            .strategy(CountQueuingStrategy::new(hwm))
-            .spawn(move |fut| spawn_fn(fut));
-
-        // A freshly-built stream is never locked, so this can't fail. We drop
-        // the locked-handle returned alongside the writer — the writer alone
-        // keeps the stream task alive (it holds a clone of the command sender).
-        let (_locked, writer) = stream
-            .get_writer()
-            .expect("fresh WritableStream cannot already be locked");
-        Box::new(writer) as Box<dyn ErasedWriter>
-    })
-}
-
-
-/// Message sent from the dispatch path to a slot's pump task.
-pub(crate) enum SlotMessage {
-    /// A fully-rendered entry (format applied on the caller at dispatch).
-    Entry(FormattedEntry),
-    /// Barrier: pump processes prior `Entry` messages, drains until the
-    /// stream is ready, then acks. Used to implement logger-level flush.
-    Flush(oneshot::Sender<()>),
-    /// Pump runs `writer.close()` (driving `WritableSink::close`), then exits.
-    Close,
 }
 
 /// One per registered transport. Lives inside `Vec<Arc<TransportSlot>>` so
@@ -335,15 +280,15 @@ pub(crate) struct TransportSlot {
     pub(crate) level: Option<String>,
     pub(crate) transport_format: Option<Arc<FormatPipeline>>,
     pub(crate) overflow: OverflowPolicy,
-    /// Single-producer mailbox into the per-slot pump. `MailboxSender`'s
+    /// Mailbox into the per-slot worker. `MailboxSender`'s
     /// `&self` API lets every caller push through an `Arc<TransportSlot>`
     /// without external locking; the internal `Mutex<VecDeque>` enforces
     /// ordering.
     pub(crate) mailbox_tx: MailboxSender<SlotMessage>,
-    /// Resolves when the pump task has exited (after `writer.close()`).
+    /// Resolves when the worker has exited (after the transport's `close`).
     /// `Mutex<Option<…>>` so admin paths can `.take()` it via a shared
     /// reference to the slot.
-    pub(crate) pump_done: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
+    pub(crate) worker_done: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
     /// Same `Arc` the Logger reads from for `transport_stats(handle)`.
     pub(crate) stats: Arc<TransportStatsInner>,
     /// Edge-trigger state for `BackpressureEvent`. The dispatch path is
@@ -353,71 +298,51 @@ pub(crate) struct TransportSlot {
     pub(crate) was_saturated: AtomicBool,
 }
 
-/// The per-transport pump task.
+/// The per-transport worker.
 ///
-/// Owns the slot's writer and drains the mailbox in order. For each entry it
-/// runs the finalizer (the render the caller deferred), then hands the
-/// resulting `FormattedEntry` to `enqueue_when_ready` — the pump parks when the
-/// WritableStream's queue hits its high-water mark, so chunks pipeline through
-/// the sink instead of being serialised on completion. Rendering here keeps it
-/// off the caller's thread, parallel across transports, and skipped for any
-/// entry dropped at the mailbox boundary.
-///
-/// `Flush` translates to `writer.flush()`, which awaits every queued and
-/// in-flight chunk against the sink without tearing the stream down. The
-/// pump is policy-agnostic — `OverflowPolicy` only governs the dispatch path's
-/// behaviour on a full mailbox.
-async fn slot_pump(
+/// Owns the transport and drains the mailbox in order, one entry at a time. An
+/// error from the transport is counted and reported and the worker continues,
+/// so one failed write never ends the transport. `Flush` runs the transport's
+/// `flush` after every earlier entry has been written. `Close` runs `close` and
+/// ends the worker; a mailbox closed without `Close` is treated the same way.
+/// The worker is policy-agnostic: `OverflowPolicy` only governs the dispatch
+/// path's behaviour on a full mailbox.
+async fn slot_worker<T: Transport>(
+    mut transport: T,
     mut mailbox_rx: MailboxReceiver<SlotMessage>,
-    writer: Box<dyn ErasedWriter>,
     done: oneshot::Sender<()>,
+    stats: Arc<TransportStatsInner>,
 ) {
+    if let Err(err) = transport.start().await {
+        stats.record_failure("start", &err);
+    }
     while let Some(msg) = mailbox_rx.next().await {
         match msg {
             SlotMessage::Entry(entry) => {
-                let _ = writer.enqueue_when_ready(entry).await;
+                if let Err(err) = transport.log(entry).await {
+                    stats.record_failure("log", &err);
+                }
             }
             SlotMessage::Flush(ack) => {
-                let _ = writer.flush().await;
+                if let Err(err) = transport.flush().await {
+                    stats.record_failure("flush", &err);
+                }
                 let _ = ack.send(());
             }
-            SlotMessage::Close => {
-                let _ = writer.close().await;
-                break;
-            }
+            SlotMessage::Close => break,
         }
+    }
+    if let Err(err) = transport.close().await {
+        stats.record_failure("close", &err);
     }
     let _ = done.send(());
 }
 
-
-/// The WritableStream high-water mark for a slot. An `explicit` override
-/// (`LoggerTransport::with_ws_high_water_mark`) wins as-is; otherwise the fixed
-/// cache-fit constant [`DEFAULT_WS_HWM`], capped below by the mailbox `capacity`
-/// so a tiny capacity is never out-deepened by the WS. Under the
-/// `internal-bench` feature a `WINSTON_WS_HWM` env var forces it, so the
-/// `queue_depth` benchmark can sweep the WS depth independently of the mailbox;
-/// no effect in normal builds.
-fn resolve_ws_hwm(capacity: usize, explicit: Option<usize>) -> usize {
-    #[cfg(feature = "internal-bench")]
-    if let Some(n) = std::env::var("WINSTON_WS_HWM")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return n.max(1);
-    }
-    match explicit {
-        Some(n) => n.max(1),
-        None => capacity.min(DEFAULT_WS_HWM),
-    }
-}
-
-/// Build one slot from a `LoggerTransport`: spawn its pump on `spawn_fn`, and
-/// wire its two bounded buffers — the mailbox at the transport's `queue_capacity`
-/// (sync front door, bearing the slot's `OverflowPolicy`) and the
-/// `WritableStream` at [`resolve_ws_hwm`] (the shallow pump↔controller throttle).
-/// Returns `None` if the transport's writer builder was already consumed (e.g. a
-/// duplicate add) — that slot is silently skipped.
+/// Build one slot from a `LoggerTransport`: spawn its worker on `spawn_fn` and
+/// wire its mailbox at the transport's `queue_capacity` (the front door that
+/// bears the slot's `OverflowPolicy`). Returns `None` if the transport's worker
+/// builder was already consumed (e.g. a duplicate add) — that slot is silently
+/// skipped.
 pub(crate) fn build_slot(
     spawn_fn: &SpawnFn,
     stats_map: &TransportStatsMap,
@@ -428,9 +353,7 @@ pub(crate) fn build_slot(
     let transport_format = transport.get_format();
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
-    let ws_hwm = resolve_ws_hwm(capacity, transport.ws_high_water_mark());
     let builder = transport.take_builder()?;
-    let writer = builder(Arc::clone(spawn_fn), ws_hwm);
 
     let stats = stats_map
         .write()
@@ -441,8 +364,7 @@ pub(crate) fn build_slot(
 
     let (mailbox_tx, mailbox_rx) = mailbox::channel::<SlotMessage>(capacity);
     let (done_tx, done_rx) = oneshot::channel();
-    let pump = slot_pump(mailbox_rx, writer, done_tx);
-    spawn_fn(Box::pin(pump));
+    spawn_fn(builder(mailbox_rx, done_tx, Arc::clone(&stats)));
 
     Some(Arc::new(TransportSlot {
         handle,
@@ -450,7 +372,7 @@ pub(crate) fn build_slot(
         transport_format,
         overflow,
         mailbox_tx,
-        pump_done: parking_lot::Mutex::new(Some(done_rx)),
+        worker_done: parking_lot::Mutex::new(Some(done_rx)),
         stats,
         was_saturated: AtomicBool::new(false),
     }))
@@ -802,7 +724,7 @@ impl Routing {
 ///
 /// Sends are serialised (sync `push_blocking`), but each `push_blocking`
 /// is brief — the mailbox is bounded and Close is one message. The
-/// parallel piece that matters is awaiting `pump_done`: each pump runs
+/// parallel piece that matters is awaiting `worker_done`: each pump runs
 /// `writer.close()` (which drives `WritableSink::close`), and one slow
 /// transport shouldn't compound shutdown latency for the others.
 pub(crate) fn close_slots_sync(
@@ -817,7 +739,7 @@ pub(crate) fn close_slots_sync(
     for slot in &slots {
         handles.push(slot.handle);
         let _ = slot.mailbox_tx.push_blocking(SlotMessage::Close);
-        if let Some(rx) = slot.pump_done.lock().take() {
+        if let Some(rx) = slot.worker_done.lock().take() {
             dones.push(rx);
         }
     }

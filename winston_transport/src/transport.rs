@@ -1,25 +1,87 @@
-use std::{future::Future, pin::Pin};
+use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
 use logform::{FormattedEntry, LogInfo};
 use whatwg_streams::{
-    ReadableSource, ReadableStreamDefaultController, StreamResult, WritableSink,
+    ReadableSource, ReadableStreamDefaultController, StreamError, StreamResult, WritableSink,
     WritableStreamDefaultController,
 };
 
 use crate::log_query::LogQuery;
 
-/// Result type returned by transport operations (`log`, `start`, `close`,
-/// `ingest`, `QuerySource::next`).
-///
-/// Currently an alias of the streams crate's result so transports don't depend
-/// on `whatwg_streams` directly. It can become an independent error type later
-/// without changing any transport signature — transports already name it
-/// through `winston_transport`.
-pub type TransportResult<T> = StreamResult<T>;
+/// Result type returned by transport operations (`log`, `flush`, `start`,
+/// `close`, `ingest`, `QuerySource::next`).
+pub type TransportResult<T> = Result<T, TransportError>;
 
-/// Error type carried by [`TransportResult`]. See [`TransportResult`] for why
-/// it is aliased rather than defined outright.
-pub use whatwg_streams::StreamError as TransportError;
+/// Error returned by transport operations.
+///
+/// Wraps any `std::error::Error`. An `Err` from `log` is reported and counted by
+/// the Logger and the transport keeps receiving entries; it does not end the
+/// transport.
+#[derive(Debug, Clone)]
+pub struct TransportError(Arc<dyn Error + Send + Sync + 'static>);
+
+impl TransportError {
+    /// Wrap any error type.
+    pub fn other<E>(e: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        TransportError(Arc::new(e))
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl Error for TransportError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
+
+#[derive(Debug)]
+struct Message(String);
+
+impl fmt::Display for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Message {}
+
+impl From<&str> for TransportError {
+    fn from(msg: &str) -> Self {
+        TransportError::other(Message(msg.to_owned()))
+    }
+}
+
+impl From<String> for TransportError {
+    fn from(msg: String) -> Self {
+        TransportError::other(Message(msg))
+    }
+}
+
+impl From<std::io::Error> for TransportError {
+    fn from(e: std::io::Error) -> Self {
+        TransportError::other(e)
+    }
+}
+
+impl From<StreamError> for TransportError {
+    fn from(e: StreamError) -> Self {
+        TransportError::other(e)
+    }
+}
+
+impl From<TransportError> for StreamError {
+    fn from(e: TransportError) -> Self {
+        StreamError::other(e)
+    }
+}
 
 /// The transport contract — what a log destination implements.
 ///
@@ -30,9 +92,10 @@ pub use whatwg_streams::StreamError as TransportError;
 /// structured record (`entry.info`) — the impl chooses which to persist. A
 /// string sink writes `entry.to_string()`; a structured sink reads `entry.info`.
 ///
-/// A transport never touches the streaming machinery. The Logger wraps it in a
-/// [`TransportSink`] and drives that through a `WritableStream`, which
-/// serializes `log` calls and applies backpressure via its queuing strategy.
+/// A transport never touches queueing or threading. The Logger runs one worker
+/// task per transport that calls `start`, then `log` for each entry in order,
+/// `flush` on request, and `close` at teardown. A slow `log` backs up the
+/// transport's mailbox, which applies its overflow policy.
 ///
 /// There is no sync/async split: a synchronous sink writes
 /// `async fn log(...) { sync_work(); Ok(()) }` and its future resolves
@@ -73,6 +136,13 @@ pub trait Transport: Send + Sync + 'static {
         entry: FormattedEntry,
     ) -> impl Future<Output = TransportResult<()>> + Send;
 
+    /// Make every entry accepted so far durable. Called when the Logger flushes,
+    /// after all earlier `log` calls have returned. A buffering sink drains its
+    /// buffer here without closing. Default does nothing.
+    fn flush(&mut self) -> impl Future<Output = TransportResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Flush and finalize when the Logger tears the transport down.
     ///
     /// Takes `self` by value so a buffering sink can drain its accumulated
@@ -103,11 +173,9 @@ pub trait Transport: Send + Sync + 'static {
     }
 }
 
-/// Adapts any [`Transport`] into the `WritableSink<FormattedEntry>` the pipeline
-/// drives. The Logger wraps each transport in this before building its
-/// `WritableStream`; transport authors never construct or see it. This is the
-/// single place the stream-sink protocol is implemented, so a transport only
-/// ever supplies the domain methods (`start`/`log`/`close`).
+/// Adapts any [`Transport`] into a `WritableSink<FormattedEntry>`, for driving a
+/// transport through a `WritableStream` directly. The Logger does not use it.
+/// Stream errors are terminal, so a failed `log` ends the stream.
 pub struct TransportSink<T>(pub T);
 
 impl<T: Transport> WritableSink<FormattedEntry> for TransportSink<T> {
@@ -115,7 +183,7 @@ impl<T: Transport> WritableSink<FormattedEntry> for TransportSink<T> {
         &mut self,
         _controller: &mut WritableStreamDefaultController,
     ) -> StreamResult<()> {
-        self.0.start().await
+        self.0.start().await.map_err(StreamError::from)
     }
 
     async fn write(
@@ -123,11 +191,11 @@ impl<T: Transport> WritableSink<FormattedEntry> for TransportSink<T> {
         entry: FormattedEntry,
         _controller: &mut WritableStreamDefaultController,
     ) -> StreamResult<()> {
-        self.0.log(entry).await
+        self.0.log(entry).await.map_err(StreamError::from)
     }
 
     async fn close(self) -> StreamResult<()> {
-        self.0.close().await
+        self.0.close().await.map_err(StreamError::from)
     }
 }
 
@@ -210,7 +278,7 @@ impl ReadableSource<LogInfo> for BoxedQuerySource {
         &mut self,
         controller: &mut ReadableStreamDefaultController<LogInfo>,
     ) -> StreamResult<()> {
-        match self.0.next_dyn().await? {
+        match self.0.next_dyn().await.map_err(StreamError::from)? {
             Some(entry) => {
                 let _ = controller.enqueue(entry);
             }

@@ -62,13 +62,6 @@ impl<'a> TransportBuilder<'a> {
         self
     }
 
-    /// Advanced: override the WritableStream high-water mark. See
-    /// [`LoggerTransport::with_ws_high_water_mark`] — bigger is usually worse.
-    pub fn with_ws_high_water_mark(mut self, hwm: usize) -> Self {
-        self.logger_transport = self.logger_transport.with_ws_high_water_mark(hwm);
-        self
-    }
-
     pub fn add(self) -> TransportHandle {
         self.logger.add_transport(self.logger_transport)
     }
@@ -343,9 +336,6 @@ impl Logger {
     pub fn log_lazy(&self, level: &str, f: impl FnOnce() -> LogInfo) {
         if self.is_level_enabled(level) {
             self.log(f());
-        if self.is_closed.load(Ordering::Acquire) {
-            return;
-        }
         }
     }
 
@@ -353,6 +343,9 @@ impl Logger {
     /// decided the entry is interesting and wants the dispatch path
     /// without re-checking.
     pub fn logi(&self, entry: LogInfo) {
+        if self.is_closed.load(Ordering::Acquire) {
+            return;
+        }
         self.routing.load_full().process_entry(Arc::new(entry));
     }
 
@@ -961,34 +954,6 @@ mod tests {
         assert!(!logger.remove_transport(handle));
     }
 
-    #[test]
-    fn test_with_ws_high_water_mark_stores_and_clamps() {
-        let lt = LoggerTransport::new(TestTransport::new()).with_ws_high_water_mark(8);
-        assert_eq!(lt.ws_high_water_mark(), Some(8));
-
-        let clamped = LoggerTransport::new(TestTransport::new()).with_ws_high_water_mark(0);
-        assert_eq!(clamped.ws_high_water_mark(), Some(1));
-
-        // Unset by default.
-        assert_eq!(LoggerTransport::new(TestTransport::new()).ws_high_water_mark(), None);
-    }
-
-    #[test]
-    fn test_ws_high_water_mark_override_still_delivers() {
-        // Exercises the build_slot → resolve_ws_hwm explicit-override path; an
-        // override deeper than the queue_capacity is honored as-is.
-        let transport = TestTransport::new();
-        let lt = LoggerTransport::new(transport.clone())
-            .with_queue_capacity(2)
-            .with_ws_high_water_mark(64);
-        let logger = Logger::builder().transport(lt).build();
-
-        logger.log(LogInfo::new("info", "via overridden ws hwm"));
-        logger.flush().unwrap();
-
-        assert_eq!(transport.get_logs().len(), 1);
-    }
-
     // --- Two-pass format composition (ADR 0008) ---
 
     /// A transform that stamps `meta[key] = value`, to observe composition.
@@ -1158,6 +1123,41 @@ mod tests {
     fn test_level_filtering_with_trace() {
         let logger = Logger::new(Some(LoggerOptions::new().level("trace")));
         let transport = TestTransport::new();
+        logger.add_transport(transport.clone());
+
+        logger.log(LogInfo::new("trace", "Should pass"));
+        logger.log(LogInfo::new("debug", "Should pass"));
+        logger.log(LogInfo::new("info", "Should pass"));
+        logger.flush().unwrap();
+
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), 3);
+    }
+
+    #[test]
+    fn test_transport_specific_level() {
+        let logger = Logger::new(Some(
+            LoggerOptions::new()
+                .level("trace")
+                .format(logform::passthrough().into_pipeline()),
+        ));
+
+        let transport = TestTransport::new();
+        let _handle = logger
+            .transport(transport.clone())
+            .with_level("error")
+            .add();
+
+        logger.log(LogInfo::new("info", "Filtered by transport"));
+        logger.log(LogInfo::new("error", "Passes transport filter"));
+        logger.flush().unwrap();
+
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, "error");
+        assert_eq!(logs[0].message, "Passes transport filter");
+    }
+
     #[test]
     fn test_log_after_close_is_discarded_not_buffered() {
         let logger = Logger::new(None);
@@ -1202,41 +1202,6 @@ mod tests {
             1,
             "pre-filter rejected an entry the level-less transport accepts"
         );
-    }
-
-        logger.add_transport(transport.clone());
-
-        logger.log(LogInfo::new("trace", "Should pass"));
-        logger.log(LogInfo::new("debug", "Should pass"));
-        logger.log(LogInfo::new("info", "Should pass"));
-        logger.flush().unwrap();
-
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 3);
-    }
-
-    #[test]
-    fn test_transport_specific_level() {
-        let logger = Logger::new(Some(
-            LoggerOptions::new()
-                .level("trace")
-                .format(logform::passthrough().into_pipeline()),
-        ));
-
-        let transport = TestTransport::new();
-        let _handle = logger
-            .transport(transport.clone())
-            .with_level("error")
-            .add();
-
-        logger.log(LogInfo::new("info", "Filtered by transport"));
-        logger.log(LogInfo::new("error", "Passes transport filter"));
-        logger.flush().unwrap();
-
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "error");
-        assert_eq!(logs[0].message, "Passes transport filter");
     }
 
     #[test]
