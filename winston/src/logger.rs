@@ -3,7 +3,7 @@ use crate::{
     logger_options::{LoggerOptions, OverflowPolicy},
     logger_transport::{IntoLoggerTransport, LoggerTransport},
     pipeline::{
-        self, build_slot, close_slots_sync, BackpressureEvent, EventSenders, Routing,
+        self, build_route, close_routes_sync, BackpressureEvent, EventSenders, Routing,
         TransportStats, TransportStatsInner, TransportStatsMap,
     },
 };
@@ -78,8 +78,8 @@ pub(crate) struct SharedState {
 
 /// The Logger.
 ///
-/// `log()` dispatches synchronously to per-slot mailboxes — there is no
-/// caller channel, no bridge thread, no fanout task, and no pipeline channel.
+/// `log()` dispatches synchronously to per-transport mailboxes — there is no
+/// caller channel, no bridge thread, and no fanout task.
 /// The slowest `OverflowPolicy::Block` slot sets the producer's rate; Drop
 /// policies short-circuit at their own mailbox boundary without coupling the
 /// caller to that transport.
@@ -114,7 +114,7 @@ pub struct Logger {
     levels_snapshot: RwLock<HashMap<String, u8>>,
 
     /// Held so `Logger::query` can spawn the per-call `ReadableStream` it
-    /// drains. Same spawner the per-slot pumps use internally.
+    /// drains. Same spawner the per-transport workers run on.
     spawn_fn: pipeline::SpawnFn,
 
     /// Per-transport counters, shared with each slot (same `Arc`).
@@ -163,17 +163,17 @@ impl Logger {
             }
         }
 
-        // Build initial slots inline (no message-passing). Each `build_slot`
-        // spawns the per-slot pump task on `spawn_fn`.
-        let mut slots = Vec::new();
+        // Build initial routes inline (no message-passing). Each `build_route`
+        // spawns the per-transport worker on `spawn_fn`.
+        let mut routes = Vec::new();
         for (handle, transport) in options.transports.clone().unwrap_or_default() {
-            if let Some(slot) = build_slot(&spawn_fn, &stats_map, handle, transport) {
-                slots.push(slot);
+            if let Some(route) = build_route(&spawn_fn, &stats_map, &event_senders, handle, transport) {
+                routes.push(route);
             }
         }
 
         let routing = ArcSwap::from_pointee(Routing::new(
-            slots,
+            routes,
             options.format.clone(),
             options.level.clone(),
             options.levels.clone(),
@@ -349,8 +349,9 @@ impl Logger {
         self.routing.load_full().process_entry(Arc::new(entry));
     }
 
-    /// Synchronous flush: send a `Flush` barrier into every slot's mailbox
-    /// and block until every per-slot pump acks. Returns `Ok` immediately
+    /// Synchronous flush: send a `Flush` barrier into every transport's mailbox
+    /// and block until every worker has written earlier entries, called the
+    /// transport's `flush` and acked. Returns `Ok` immediately
     /// if the Logger is already closed.
     pub fn flush(&self) -> Result<(), String> {
         if self.is_closed.load(Ordering::Acquire) {
@@ -360,9 +361,8 @@ impl Logger {
         Ok(())
     }
 
-    /// Sync teardown: flush, then close every slot. Each pump runs
-    /// `writer.close()` (which drives `WritableSink::close`, i.e. the
-    /// sink's durable flush) before exiting.
+    /// Sync teardown: flush, then close every transport. Each worker runs the
+    /// transport's `close` (its final durable flush) before exiting.
     pub fn close(&self) {
         if self.is_closed.swap(true, Ordering::SeqCst) {
             return;
@@ -371,12 +371,12 @@ impl Logger {
         let cur = self.routing.load_full();
         // Flush first so any in-flight entries hit the sink before close.
         cur.flush_all_sync();
-        // Publish an empty slot list, then close the old slots outside any
-        // lock (close_slots_sync blocks on pump_done).
-        let old_slots = cur.slots.clone();
-        self.routing.store(Arc::new(cur.with_slots(Vec::new())));
+        // Publish an empty route list, then close the old routes outside any
+        // lock (close_routes_sync blocks until each worker exits).
+        let old_routes = cur.routes.clone();
+        self.routing.store(Arc::new(cur.with_routes(Vec::new())));
         drop(cur);
-        close_slots_sync(old_slots, &self.stats_map);
+        close_routes_sync(old_routes, &self.stats_map);
     }
 
     /// Drain past entries matching `options` from every queryable transport.
@@ -458,7 +458,7 @@ impl Logger {
         }
 
         // Pre-create the stats entry so `transport_stats(handle)` returns
-        // `Some` immediately, without racing the pump's first push.
+        // `Some` immediately, without racing the worker's first push.
         self.stats_map
             .write()
             .unwrap()
@@ -469,13 +469,17 @@ impl Logger {
         let (was_first, added) = {
             let _admin = self.admin_lock.lock();
             let cur = self.routing.load_full();
-            let was_first = cur.slots.is_empty();
-            let added = if let Some(slot) =
-                build_slot(&self.spawn_fn, &self.stats_map, handle, logger_transport)
-            {
-                let mut slots = cur.slots.clone();
-                slots.push(slot);
-                self.routing.store(Arc::new(cur.with_slots(slots)));
+            let was_first = cur.routes.is_empty();
+            let added = if let Some(route) = build_route(
+                &self.spawn_fn,
+                &self.stats_map,
+                &self.event_senders,
+                handle,
+                logger_transport,
+            ) {
+                let mut routes = cur.routes.clone();
+                routes.push(route);
+                self.routing.store(Arc::new(cur.with_routes(routes)));
                 true
             } else {
                 false
@@ -483,10 +487,10 @@ impl Logger {
             (was_first, added)
         };
 
-        // First-slot admit: drain any pre-transport buffer through it.
+        // First-route admit: drain any pre-transport buffer through it.
         // Done outside the admin lock so a slow Block sink doesn't stall it.
         if was_first && added {
-            self.routing.load_full().drain_buffer_to_slots();
+            self.routing.load_full().drain_buffer_to_routes();
         }
 
         handle
@@ -539,27 +543,27 @@ impl Logger {
             return false;
         }
 
-        // Publish a routing without the matching slot, then close it outside
-        // the admin lock (close blocks on pump_done).
+        // Publish a routing without the matching route, then close it outside
+        // the admin lock (close blocks until the worker exits).
         let taken = {
             let _admin = self.admin_lock.lock();
             let cur = self.routing.load_full();
             let mut taken = None;
-            let mut kept = Vec::with_capacity(cur.slots.len());
-            for slot in &cur.slots {
-                if taken.is_none() && slot.handle == handle {
-                    taken = Some(Arc::clone(slot));
+            let mut kept = Vec::with_capacity(cur.routes.len());
+            for route in &cur.routes {
+                if taken.is_none() && route.handle == handle {
+                    taken = Some(Arc::clone(route));
                 } else {
-                    kept.push(Arc::clone(slot));
+                    kept.push(Arc::clone(route));
                 }
             }
             if taken.is_some() {
-                self.routing.store(Arc::new(cur.with_slots(kept)));
+                self.routing.store(Arc::new(cur.with_routes(kept)));
             }
             taken
         };
-        if let Some(slot) = taken {
-            close_slots_sync(vec![slot], &self.stats_map);
+        if let Some(route) = taken {
+            close_routes_sync(vec![route], &self.stats_map);
         }
         true
     }
@@ -627,7 +631,7 @@ impl Logger {
 
         if let Some(new_transports) = replace_transports {
             // Pre-create stats for the new transports; stale entries get
-            // cleared by close_slots_sync below.
+            // cleared by close_routes_sync below.
             {
                 let mut map = self.stats_map.write().unwrap();
                 for (h, _) in &new_transports {
@@ -636,39 +640,41 @@ impl Logger {
                 }
             }
 
-            // Build new slots, publish the new routing, then close old slots
-            // outside the admin lock (close blocks on pump_done).
-            let old_slots = {
+            // Build new routes, publish the new routing, then close old routes
+            // outside the admin lock (close blocks until the worker exits).
+            let old_routes = {
                 let _admin = self.admin_lock.lock();
                 let cur = self.routing.load_full();
-                let old_slots = cur.slots.clone();
-                let mut slots = Vec::new();
+                let old_routes = cur.routes.clone();
+                let mut routes = Vec::new();
                 for (h, t) in new_transports {
-                    if let Some(slot) = build_slot(&self.spawn_fn, &self.stats_map, h, t) {
-                        slots.push(slot);
+                    if let Some(route) =
+                        build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
+                    {
+                        routes.push(route);
                     }
                 }
                 self.routing.store(Arc::new(Routing::new(
-                    slots,
+                    routes,
                     format,
                     level,
                     levels,
                     Arc::clone(&self.buffer),
                     Arc::clone(&self.event_senders),
                 )));
-                old_slots
+                old_routes
             };
-            close_slots_sync(old_slots, &self.stats_map);
+            close_routes_sync(old_routes, &self.stats_map);
 
             // Drain any pre-transport buffer through the new slot list.
-            self.routing.load_full().drain_buffer_to_slots();
+            self.routing.load_full().drain_buffer_to_routes();
         } else {
             // Transports unchanged: republish routing with new format/level/levels,
             // reusing the live slot list.
             let _admin = self.admin_lock.lock();
             let cur = self.routing.load_full();
             self.routing.store(Arc::new(Routing::new(
-                cur.slots.clone(),
+                cur.routes.clone(),
                 format,
                 level,
                 levels,

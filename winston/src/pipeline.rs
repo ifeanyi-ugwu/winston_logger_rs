@@ -3,22 +3,23 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
 };
 
-use futures::channel::{mpsc as fmpsc, oneshot};
+use futures::channel::mpsc as fmpsc;
+use futures::future::BoxFuture;
 use futures::StreamExt;
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
-use winston_transport::{Transport, TransportError};
+use winston_transport::TransportError;
 
 use crate::{
     logger::TransportHandle,
     logger_levels::LoggerLevels,
-    logger_options::OverflowPolicy,
     logger_transport::LoggerTransport,
-    mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
+    queued::Queued,
+    sink::{Fanout, Offer, Sink},
 };
 
 /// Snapshot of a transport's lifetime counters.
@@ -28,7 +29,7 @@ use crate::{
 /// is not (yet) exposed; derive throughput / drop rate by sampling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransportStats {
-    /// Entries the fanout successfully handed to the slot's mailbox.
+    /// Entries successfully handed to the transport's mailbox.
     pub dispatched_total: u64,
     /// Entries dropped at the mailbox boundary because the mailbox was
     /// full and the slot's [`OverflowPolicy`] selected a drop variant.
@@ -47,14 +48,14 @@ pub struct TransportStats {
 
 #[derive(Default)]
 pub(crate) struct TransportStatsInner {
-    dispatched_total: AtomicU64,
-    dropped_total: AtomicU64,
-    cancelled_total: AtomicU64,
-    failed_total: AtomicU64,
+    pub(crate) dispatched_total: AtomicU64,
+    pub(crate) dropped_total: AtomicU64,
+    pub(crate) cancelled_total: AtomicU64,
+    pub(crate) failed_total: AtomicU64,
 }
 
 impl TransportStatsInner {
-    fn record_failure(&self, op: &str, err: &TransportError) {
+    pub(crate) fn record_failure(&self, op: &str, err: &TransportError) {
         let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
         // First failure, then every 1000th, so a dead sink does not flood stderr.
         if n == 1 || n % 1000 == 0 {
@@ -72,37 +73,7 @@ impl TransportStatsInner {
     }
 }
 
-/// Drop-guard for a per-slot async `send`: armed on entry, disarmed when the
-/// send returns. If the enclosing `log_async` future is cancelled (dropped)
-/// while the send is still awaiting room, this fires on drop and records the
-/// lost entry in `cancelled_total` — a cancellation is counted, not silently
-/// lost (ADR 0009). A completed or errored send disarms it first.
-#[cfg(feature = "async-log")]
-struct CancelGuard<'a> {
-    stats: &'a TransportStatsInner,
-    armed: bool,
-}
-
-#[cfg(feature = "async-log")]
-impl<'a> CancelGuard<'a> {
-    fn armed(stats: &'a TransportStatsInner) -> Self {
-        Self { stats, armed: true }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(feature = "async-log")]
-impl Drop for CancelGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.stats.cancelled_total.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Shared map between the Logger (read-only consumer) and the fanout task
+/// Shared map between the Logger (read-only consumer) and route admission
 /// (which inserts on admit, removes on tear-down). Cheap reads via
 /// `Arc::clone` on the inner — counter loads happen against the cloned
 /// `TransportStatsInner` without holding the map lock.
@@ -131,7 +102,7 @@ pub enum BackpressureEvent {
 pub(crate) type EventSenders =
     Arc<Mutex<Vec<fmpsc::UnboundedSender<BackpressureEvent>>>>;
 
-fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
+pub(crate) fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
     let mut s = senders.lock().unwrap();
     s.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
 }
@@ -144,7 +115,7 @@ pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>
 /// automatically when no spawner is provided.
 ///
 /// Simple and isolating — a transport that blocks in `poll` can't stall any
-/// other. But each transport runs two tasks (pump + WS controller), so a logger
+/// other. But each transport runs on its own worker thread, so a logger
 /// with many transports spawns many OS threads and oversubscribes the scheduler:
 /// fan-out cost scales super-linearly past ~4 transports (see
 /// `docs/spawner-oversubscription-investigation.md`). For many transports, prefer
@@ -190,9 +161,8 @@ fn spawn_cooperative_executor(name: String) -> fmpsc::UnboundedSender<SpawnedFut
 /// Single-threaded spawner: every spawned future runs on one shared OS thread,
 /// multiplexed cooperatively via a `FuturesUnordered` set.
 ///
-/// The fastest option for fully async / non-blocking transports — it also keeps
-/// each transport's pump and WS controller on the same thread, so their handoff
-/// costs no cross-thread wakeup. But every task shares the one thread, so a
+/// The fastest option for fully async / non-blocking transports: no thread
+/// per transport. But every worker shares the one thread, so a
 /// transport that performs synchronous blocking I/O inside `poll` stalls every
 /// other task — pick [`default_spawner`] or [`pooled_spawner`] in that case.
 pub fn single_threaded_spawner() -> SpawnFn {
@@ -227,130 +197,29 @@ pub fn pooled_spawner(n: usize) -> SpawnFn {
 }
 
 
-/// Starts a transport's worker. Captures the typed transport and erases its
-/// type behind a boxed future, so slots of different transports share one type.
-pub type TransportWorkerBuilder = Box<
-    dyn FnOnce(
-            MailboxReceiver<SlotMessage>,
-            oneshot::Sender<()>,
-            Arc<TransportStatsInner>,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>
-        + Send,
->;
 
-/// Default per-transport mailbox capacity — the buffer that bears the slot's
-/// [`OverflowPolicy`]. Used when the transport doesn't override it via
-/// `LoggerTransport::with_queue_capacity`.
-pub const DEFAULT_TRANSPORT_QUEUE_CAPACITY: usize = 1024;
-
-/// Construct the type-erased worker builder used by `LoggerTransport`.
-pub(crate) fn make_worker_builder<T>(transport: T) -> TransportWorkerBuilder
-where
-    T: Transport,
-{
-    Box::new(move |mailbox_rx, done, stats| {
-        Box::pin(slot_worker(transport, mailbox_rx, done, stats))
-    })
-}
-
-/// Message sent from the dispatch path to a slot's worker.
-pub(crate) enum SlotMessage {
-    /// A fully-rendered entry (format applied on the caller at dispatch).
-    Entry(FormattedEntry),
-    /// Barrier: the worker has written every earlier `Entry`, calls the
-    /// transport's `flush`, then acks. Used to implement logger-level flush.
-    Flush(oneshot::Sender<()>),
-    /// The worker calls the transport's `close` and exits.
-    Close,
-}
-
-impl SlotMessage {
-    /// Only log entries may be evicted by `DropOldest`; barriers carry an ack
-    /// or a teardown that must reach the pump.
-    pub(crate) fn is_droppable(&self) -> bool {
-        matches!(self, SlotMessage::Entry(_))
-    }
-}
-
-/// One per registered transport. Lives inside `Vec<Arc<TransportSlot>>` so
-/// the Logger can hand out shared snapshots for sync dispatch without
-/// holding the slot-list lock across a potentially-blocking push.
-pub(crate) struct TransportSlot {
+/// A transport registered with the Logger: its routing configuration and the
+/// queue that feeds it.
+pub(crate) struct Route {
     pub(crate) handle: TransportHandle,
     pub(crate) level: Option<String>,
-    pub(crate) transport_format: Option<Arc<FormatPipeline>>,
-    pub(crate) overflow: OverflowPolicy,
-    /// Mailbox into the per-slot worker. `MailboxSender`'s
-    /// `&self` API lets every caller push through an `Arc<TransportSlot>`
-    /// without external locking; the internal `Mutex<VecDeque>` enforces
-    /// ordering.
-    pub(crate) mailbox_tx: MailboxSender<SlotMessage>,
-    /// Resolves when the worker has exited (after the transport's `close`).
-    /// `Mutex<Option<…>>` so admin paths can `.take()` it via a shared
-    /// reference to the slot.
-    pub(crate) worker_done: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
-    /// Same `Arc` the Logger reads from for `transport_stats(handle)`.
-    pub(crate) stats: Arc<TransportStatsInner>,
-    /// Edge-trigger state for `BackpressureEvent`. The dispatch path is
-    /// not internally synchronised across concurrent producers, but the
-    /// swap on every push gives "at least one Saturated per transition"
-    /// — duplicates are bounded by concurrent producers, not unbounded.
-    pub(crate) was_saturated: AtomicBool,
+    pub(crate) format: Option<Arc<FormatPipeline>>,
+    pub(crate) queued: Queued,
 }
 
-/// The per-transport worker.
-///
-/// Owns the transport and drains the mailbox in order, one entry at a time. An
-/// error from the transport is counted and reported and the worker continues,
-/// so one failed write never ends the transport. `Flush` runs the transport's
-/// `flush` after every earlier entry has been written. `Close` runs `close` and
-/// ends the worker; a mailbox closed without `Close` is treated the same way.
-/// The worker is policy-agnostic: `OverflowPolicy` only governs the dispatch
-/// path's behaviour on a full mailbox.
-async fn slot_worker<T: Transport>(
-    mut transport: T,
-    mut mailbox_rx: MailboxReceiver<SlotMessage>,
-    done: oneshot::Sender<()>,
-    stats: Arc<TransportStatsInner>,
-) {
-    if let Err(err) = transport.start().await {
-        stats.record_failure("start", &err);
-    }
-    while let Some(msg) = mailbox_rx.next().await {
-        match msg {
-            SlotMessage::Entry(entry) => {
-                if let Err(err) = transport.log(entry).await {
-                    stats.record_failure("log", &err);
-                }
-            }
-            SlotMessage::Flush(ack) => {
-                if let Err(err) = transport.flush().await {
-                    stats.record_failure("flush", &err);
-                }
-                let _ = ack.send(());
-            }
-            SlotMessage::Close => break,
-        }
-    }
-    if let Err(err) = transport.close().await {
-        stats.record_failure("close", &err);
-    }
-    let _ = done.send(());
-}
-
-/// Build one slot from a `LoggerTransport`: spawn its worker on `spawn_fn` and
-/// wire its mailbox at the transport's `queue_capacity` (the front door that
-/// bears the slot's `OverflowPolicy`). Returns `None` if the transport's worker
-/// builder was already consumed (e.g. a duplicate add) — that slot is silently
-/// skipped.
-pub(crate) fn build_slot(
+/// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
+/// wire its mailbox at the transport's `queue_capacity`. Returns `None` if the
+/// transport's worker builder was already consumed (e.g. a duplicate add) —
+/// that route is silently skipped.
+pub(crate) fn build_route(
     spawn_fn: &SpawnFn,
     stats_map: &TransportStatsMap,
+    event_senders: &EventSenders,
     handle: TransportHandle,
     transport: LoggerTransport,
-) -> Option<Arc<TransportSlot>> {
+) -> Option<Arc<Route>> {
     let level = transport.get_level().cloned();
-    let transport_format = transport.get_format();
+    let format = transport.get_format();
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
     let builder = transport.take_builder()?;
@@ -362,81 +231,46 @@ pub(crate) fn build_slot(
         .or_insert_with(|| Arc::new(TransportStatsInner::default()))
         .clone();
 
-    let (mailbox_tx, mailbox_rx) = mailbox::channel::<SlotMessage>(capacity);
-    let (done_tx, done_rx) = oneshot::channel();
-    spawn_fn(builder(mailbox_rx, done_tx, Arc::clone(&stats)));
-
-    Some(Arc::new(TransportSlot {
+    let queued = Queued::spawn(
+        builder,
+        spawn_fn,
+        capacity,
+        overflow,
+        Some(handle),
+        stats,
+        Some(Arc::clone(event_senders)),
+    );
+    Some(Arc::new(Route {
         handle,
         level,
-        transport_format,
-        overflow,
-        mailbox_tx,
-        worker_done: parking_lot::Mutex::new(Some(done_rx)),
-        stats,
-        was_saturated: AtomicBool::new(false),
+        format,
+        queued,
     }))
 }
 
-/// Immutable routing state for the hot dispatch path. Held by `Logger`
-/// behind an `ArcSwap`: `log()` does a single lock-free `load_full`, then
-/// dispatches against the loaded `Routing`. A `Block`-policy park holds only
-/// this `Arc`, never a lock, so a parked producer can't stall admin
-/// operations. Admin operations rebuild a `Routing` and `store` it under a
-/// serialising mutex.
-pub(crate) struct Routing {
-    pub(crate) slots: Vec<Arc<TransportSlot>>,
-    pub(crate) global_format: Option<Arc<FormatPipeline>>,
-    pub(crate) global_level: Option<String>,
-    pub(crate) levels: Option<LoggerLevels>,
-    /// Entries logged before any transport was admitted. Drained into the
-    /// slots the moment the first transport arrives.
-    pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
-    pub(crate) event_senders: EventSenders,
+/// An entry after the global transforms ran once. The level gate reads the
+/// original level, before any transform could change it.
+#[derive(Clone)]
+struct Staged {
+    original: Arc<LogInfo>,
+    enriched: Arc<LogInfo>,
 }
 
-impl Routing {
-    pub(crate) fn new(
-        slots: Vec<Arc<TransportSlot>>,
-        global_format: Option<Arc<FormatPipeline>>,
-        global_level: Option<String>,
-        levels: Option<LoggerLevels>,
-        buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
-        event_senders: EventSenders,
-    ) -> Self {
-        Self {
-            slots,
-            global_format,
-            global_level,
-            levels,
-            buffer,
-            event_senders,
-        }
-    }
+/// Admits a staged entry when its original level passes the route's effective
+/// level (the route's own level, else the global level).
+struct LevelGate {
+    levels: Option<Arc<LoggerLevels>>,
+    effective: Option<String>,
+    inner: Arc<dyn Sink<Staged>>,
+}
 
-    /// Clone the routing with a different slot list, reusing the (small)
-    /// global format/level/levels and the shared buffer/event_senders. Used
-    /// by `add`/`remove`/`close` to publish a new slot list.
-    pub(crate) fn with_slots(&self, slots: Vec<Arc<TransportSlot>>) -> Self {
-        Self {
-            slots,
-            global_format: self.global_format.clone(),
-            global_level: self.global_level.clone(),
-            levels: self.levels.clone(),
-            buffer: Arc::clone(&self.buffer),
-            event_senders: Arc::clone(&self.event_senders),
-        }
-    }
-
-    fn passes_level(&self, entry_level: &str, transport_level: Option<&String>) -> bool {
-        let levels = match &self.levels {
-            Some(l) => l,
-            None => return true,
+impl LevelGate {
+    fn passes(&self, entry_level: &str) -> bool {
+        let Some(levels) = &self.levels else {
+            return true;
         };
-        let effective = transport_level.or(self.global_level.as_ref());
-        let effective = match effective {
-            Some(l) => l,
-            None => return true,
+        let Some(effective) = &self.effective else {
+            return true;
         };
         match (
             levels.get_severity(entry_level),
@@ -446,207 +280,171 @@ impl Routing {
             _ => false,
         }
     }
+}
 
-    /// Stage 2 of the two-pass format: compose the transport's format on top of
-    /// the already-global-*transformed* `enriched` entry and finalize it for one
-    /// slot (ADR 0008). The global *transforms* have already run once, in
-    /// `dispatch_entry`'s stage 1; only the transport-specific work happens here.
-    ///
-    /// - **Transport has a format** → run its transforms over `enriched`, then its
-    ///   finalizer (authoritative, `None` included). Returns `None` if a transport
-    ///   transform drops the entry.
-    /// - **No transport format** → inherit the global finalizer (its transforms
-    ///   already ran); with no global finalizer either, passthrough.
-    fn format_for(&self, slot: &TransportSlot, enriched: &LogInfo) -> Option<FormattedEntry> {
-        match &slot.transport_format {
-            Some(tf) => Some(tf.finalize(tf.transform(enriched.clone())?)),
-            None => match &self.global_format {
-                Some(gf) => Some(gf.finalize(enriched.clone())),
-                None => Some(FormattedEntry::new(enriched.clone(), None)),
-            },
+impl Sink<Staged> for LevelGate {
+    fn offer(&self, staged: Staged) -> Offer {
+        if self.passes(&staged.original.level) {
+            self.inner.offer(staged)
+        } else {
+            Offer::Filtered
         }
     }
 
-    /// Synchronously dispatch one entry across every slot.
-    ///
-    /// Stage 1 (once): run the **global transforms** a single time, producing one
-    /// enriched entry shared by every slot — so a time- or state-dependent global
-    /// transform (`timestamp`, a sampling filter) is evaluated once and all
-    /// transports observe the same result (ADR 0008, dedup Layer 1). A global
-    /// transform that drops the entry skips every slot.
-    ///
-    /// Then two phases over the slots:
-    ///
-    /// 1. Compose the transport stage on the enriched entry (`format_for`) and
-    ///    non-blocking `try_push` to every slot whose level admits the entry —
-    ///    level-gated on the *original* entry level, before any transform. Drop
-    ///    policies (`DropNewest` / `DropOldest`) resolve here; only `Block`-policy
-    ///    slots whose mailbox is full are deferred.
-    ///
-    /// 2. For each deferred `Block` slot, `push_blocking` parks the
-    ///    calling thread until that slot has room. Other transports are
-    ///    *not* gated on this wait — they've already received the entry
-    ///    in phase 1. This is the "water flows to every pipe; only the
-    ///    blocked pipe ripples upstream" model from ADR 0002.
-    ///
-    /// The worker visits deferred slots in order, but the per-slot
-    /// pumps run on independent tasks — by the time the worker parks
-    /// on slot B, slot B's pump has been draining concurrently with
-    /// A's pump the whole time. Total caller wait is `max(drain_times)`,
-    /// not `sum`. ADR 0003 walks the trace and records why the
-    /// `block_on(join_all(...))` "parallel waiting" alternative was
-    /// considered and rejected (adds executor cost without a
-    /// corresponding semantic improvement).
-    pub(crate) fn dispatch_entry(&self, entry: &Arc<LogInfo>) {
-        // Stage 1: global transforms, once. Drop here skips every slot.
-        let enriched: Arc<LogInfo> = match &self.global_format {
-            Some(gf) => match gf.transform((**entry).clone()) {
-                Some(transformed) => Arc::new(transformed),
-                None => return,
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// Stage 2 of the two-pass format (ADR 0008): compose the route's format on the
+/// already-global-transformed entry and finalize it.
+///
+/// - **Route has a format** → run its transforms, then its finalizer
+///   (authoritative, `None` included). A route transform that drops the entry is
+///   [`Offer::Filtered`].
+/// - **No route format** → inherit the global finalizer (its transforms already
+///   ran); with no global finalizer either, passthrough.
+struct StagedFormat {
+    route_format: Option<Arc<FormatPipeline>>,
+    global_format: Option<Arc<FormatPipeline>>,
+    inner: Arc<dyn Sink<FormattedEntry>>,
+}
+
+impl Sink<Staged> for StagedFormat {
+    fn offer(&self, staged: Staged) -> Offer {
+        let enriched = (*staged.enriched).clone();
+        let entry = match (&self.route_format, &self.global_format) {
+            (Some(rf), _) => match rf.transform(enriched) {
+                Some(transformed) => rf.finalize(transformed),
+                None => return Offer::Filtered,
             },
+            (None, Some(gf)) => gf.finalize(enriched),
+            (None, None) => FormattedEntry::new(enriched, None),
+        };
+        self.inner.offer(entry)
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// Immutable routing state for the hot dispatch path. Held by `Logger`
+/// behind an `ArcSwap`: `log()` does a single lock-free `load_full`, then
+/// dispatches against the loaded `Routing`. A `Block`-policy park holds only
+/// this `Arc`, never a lock, so a parked producer can't stall admin
+/// operations. Admin operations rebuild a `Routing` and `store` it under a
+/// serialising mutex.
+pub(crate) struct Routing {
+    pub(crate) routes: Vec<Arc<Route>>,
+    /// One gate-format-queue chain per route.
+    fanout: Fanout<Staged>,
+    pub(crate) global_format: Option<Arc<FormatPipeline>>,
+    pub(crate) global_level: Option<String>,
+    pub(crate) levels: Option<LoggerLevels>,
+    /// Entries logged before any transport was admitted. Drained into the
+    /// routes the moment the first transport arrives.
+    pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+    pub(crate) event_senders: EventSenders,
+}
+
+impl Routing {
+    pub(crate) fn new(
+        routes: Vec<Arc<Route>>,
+        global_format: Option<Arc<FormatPipeline>>,
+        global_level: Option<String>,
+        levels: Option<LoggerLevels>,
+        buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+        event_senders: EventSenders,
+    ) -> Self {
+        let shared_levels = levels.clone().map(Arc::new);
+        let sinks = routes
+            .iter()
+            .map(|route| {
+                let queued: Arc<dyn Sink<FormattedEntry>> = Arc::new(route.queued.clone());
+                let format: Arc<dyn Sink<Staged>> = Arc::new(StagedFormat {
+                    route_format: route.format.clone(),
+                    global_format: global_format.clone(),
+                    inner: queued,
+                });
+                Arc::new(LevelGate {
+                    levels: shared_levels.clone(),
+                    effective: route.level.clone().or_else(|| global_level.clone()),
+                    inner: format,
+                }) as Arc<dyn Sink<Staged>>
+            })
+            .collect();
+        Self {
+            routes,
+            fanout: Fanout::new(sinks),
+            global_format,
+            global_level,
+            levels,
+            buffer,
+            event_senders,
+        }
+    }
+
+    /// Clone the routing with a different route list, reusing the (small)
+    /// global format/level/levels and the shared buffer/event_senders. Used
+    /// by `add`/`remove`/`close` to publish a new route list.
+    pub(crate) fn with_routes(&self, routes: Vec<Arc<Route>>) -> Self {
+        Self::new(
+            routes,
+            self.global_format.clone(),
+            self.global_level.clone(),
+            self.levels.clone(),
+            Arc::clone(&self.buffer),
+            Arc::clone(&self.event_senders),
+        )
+    }
+
+    /// Stage 1 of the two-pass format (ADR 0008): run the **global transforms**
+    /// once, so a time- or state-dependent transform (`timestamp`, a sampling
+    /// filter) is evaluated a single time and every route observes the same
+    /// result. `None` when a global transform drops the entry.
+    fn stage(&self, entry: &Arc<LogInfo>) -> Option<Staged> {
+        let enriched = match &self.global_format {
+            Some(gf) => Arc::new(gf.transform((**entry).clone())?),
             None => Arc::clone(entry),
         };
+        Some(Staged {
+            original: Arc::clone(entry),
+            enriched,
+        })
+    }
 
-        let mut deferred_blocks: Vec<(usize, SlotMessage)> = Vec::new();
-
-        // Phase 1: compose the transport stage on `enriched`, try-push.
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if !self.passes_level(&entry.level, slot.level.as_ref()) {
-                continue;
-            }
-            let Some(formatted) = self.format_for(slot, &enriched) else {
-                continue;
-            };
-            if let Some(deferred) = self.try_push_to_slot(slot, SlotMessage::Entry(formatted)) {
-                deferred_blocks.push((idx, deferred));
-            }
-        }
-
-        // Phase 2: block the caller for each Block-saturated slot.
-        for (idx, msg) in deferred_blocks {
-            let slot = &self.slots[idx];
-            if slot.mailbox_tx.push_blocking(msg).is_ok() {
-                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-            }
+    /// Offer one entry to every route, then park the calling thread for each
+    /// `Block` route whose mailbox was full. Other routes already have the
+    /// entry, so a slow route paces only the caller (ADR 0002). The per-route
+    /// workers run independently, so the total wait is the slowest drain, not
+    /// the sum (ADR 0003).
+    pub(crate) fn dispatch_entry(&self, entry: &Arc<LogInfo>) {
+        if let Some(staged) = self.stage(entry) {
+            self.fanout.offer(staged).block();
         }
     }
 
-    /// Async twin of [`dispatch_entry`]. Phase 1 is identical — non-blocking
-    /// `try_push` to every admitted slot, with drop policies resolved inline.
-    /// Phase 2 **awaits** each `Block`-saturated slot's mailbox (yielding the
-    /// task) instead of parking the caller's thread, and `join`s those waits so
-    /// a slow slot does not serialise the rest (ADR 0003's parallelism, ADR
-    /// 0009's cooperative backpressure).
-    ///
-    /// [`dispatch_entry`]: Routing::dispatch_entry
+    /// Async twin of [`dispatch_entry`](Routing::dispatch_entry): a saturated
+    /// `Block` route is awaited instead of parking the thread (ADR 0009).
     #[cfg(feature = "async-log")]
     pub(crate) async fn dispatch_entry_async(&self, entry: &Arc<LogInfo>) {
-        // Stage 1: global transforms, once. Drop here skips every slot.
-        let enriched: Arc<LogInfo> = match &self.global_format {
-            Some(gf) => match gf.transform((**entry).clone()) {
-                Some(transformed) => Arc::new(transformed),
-                None => return,
-            },
-            None => Arc::clone(entry),
-        };
-
-        let mut deferred_blocks: Vec<(usize, SlotMessage)> = Vec::new();
-
-        // Phase 1: identical to the sync path.
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if !self.passes_level(&entry.level, slot.level.as_ref()) {
-                continue;
-            }
-            let Some(formatted) = self.format_for(slot, &enriched) else {
-                continue;
-            };
-            if let Some(deferred) = self.try_push_to_slot(slot, SlotMessage::Entry(formatted)) {
-                deferred_blocks.push((idx, deferred));
-            }
-        }
-
-        if deferred_blocks.is_empty() {
-            return;
-        }
-
-        // Phase 2: await room per Block-saturated slot, in parallel. Each future
-        // owns an `Arc` clone of its slot, so nothing borrows `self` across the
-        // await.
-        let sends = deferred_blocks.into_iter().map(|(idx, msg)| {
-            let slot = Arc::clone(&self.slots[idx]);
-            async move {
-                // Count a cancellation (future dropped mid-await) unless the
-                // send returns first (ADR 0009's cancellation contract).
-                let mut guard = CancelGuard::armed(&slot.stats);
-                let sent = slot.mailbox_tx.send(msg).await;
-                guard.disarm();
-                if sent.is_ok() {
-                    slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        });
-        futures::future::join_all(sends).await;
-    }
-
-    /// Non-blocking push of a prepared `Entry` message to a single slot.
-    /// Returns `Some(msg)` only when the slot is `Block`-policy and the
-    /// mailbox is full — caller must then call `push_blocking` in phase 2.
-    /// Returns `None` on any other outcome (success, drop policy, slot torn
-    /// down) — all of which the caller treats as "done" for this slot.
-    fn try_push_to_slot(&self, slot: &TransportSlot, msg: SlotMessage) -> Option<SlotMessage> {
-        match slot.mailbox_tx.try_push(msg) {
-            Ok(()) => {
-                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                if slot.was_saturated.swap(false, Ordering::Relaxed) {
-                    emit_event(
-                        &self.event_senders,
-                        BackpressureEvent::Recovered { handle: slot.handle },
-                    );
-                }
-                None
-            }
-            Err(TryPushError::Full(msg)) => {
-                if !slot.was_saturated.swap(true, Ordering::Relaxed) {
-                    emit_event(
-                        &self.event_senders,
-                        BackpressureEvent::Saturated { handle: slot.handle },
-                    );
-                }
-                match slot.overflow {
-                    OverflowPolicy::Block => Some(msg),
-                    OverflowPolicy::DropNewest => {
-                        slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
-                        None
-                    }
-                    OverflowPolicy::DropOldest => {
-                        match slot
-                            .mailbox_tx
-                            .force_push_dropping_oldest(msg, SlotMessage::is_droppable)
-                        {
-                            ForcePush::Pushed => {
-                                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                            }
-                            ForcePush::Evicted(_) => {
-                                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                                slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
-                            }
-                            // Mailbox holds only flush/close barriers: the new entry
-                            // is the one dropped.
-                            ForcePush::Rejected(_) => {
-                                slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        None
-                    }
-                }
-            }
-            Err(TryPushError::Closed(_)) => None, // pump gone — slot torn down
+        if let Some(staged) = self.stage(entry) {
+            self.fanout.offer(staged).wait().await;
         }
     }
 
     /// Drain entries that were logged before any transport was admitted.
-    /// Called from the admin path after `admit` lands the first slot.
-    pub(crate) fn drain_buffer_to_slots(&self) {
+    /// Called from the admin path after the first route is admitted.
+    pub(crate) fn drain_buffer_to_routes(&self) {
         let buffered: Vec<Arc<LogInfo>> = {
             let mut buf = self.buffer.lock().unwrap();
             buf.drain(..).collect()
@@ -663,7 +461,7 @@ impl Routing {
             return;
         }
 
-        if self.slots.is_empty() {
+        if self.routes.is_empty() {
             self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
             eprintln!(
                 "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
@@ -675,18 +473,15 @@ impl Routing {
         self.dispatch_entry(&entry);
     }
 
-    /// Async twin of [`process_entry`]: same empty-message gate and
-    /// no-transport buffering; a saturated `Block` slot is awaited rather than
-    /// blocked on. The `Logger::log_async` happy path runs through here.
-    ///
-    /// [`process_entry`]: Routing::process_entry
+    /// Async twin of [`process_entry`](Routing::process_entry). The
+    /// `Logger::log_async` happy path runs through here.
     #[cfg(feature = "async-log")]
     pub(crate) async fn process_entry_async(&self, entry: Arc<LogInfo>) {
         if entry.message.is_empty() && entry.meta.is_empty() {
             return;
         }
 
-        if self.slots.is_empty() {
+        if self.routes.is_empty() {
             self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
             eprintln!(
                 "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
@@ -698,58 +493,27 @@ impl Routing {
         self.dispatch_entry_async(&entry).await;
     }
 
-    /// Send `Flush` barriers into every slot, then block the calling
-    /// thread on every pump's ack. Uses `push_blocking` (not `try_push`)
-    /// so the barrier always lands, even when the mailbox is full.
+    /// Flush every route and block the calling thread until each worker acks.
     pub(crate) fn flush_all_sync(&self) {
-        let mut acks = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let (tx, rx) = oneshot::channel();
-            if slot.mailbox_tx.push_blocking(SlotMessage::Flush(tx)).is_ok() {
-                acks.push(rx);
-            }
-        }
-        if acks.is_empty() {
+        if self.routes.is_empty() {
             return;
         }
-        futures::executor::block_on(async move {
-            for rx in acks {
-                let _ = rx.await;
-            }
-        });
+        futures::executor::block_on(self.fanout.flush());
     }
 }
 
-/// Tear down every slot: send `Close`, then join every pump in parallel.
-///
-/// Sends are serialised (sync `push_blocking`), but each `push_blocking`
-/// is brief — the mailbox is bounded and Close is one message. The
-/// parallel piece that matters is awaiting `worker_done`: each pump runs
-/// `writer.close()` (which drives `WritableSink::close`), and one slow
-/// transport shouldn't compound shutdown latency for the others.
-pub(crate) fn close_slots_sync(
-    slots: Vec<Arc<TransportSlot>>,
-    stats_map: &TransportStatsMap,
-) {
-    if slots.is_empty() {
+/// Tear down every route: flush and close each in parallel, then drop its
+/// stats entry. One slow transport doesn't compound shutdown latency for the
+/// others.
+pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+    if routes.is_empty() {
         return;
     }
-    let mut handles = Vec::with_capacity(slots.len());
-    let mut dones = Vec::with_capacity(slots.len());
-    for slot in &slots {
-        handles.push(slot.handle);
-        let _ = slot.mailbox_tx.push_blocking(SlotMessage::Close);
-        if let Some(rx) = slot.worker_done.lock().take() {
-            dones.push(rx);
-        }
-    }
-    if !dones.is_empty() {
-        futures::executor::block_on(async move {
-            let _ = futures::future::join_all(dones).await;
-        });
-    }
+    futures::executor::block_on(async {
+        futures::future::join_all(routes.iter().map(|r| r.queued.close())).await;
+    });
     let mut map = stats_map.write().unwrap();
-    for h in handles {
-        map.remove(&h);
+    for route in &routes {
+        map.remove(&route.handle);
     }
 }

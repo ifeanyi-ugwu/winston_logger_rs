@@ -7,6 +7,8 @@ mod logger_options;
 mod logger_transport;
 mod mailbox;
 mod pipeline;
+mod queued;
+mod sink;
 pub mod transports;
 
 #[cfg(feature = "log-backend")]
@@ -26,6 +28,8 @@ pub use logform as format;
 pub use logger::Logger;
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::LoggerTransport;
+pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};
+pub use sink::{Fanout, Formatted, Offer, Pending, Sink, WriteSink};
 pub use pipeline::{
     default_spawner, pooled_spawner, single_threaded_spawner, BackpressureEvent, SpawnFn,
     TransportStats,

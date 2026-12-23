@@ -6,7 +6,7 @@ use winston_transport::{DynQueryHandle, Transport};
 
 use crate::{
     logger_options::OverflowPolicy,
-    pipeline::{make_worker_builder, TransportWorkerBuilder, DEFAULT_TRANSPORT_QUEUE_CAPACITY},
+    queued::{make_worker_builder, TransportWorkerBuilder, DEFAULT_TRANSPORT_QUEUE_CAPACITY},
 };
 
 /// Configuration the Logger holds about a registered transport.
