@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 to 4 are implemented. Step 5 is partly implemented: `MEDIUM`, no `start`, `Queryable`/`Ingestible`, `Format<In>`, `Retry`, `on_error` and the direct console sink are in; `Transport<E>` and batching in the worker are not. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Proposed. Migration steps 1 to 5 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
@@ -89,7 +89,8 @@ complete format too, but it fuses the stages and runs the transform per transpor
 ```rust
 trait Transport<E = FormattedEntry>: Send + 'static {
     const MEDIUM: Medium;                       // Local | Remote, required
-    fn write(&mut self, entry: E) -> impl Future<Output = Result<(), TransportError>> + Send;
+    fn log(&mut self, entry: E) -> impl Future<Output = Result<(), TransportError>> + Send;
+    fn log_batch(&mut self, entries: Vec<E>) -> impl Future<Output = Result<(), TransportError>> + Send;
     fn flush(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send;
     fn close(self) -> impl Future<Output = Result<(), TransportError>> + Send;
 }
@@ -97,12 +98,17 @@ trait Queryable    { fn query_handle(&self) -> Box<dyn DynQueryHandle>; }
 trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 ```
 
-- `TransportError` is winston's own type. An `Err` from `write` is reported and the
+- `TransportError` is winston's own type. An `Err` from `log` is reported and the
   transport continues.
 - There is no `start`. A transport that needs a connection opens it lazily on the first
-  `write` and retries on the next, so a failed startup recovers.
+  `log` and retries on the next, so a failed startup recovers.
 - `Queryable` and `Ingestible` are optional capabilities. `Transport` carries neither.
   `LoggerTransport::queryable(t)` requires `T: Queryable`.
+- `E` is `FormattedEntry` or `LogInfo` (`TransportEntry`). A route feeding a
+  `Transport<LogInfo>`, registered with `LoggerTransport::structured`, skips the
+  terminal format.
+- `log_batch` receives the entries that were already queued when the worker woke, up to
+  64. The default calls `log` for each. A store with a bulk path overrides it.
 - `winston_transport` has no streams dependency.
 
 ### L3 Queue

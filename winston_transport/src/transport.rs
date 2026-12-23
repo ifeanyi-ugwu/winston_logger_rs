@@ -97,6 +97,32 @@ impl From<TransportError> for StreamError {
     }
 }
 
+/// What a transport receives for each entry. [`FormattedEntry`] carries the
+/// rendered line for string sinks; [`LogInfo`] carries the structured record
+/// alone, and a route feeding it never renders.
+pub trait TransportEntry: Send + 'static {
+    /// Whether the route must run its terminal format to produce this entry.
+    const RENDERS: bool;
+
+    fn from_formatted(entry: FormattedEntry) -> Self;
+}
+
+impl TransportEntry for FormattedEntry {
+    const RENDERS: bool = true;
+
+    fn from_formatted(entry: FormattedEntry) -> Self {
+        entry
+    }
+}
+
+impl TransportEntry for LogInfo {
+    const RENDERS: bool = false;
+
+    fn from_formatted(entry: FormattedEntry) -> Self {
+        entry.info
+    }
+}
+
 /// The transport contract — what a log destination implements.
 ///
 /// A transport receives each already-formatted entry through [`log`](Transport::log)
@@ -105,6 +131,10 @@ impl From<TransportError> for StreamError {
 /// level gate and carries both the rendered line (`entry.to_string()`) and the
 /// structured record (`entry.info`) — the impl chooses which to persist. A
 /// string sink writes `entry.to_string()`; a structured sink reads `entry.info`.
+///
+/// `E` is the entry type. The default, [`FormattedEntry`], suits a string sink.
+/// A structured sink implements `Transport<LogInfo>` and receives the record
+/// without a rendered line, so the route skips rendering for it.
 ///
 /// A transport never touches queueing or threading. The Logger runs one worker
 /// task per transport that calls `log` for each entry in order,
@@ -117,7 +147,7 @@ impl From<TransportError> for StreamError {
 ///
 /// Optionally a transport also implements [`Queryable`] to expose a streaming
 /// query over past entries, and [`Ingestible`] to accept out-of-band batches.
-pub trait Transport: Send + Sync + 'static {
+pub trait Transport<E = FormattedEntry>: Send + Sync + 'static {
     /// Where this transport writes. Selects the default overflow policy:
     /// [`Medium::Local`] blocks the caller when the queue is full,
     /// [`Medium::Remote`] drops the newest entry. Required, so a new transport
@@ -129,7 +159,27 @@ pub trait Transport: Send + Sync + 'static {
     /// Leaving the returned future unresolved applies backpressure — the stream
     /// won't pull the next entry until it resolves. Returning `Err` surfaces to
     /// the stream as a write error.
-    fn log(&mut self, entry: FormattedEntry) -> impl Future<Output = TransportResult<()>> + Send;
+    fn log(&mut self, entry: E) -> impl Future<Output = TransportResult<()>> + Send;
+
+    /// Write several entries that were already waiting when the worker woke.
+    /// A transport with a bulk path (a database `insert_many`, one HTTP
+    /// request) overrides this. The default calls [`log`](Transport::log) for
+    /// each entry, keeps going after a failure and returns the first error, so
+    /// one bad entry does not discard the rest.
+    fn log_batch(&mut self, entries: Vec<E>) -> impl Future<Output = TransportResult<()>> + Send
+    where
+        E: Send,
+    {
+        async move {
+            let mut first_error = None;
+            for entry in entries {
+                if let Err(err) = self.log(entry).await {
+                    first_error.get_or_insert(err);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
 
     /// Make every entry accepted so far durable. Called when the Logger flushes,
     /// after all earlier `log` calls have returned. A buffering sink drains its

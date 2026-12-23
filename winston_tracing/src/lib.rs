@@ -159,13 +159,13 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 /// ```rust,no_run
 /// use tracing_subscriber::prelude::*;
 /// use winston_tracing::DirectLayer;
-/// use winston::{default_spawner, transports};
+/// use winston::{default_spawner, WriteSink};
 ///
 /// tracing_subscriber::registry()
 ///     .with(
 ///         DirectLayer::builder(default_spawner())
 ///             .format(logform::json())
-///             .transport(transports::stdout())
+///             .sink(WriteSink::new(std::io::stdout()))
 ///             .build(),
 ///     )
 ///     .init();

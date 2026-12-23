@@ -209,6 +209,17 @@ impl<T> Drop for MailboxSender<T> {
     }
 }
 
+impl<T> MailboxReceiver<T> {
+    /// Pops the next queued message without waiting.
+    pub(crate) fn try_next(&mut self) -> Option<T> {
+        let msg = self.inner.queue.lock().pop_front()?;
+        self.inner.producer_condvar.notify_one();
+        #[cfg(feature = "async-log")]
+        self.inner.room.notify_additional(1);
+        Some(msg)
+    }
+}
+
 impl<T> Stream for MailboxReceiver<T> {
     type Item = T;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {

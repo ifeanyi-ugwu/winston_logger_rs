@@ -7,7 +7,7 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use logform::FormattedEntry;
-use winston_transport::Transport;
+use winston_transport::{Transport, TransportEntry};
 
 use crate::{
     logger::TransportHandle,
@@ -36,12 +36,19 @@ pub(crate) type TransportWorkerBuilder = Box<
 /// `LoggerTransport::with_queue_capacity`.
 pub const DEFAULT_TRANSPORT_QUEUE_CAPACITY: usize = 1024;
 
-pub(crate) fn make_worker_builder<T>(transport: T) -> TransportWorkerBuilder
+pub(crate) fn make_worker_builder<E, T>(transport: T) -> TransportWorkerBuilder
 where
-    T: Transport,
+    E: TransportEntry,
+    T: Transport<E>,
 {
-    Box::new(move |mailbox_rx, done, stats| Box::pin(worker(transport, mailbox_rx, done, stats)))
+    Box::new(move |mailbox_rx, done, stats| {
+        Box::pin(worker::<E, T>(transport, mailbox_rx, done, stats))
+    })
 }
+
+/// Most entries handed to one `log_batch` call. Bounds how long a barrier waits
+/// behind a batch and how much one bulk write holds.
+const MAX_BATCH: usize = 64;
 
 /// Message from the offer path to a queue's worker.
 pub(crate) enum SlotMessage {
@@ -68,16 +75,50 @@ impl SlotMessage {
 /// runs the transport's `flush` after every earlier entry has been written.
 /// `Close` runs `close` and ends the worker; a mailbox closed without `Close`
 /// is treated the same way.
-async fn worker<T: Transport>(
+async fn worker<E: TransportEntry, T: Transport<E>>(
     mut transport: T,
     mut mailbox_rx: MailboxReceiver<SlotMessage>,
     done: oneshot::Sender<()>,
     stats: Arc<TransportStatsInner>,
 ) {
-    while let Some(msg) = mailbox_rx.next().await {
+    // A barrier read while collecting a batch is handled after the batch.
+    let mut carried = None;
+    loop {
+        let msg = match carried.take() {
+            Some(msg) => msg,
+            None => match mailbox_rx.next().await {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         match msg {
             SlotMessage::Entry(entry) => {
-                if let Err(err) = transport.log(entry).await {
+                let first = E::from_formatted(entry);
+                // A lone entry is written without allocating a batch.
+                let result = match mailbox_rx.try_next() {
+                    None => transport.log(first).await,
+                    Some(SlotMessage::Entry(second)) => {
+                        let mut batch = vec![first, E::from_formatted(second)];
+                        while batch.len() < MAX_BATCH {
+                            match mailbox_rx.try_next() {
+                                Some(SlotMessage::Entry(next)) => {
+                                    batch.push(E::from_formatted(next))
+                                }
+                                Some(barrier) => {
+                                    carried = Some(barrier);
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        transport.log_batch(batch).await
+                    }
+                    Some(barrier) => {
+                        carried = Some(barrier);
+                        transport.log(first).await
+                    }
+                };
+                if let Err(err) = result {
                     stats.record_failure(TransportOp::Log, &err);
                 }
             }
@@ -124,14 +165,14 @@ pub struct Queued {
 impl Queued {
     /// Spawn a worker for `transport` on `spawn`. `capacity` is clamped to at
     /// least 1.
-    pub fn new<T: Transport>(
+    pub fn new<E: TransportEntry, T: Transport<E>>(
         transport: T,
         spawn: &SpawnFn,
         capacity: usize,
         overflow: OverflowPolicy,
     ) -> Self {
         Self::spawn(
-            make_worker_builder(transport),
+            make_worker_builder::<E, T>(transport),
             spawn,
             capacity,
             overflow,

@@ -138,16 +138,26 @@ impl Transport for MongoDBTransport {
     const MEDIUM: Medium = Medium::Remote;
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        self.log_batch(vec![entry]).await
+    }
+
+    /// One `insert_many` for the entries that queued while the last write ran.
+    async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
         let collection = self.connected().await?;
-        let info = entry.info;
-        let doc = LogDocument {
-            timestamp: Utc::now(),
-            level: info.level,
-            message: info.message,
-            meta: meta_to_doc_map(info.meta),
-        };
+        let docs: Vec<LogDocument> = entries
+            .into_iter()
+            .map(|entry| {
+                let info = entry.info;
+                LogDocument {
+                    timestamp: Utc::now(),
+                    level: info.level,
+                    message: info.message,
+                    meta: meta_to_doc_map(info.meta),
+                }
+            })
+            .collect();
         collection
-            .insert_one(doc)
+            .insert_many(docs)
             .await
             .map_err(TransportError::other)?;
         Ok(())

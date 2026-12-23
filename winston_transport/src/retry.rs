@@ -3,8 +3,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use logform::FormattedEntry;
-
 use crate::{
     DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportResult,
 };
@@ -61,10 +59,14 @@ macro_rules! retrying {
     }};
 }
 
-impl<T: Transport> Transport for Retry<T> {
+impl<E, T> Transport<E> for Retry<T>
+where
+    E: Clone + Send + 'static,
+    T: Transport<E>,
+{
     const MEDIUM: Medium = T::MEDIUM;
 
-    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+    async fn log(&mut self, entry: E) -> TransportResult<()> {
         retrying!(self, self.inner.log(entry.clone()))
     }
 
@@ -92,7 +94,7 @@ impl<T: Ingestible> Ingestible for Retry<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::LogInfo;
+    use logform::{FormattedEntry, LogInfo};
 
     struct FailsFirst {
         failures_left: usize,

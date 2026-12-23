@@ -3,7 +3,7 @@ use std::{fmt, sync::Arc};
 use logform::FormattedEntry;
 use logform::{FormatPipeline, IntoFormatPipeline};
 use parking_lot::Mutex;
-use winston_transport::{DynQueryHandle, Medium, Queryable, Transport};
+use winston_transport::{DynQueryHandle, Medium, Queryable, Transport, TransportEntry};
 
 use crate::{
     logger_options::OverflowPolicy,
@@ -38,21 +38,24 @@ pub struct LoggerTransport {
     overflow_policy: OverflowPolicy,
     queue_capacity: usize,
     on_error: Option<ErrorHook>,
+    renders: bool,
 }
 
 impl LoggerTransport {
-    pub fn new<T>(transport: T) -> Self
+    pub fn new<E, T>(transport: T) -> Self
     where
-        T: Transport,
+        E: TransportEntry,
+        T: Transport<E>,
     {
         Self {
-            backend: Arc::new(Mutex::new(Some(Backend::Worker(make_worker_builder(
-                transport,
-            ))))),
+            renders: E::RENDERS,
+            backend: Arc::new(Mutex::new(Some(Backend::Worker(
+                make_worker_builder::<E, T>(transport),
+            )))),
             query_handle: None,
             level: None,
             format: None,
-            overflow_policy: match T::MEDIUM {
+            overflow_policy: match <T as Transport<E>>::MEDIUM {
                 Medium::Local => OverflowPolicy::Block,
                 Medium::Remote => OverflowPolicy::DropNewest,
             },
@@ -61,13 +64,23 @@ impl LoggerTransport {
         }
     }
 
+    /// Register a transport that takes the structured [`LogInfo`](logform::LogInfo)
+    /// record. The route never renders a line for it, so a structured store pays
+    /// nothing for the format's terminal step.
+    pub fn structured<T>(transport: T) -> Self
+    where
+        T: Transport<logform::LogInfo>,
+    {
+        Self::new::<logform::LogInfo, T>(transport)
+    }
+
     /// Deliver to `sink` on the calling thread, with no queue and no worker.
     /// The entry is written before `log` returns, so it survives a crash that
     /// follows, and a slow sink slows the caller. Use it for a terminal. The
     /// overflow policy and queue capacity do not apply, and `on_error` is not
     /// called: a failed write is counted in `failed_total`.
     pub fn from_sink(sink: impl Sink<FormattedEntry> + 'static) -> Self {
-        let mut this = Self::new(NoTransport);
+        let mut this = Self::new::<FormattedEntry, _>(NoTransport);
         this.backend = Arc::new(Mutex::new(Some(Backend::Direct(Arc::new(sink)))));
         this
     }
@@ -82,12 +95,13 @@ impl LoggerTransport {
     /// use winston::{transports::stdout, LoggerTransport};
     /// let _ = LoggerTransport::queryable(stdout());
     /// ```
-    pub fn queryable<T>(transport: T) -> Self
+    pub fn queryable<E, T>(transport: T) -> Self
     where
-        T: Transport + Queryable,
+        E: TransportEntry,
+        T: Transport<E> + Queryable,
     {
         let query_handle: Arc<dyn DynQueryHandle> = Arc::from(transport.query_handle());
-        let mut this = Self::new(transport);
+        let mut this = Self::new::<E, T>(transport);
         this.query_handle = Some(query_handle);
         this
     }
@@ -133,6 +147,10 @@ impl LoggerTransport {
     {
         self.on_error = Some(Arc::new(hook));
         self
+    }
+
+    pub(crate) fn renders(&self) -> bool {
+        self.renders
     }
 
     pub(crate) fn error_hook(&self) -> Option<&ErrorHook> {

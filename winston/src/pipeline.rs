@@ -232,6 +232,8 @@ pub(crate) struct Route {
     /// Read side of the transport, extracted before the worker took ownership.
     pub(crate) query_handle: Option<Arc<dyn DynQueryHandle>>,
     pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
+    /// Whether the transport wants a rendered line; see `TransportEntry::RENDERS`.
+    pub(crate) renders: bool,
 }
 
 /// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
@@ -251,6 +253,7 @@ pub(crate) fn build_route(
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
     let on_error = transport.error_hook().cloned();
+    let renders = transport.renders();
     let backend = transport.take_backend()?;
 
     let stats = stats_map
@@ -281,6 +284,7 @@ pub(crate) fn build_route(
         format,
         query_handle,
         sink,
+        renders,
     }))
 }
 
@@ -378,6 +382,9 @@ impl Sink<Staged> for LevelGate {
 struct StagedFormat {
     route_format: Option<Arc<FormatPipeline>>,
     global_format: Option<Arc<FormatPipeline>>,
+    /// False for a structured transport: only the route's transforms run, and
+    /// no line is rendered.
+    renders: bool,
     inner: Arc<dyn Sink<FormattedEntry>>,
 }
 
@@ -385,9 +392,12 @@ impl Sink<Staged> for StagedFormat {
     fn offer(&self, staged: Staged) -> Offer {
         let enriched = (*staged.enriched).clone();
         let entry = match (&self.route_format, &self.global_format) {
+            (Some(rf), _) if !self.renders => rf
+                .transform(enriched)
+                .map(|info| FormattedEntry::new(info, None)),
             (Some(rf), _) => rf.apply(enriched),
-            (None, Some(gf)) => gf.finalize(enriched),
-            (None, None) => Some(FormattedEntry::new(enriched, None)),
+            (None, Some(gf)) if self.renders => gf.finalize(enriched),
+            _ => Some(FormattedEntry::new(enriched, None)),
         };
         match entry {
             Some(entry) => self.inner.offer(entry),
@@ -447,6 +457,7 @@ impl Routing {
                 let format: Arc<dyn Sink<Staged>> = Arc::new(StagedFormat {
                     route_format: route.format.clone(),
                     global_format: global_format.clone(),
+                    renders: route.renders,
                     inner: queued,
                 });
                 Arc::new(LevelGate {
