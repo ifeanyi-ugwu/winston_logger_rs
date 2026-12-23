@@ -949,6 +949,32 @@ mod tests {
         );
     }
 
+    struct Relevel(&'static str);
+    impl logform::Format<LogInfo> for Relevel {
+        type Out = LogInfo;
+        fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
+            info.level = self.0.to_string();
+            Some(info)
+        }
+    }
+
+    #[test]
+    fn test_level_gate_reads_the_level_before_global_transforms() {
+        let transport = TestTransport::new();
+        let logger = Logger::builder()
+            .level("info")
+            .format(Relevel("debug").into_pipeline())
+            .transport(transport.clone())
+            .build();
+
+        logger.log(LogInfo::new("error", "hello"));
+        logger.flush().unwrap();
+
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, "debug");
+    }
+
     #[test]
     fn test_global_transform_runs_once_across_transports() {
         // Layer 1 dedup: the global transform runs once per log(), not once per

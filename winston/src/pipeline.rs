@@ -319,11 +319,12 @@ impl Sink<FormattedEntry> for Counted {
     }
 }
 
-/// An entry after the global transforms ran once. The level gate reads the
-/// original level, before any transform could change it.
+/// An entry after the global transforms ran once. `severity` is that of the
+/// level the entry was logged at, which the level gate reads even when a
+/// transform rewrites the level.
 #[derive(Clone)]
 struct Staged {
-    original: Arc<LogInfo>,
+    severity: Option<u8>,
     enriched: Arc<LogInfo>,
 }
 
@@ -336,17 +337,14 @@ struct LevelGate {
 }
 
 impl LevelGate {
-    fn passes(&self, entry_level: &str) -> bool {
+    fn passes(&self, severity: Option<u8>) -> bool {
         let Some(levels) = &self.levels else {
             return true;
         };
         let Some(effective) = &self.effective else {
             return true;
         };
-        match (
-            levels.get_severity(entry_level),
-            levels.get_severity(effective),
-        ) {
+        match (severity, levels.get_severity(effective)) {
             (Some(entry_sev), Some(req_sev)) => entry_sev <= req_sev,
             _ => false,
         }
@@ -355,7 +353,7 @@ impl LevelGate {
 
 impl Sink<Staged> for LevelGate {
     fn offer(&self, staged: Staged) -> Offer {
-        if self.passes(&staged.original.level) {
+        if self.passes(staged.severity) {
             self.inner.offer(staged)
         } else {
             Offer::Filtered
@@ -390,7 +388,8 @@ struct StagedFormat {
 
 impl Sink<Staged> for StagedFormat {
     fn offer(&self, staged: Staged) -> Offer {
-        let enriched = (*staged.enriched).clone();
+        // Copies only while another route still holds the entry.
+        let enriched = Arc::unwrap_or_clone(staged.enriched);
         let entry = match (&self.route_format, &self.global_format) {
             (Some(rf), _) if !self.renders => rf
                 .transform(enriched)
@@ -509,15 +508,16 @@ impl Routing {
     /// once, so a time- or state-dependent transform (`timestamp`, a sampling
     /// filter) is evaluated a single time and every route observes the same
     /// result. `None` when a global transform drops the entry.
-    fn stage(&self, entry: &Arc<LogInfo>) -> Option<Staged> {
+    fn stage(&self, entry: Arc<LogInfo>) -> Option<Staged> {
+        let severity = self
+            .levels
+            .as_ref()
+            .and_then(|levels| levels.get_severity(&entry.level));
         let enriched = match &self.global_format {
-            Some(gf) => Arc::new(gf.transform((**entry).clone())?),
-            None => Arc::clone(entry),
+            Some(gf) => Arc::new(gf.transform(Arc::unwrap_or_clone(entry))?),
+            None => entry,
         };
-        Some(Staged {
-            original: Arc::clone(entry),
-            enriched,
-        })
+        Some(Staged { severity, enriched })
     }
 
     /// Offer one entry to every route, then park the calling thread for each
@@ -525,7 +525,7 @@ impl Routing {
     /// entry, so a slow route paces only the caller (ADR 0002). The per-route
     /// workers run independently, so the total wait is the slowest drain, not
     /// the sum (ADR 0003).
-    pub(crate) fn dispatch_entry(&self, entry: &Arc<LogInfo>) {
+    pub(crate) fn dispatch_entry(&self, entry: Arc<LogInfo>) {
         if let Some(staged) = self.stage(entry) {
             self.fanout.offer(staged).block();
         }
@@ -534,7 +534,7 @@ impl Routing {
     /// Async twin of [`dispatch_entry`](Routing::dispatch_entry): a saturated
     /// `Block` route is awaited instead of parking the thread (ADR 0009).
     #[cfg(feature = "async-log")]
-    pub(crate) async fn dispatch_entry_async(&self, entry: &Arc<LogInfo>) {
+    pub(crate) async fn dispatch_entry_async(&self, entry: Arc<LogInfo>) {
         if let Some(staged) = self.stage(entry) {
             self.fanout.offer(staged).wait().await;
         }
@@ -548,7 +548,7 @@ impl Routing {
             buf.drain(..).collect()
         };
         for entry in &buffered {
-            self.dispatch_entry(entry);
+            self.dispatch_entry(Arc::clone(entry));
         }
     }
 
@@ -568,7 +568,7 @@ impl Routing {
             return;
         }
 
-        self.dispatch_entry(&entry);
+        self.dispatch_entry(entry);
     }
 
     /// Async twin of [`process_entry`](Routing::process_entry). The
@@ -588,7 +588,7 @@ impl Routing {
             return;
         }
 
-        self.dispatch_entry_async(&entry).await;
+        self.dispatch_entry_async(entry).await;
     }
 
     /// Flush every route: resolves when each worker has written earlier

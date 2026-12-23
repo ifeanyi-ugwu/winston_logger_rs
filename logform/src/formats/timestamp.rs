@@ -1,7 +1,7 @@
 use super::Format;
 use crate::LogInfo;
 use chrono::Utc;
-use serde_json::json;
+use serde_json::Value;
 
 #[derive(Clone, Default)]
 pub struct Timestamp {
@@ -35,11 +35,15 @@ impl Timestamp {
         };
 
         // Always set the timestamp field
-        info.meta.insert("timestamp".to_string(), json!(&timestamp));
-
-        // Set alias if provided
-        if let Some(alias) = &self.alias {
-            info.meta.insert(alias.clone(), json!(&timestamp));
+        let timestamp = Value::String(timestamp);
+        match &self.alias {
+            Some(alias) => {
+                info.meta.insert("timestamp", timestamp.clone());
+                info.meta.insert(alias.clone(), timestamp);
+            }
+            None => {
+                info.meta.insert("timestamp", timestamp);
+            }
         }
 
         Some(info)
