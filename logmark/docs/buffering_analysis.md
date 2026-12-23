@@ -9,6 +9,10 @@ tracing-appender 0.2.3, slog 2.7.0 + slog-json 2.6.1 + slog-async 2.8.0, winston
 **Test environment:** macOS 12.x, Apple M-series, release build (`cargo build --release`)
 **Author:** ifeanyi ugwu
 
+> This analysis describes an earlier harness at the commit above, and winston 0.8.
+> Its account of fern is wrong: fern flushes after every record. The current
+> harness gives every logger the same buffering; see [design.md](design.md).
+
 ---
 
 ## Abstract

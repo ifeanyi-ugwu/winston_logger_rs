@@ -10,23 +10,12 @@ env_logger = "0.11.5"
 fern = "0.7.1"
 log = { version = "0.4.22", features = ["kv"] }
 rand = "0.8.5"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tabled = "0.20"
-tikv-jemalloc-ctl = { version = "0.6.0", features = ["stats"] }
 slog = "2.7.0"
 slog-async = "2.8.0"
 slog-json = "2.6.1"
-slog-term = "2.9.1"
 tracing = "0.1.40"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json"] }
 winston = { path = "../winston" }
-
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6.0"
-
-[profile.bench]
-debug = true
-
-[profile.release]
-debug = true

@@ -1,7 +1,10 @@
 run:
-	@cargo run --release
+	@cargo run --release -- run
 
-run-dev:
-	@cargo run
+quick:
+	@cargo run --release -- run --quick
 
-.PHONY: run run-dev
+verify:
+	@cargo run -- verify
+
+.PHONY: run quick verify
