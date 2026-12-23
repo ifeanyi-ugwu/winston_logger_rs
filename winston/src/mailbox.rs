@@ -3,10 +3,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures::stream::Stream;
 use futures::task::AtomicWaker;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 #[cfg(feature = "async-log")]
 use event_listener::Event;
@@ -37,8 +38,25 @@ use event_listener::Event;
 /// would clobber concurrent async producers, which is why the producer-side
 /// `AtomicWaker` was replaced). Closing the sender drains-then-ends the receiver;
 /// dropping the receiver unblocks any waiting producer with an error.
+/// How many messages the consumer takes before it wakes parked producers. A
+/// wake for each one costs a thread switch per message once the queue is full.
+const WAKE_BATCH: usize = 64;
+
+/// The longest a batch is allowed to form. A consumer slower than this wakes
+/// producers on every message.
+const WAKE_AFTER: Duration = Duration::from_millis(1);
+
+struct State<T> {
+    queue: VecDeque<T>,
+    /// Producers parked on `producer_condvar`.
+    parked: usize,
+    /// Messages taken, and time passed, since parked producers were last woken.
+    taken: usize,
+    since: Instant,
+}
+
 pub(crate) struct MailboxInner<T> {
-    queue: Mutex<VecDeque<T>>,
+    state: Mutex<State<T>>,
     capacity: usize,
     consumer_waker: AtomicWaker,
     producer_condvar: Condvar,
@@ -84,7 +102,12 @@ pub(crate) struct SendError<T>(#[allow(dead_code)] pub T);
 
 pub(crate) fn channel<T>(capacity: usize) -> (MailboxSender<T>, MailboxReceiver<T>) {
     let inner = Arc::new(MailboxInner {
-        queue: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+        state: Mutex::new(State {
+            queue: VecDeque::with_capacity(capacity.max(1)),
+            parked: 0,
+            taken: 0,
+            since: Instant::now(),
+        }),
         capacity: capacity.max(1),
         consumer_waker: AtomicWaker::new(),
         producer_condvar: Condvar::new(),
@@ -113,12 +136,12 @@ impl<T> MailboxSender<T> {
         if self.inner.receiver_dropped.load(Ordering::Acquire) {
             return Err(TryPushError::Closed(msg));
         }
-        let mut q = self.inner.queue.lock();
-        if q.len() >= self.inner.capacity {
+        let mut state = self.inner.state.lock();
+        if state.queue.len() >= self.inner.capacity {
             return Err(TryPushError::Full(msg));
         }
-        q.push_back(msg);
-        drop(q);
+        state.queue.push_back(msg);
+        drop(state);
         self.inner.consumer_waker.wake();
         Ok(())
     }
@@ -132,16 +155,16 @@ impl<T> MailboxSender<T> {
         msg: T,
         droppable: impl Fn(&T) -> bool,
     ) -> ForcePush<T> {
-        let mut q = self.inner.queue.lock();
+        let mut state = self.inner.state.lock();
         let mut evicted = None;
-        if q.len() >= self.inner.capacity {
-            match q.iter().position(droppable) {
-                Some(idx) => evicted = q.remove(idx),
+        if state.queue.len() >= self.inner.capacity {
+            match state.queue.iter().position(droppable) {
+                Some(idx) => evicted = state.queue.remove(idx),
                 None => return ForcePush::Rejected(msg),
             }
         }
-        q.push_back(msg);
-        drop(q);
+        state.queue.push_back(msg);
+        drop(state);
         self.inner.consumer_waker.wake();
         match evicted {
             Some(old) => ForcePush::Evicted(old),
@@ -158,15 +181,21 @@ impl<T> MailboxSender<T> {
     pub(crate) fn push_blocking(&self, msg: T) -> Result<(), SendError<T>> {
         let capacity = self.inner.capacity;
         let receiver_dropped = &self.inner.receiver_dropped;
-        let mut q = self.inner.queue.lock();
-        self.inner.producer_condvar.wait_while(&mut q, |q| {
-            q.len() >= capacity && !receiver_dropped.load(Ordering::Acquire)
-        });
+        let mut state = self.inner.state.lock();
+        while state.queue.len() >= capacity && !receiver_dropped.load(Ordering::Acquire) {
+            if state.parked == 0 {
+                state.taken = 0;
+                state.since = Instant::now();
+            }
+            state.parked += 1;
+            self.inner.producer_condvar.wait(&mut state);
+            state.parked -= 1;
+        }
         if receiver_dropped.load(Ordering::Acquire) {
             return Err(SendError(msg));
         }
-        q.push_back(msg);
-        drop(q);
+        state.queue.push_back(msg);
+        drop(state);
         self.inner.consumer_waker.wake();
         Ok(())
     }
@@ -210,13 +239,37 @@ impl<T> Drop for MailboxSender<T> {
 }
 
 impl<T> MailboxReceiver<T> {
-    /// Pops the next queued message without waiting.
-    pub(crate) fn try_next(&mut self) -> Option<T> {
-        let msg = self.inner.queue.lock().pop_front()?;
-        self.inner.producer_condvar.notify_one();
+    /// Takes the oldest message and wakes parked producers when a batch is
+    /// due. A producer parks only on a full queue, which holds enough messages
+    /// to complete any batch no larger than `capacity`.
+    fn pop(&self, mut state: MutexGuard<'_, State<T>>) -> Option<T> {
+        let msg = state.queue.pop_front()?;
+        let inner = &self.inner;
+        let mut wake = false;
+        if state.parked > 0 {
+            state.taken += 1;
+            wake = state.taken >= WAKE_BATCH.min(inner.capacity)
+                || state.since.elapsed() >= WAKE_AFTER;
+            if wake {
+                state.taken = 0;
+                state.since = Instant::now();
+            }
+        }
+        drop(state);
+        if wake {
+            inner.producer_condvar.notify_all();
+        }
+        // One freed slot → wake exactly one more parked async producer
+        // (additive, so a burst of pops releases a matching burst of
+        // producers rather than collapsing to a single wake).
         #[cfg(feature = "async-log")]
-        self.inner.room.notify_additional(1);
+        inner.room.notify_additional(1);
         Some(msg)
+    }
+
+    /// Pops the next queued message without waiting, freeing its slot.
+    pub(crate) fn try_next(&mut self) -> Option<T> {
+        self.pop(self.inner.state.lock())
     }
 }
 
@@ -224,32 +277,18 @@ impl<T> Stream for MailboxReceiver<T> {
     type Item = T;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
-        let mut q = this.inner.queue.lock();
-        if let Some(msg) = q.pop_front() {
-            drop(q);
-            this.inner.producer_condvar.notify_one();
-            // One freed slot → wake exactly one more parked async producer
-            // (additive, so a burst of pops releases a matching burst of
-            // producers rather than collapsing to a single wake).
-            #[cfg(feature = "async-log")]
-            this.inner.room.notify_additional(1);
-            return Poll::Ready(Some(msg));
+        let state = this.inner.state.lock();
+        if !state.queue.is_empty() {
+            return Poll::Ready(this.pop(state));
         }
         if this.inner.closed.load(Ordering::Acquire) {
             return Poll::Ready(None);
         }
-        drop(q);
+        drop(state);
         this.inner.consumer_waker.register(cx.waker());
-        let mut q = this.inner.queue.lock();
-        if let Some(msg) = q.pop_front() {
-            drop(q);
-            this.inner.producer_condvar.notify_one();
-            // One freed slot → wake exactly one more parked async producer
-            // (additive, so a burst of pops releases a matching burst of
-            // producers rather than collapsing to a single wake).
-            #[cfg(feature = "async-log")]
-            this.inner.room.notify_additional(1);
-            return Poll::Ready(Some(msg));
+        let state = this.inner.state.lock();
+        if !state.queue.is_empty() {
+            return Poll::Ready(this.pop(state));
         }
         if this.inner.closed.load(Ordering::Acquire) {
             return Poll::Ready(None);
@@ -418,6 +457,48 @@ mod tests {
         // The producer's value should now be queued.
         let next = block_on(async { rx.next().await });
         assert_eq!(next, Some(2));
+    }
+
+    #[test]
+    fn a_parked_producer_is_woken_before_a_slow_consumer_completes_a_batch() {
+        let (tx, mut rx) = channel::<u32>(WAKE_BATCH * 2);
+        for i in 0..WAKE_BATCH * 2 {
+            tx.try_push(i as u32).unwrap();
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(tx.push_blocking(0).is_ok()));
+
+        std::thread::sleep(Duration::from_millis(50));
+        rx.try_next().unwrap();
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn every_parked_producer_finishes_while_the_consumer_drains() {
+        const PRODUCERS: u32 = 4;
+        const EACH: u32 = 2_000;
+        let (tx, mut rx) = channel::<u32>(WAKE_BATCH * 2);
+        let tx = Arc::new(tx);
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|_| {
+                let tx = Arc::clone(&tx);
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        tx.push_blocking(i).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        block_on(async {
+            for _ in 0..PRODUCERS * EACH {
+                rx.next().await.unwrap();
+            }
+        });
+        for producer in producers {
+            producer.join().unwrap();
+        }
     }
 
     #[test]

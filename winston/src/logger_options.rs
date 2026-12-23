@@ -164,7 +164,9 @@ impl std::fmt::Debug for LoggerOptions {
 /// Per-transport policy applied when the slot's mailbox is full.
 ///
 /// `Block` propagates pressure end-to-end: a saturated `Block` slot parks
-/// the calling thread on the slot's mailbox `Condvar` until room appears.
+/// the calling thread on the slot's mailbox `Condvar` until room appears. The
+/// transport wakes parked callers once per batch of entries it takes, or after
+/// about a millisecond, rather than on every entry.
 /// Pick this for durability sinks (file, daily-rotate) where dropping is
 /// unacceptable. Under sustained pressure a `Block` slot will slow the
 /// producer to the sink's rate — that's the design ("slowest pipe sets

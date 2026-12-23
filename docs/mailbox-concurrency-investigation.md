@@ -77,35 +77,23 @@ not. The rest of this doc is those three cells.
 
 ## Settled — the condvar path (`push_blocking`) is correct under many producers
 
-`poll_next` calls `producer_condvar.notify_one()` after each pop
-(`winston/src/mailbox.rs:201`). `notify_one` here is the textbook-correct choice,
-not a CPU-vs-latency compromise:
+The consumer calls `producer_condvar.notify_all()` once per batch of pops
+(`MailboxReceiver::pop`): after `WAKE_BATCH` messages, or on the first pop more
+than `WAKE_AFTER` after the last wake, whichever comes first.
 
-- Each `pop_front` frees **exactly one** slot. `notify_one` wakes one parked
-  producer to fill that one slot — a 1:1 match between slots freed and producers
-  woken. No waste.
-- `notify_all` would be a thundering herd: one freed slot wakes all N parked
-  producers, one wins the mutex and fills the single slot, and the other N-1
-  re-evaluate `wait_while`'s predicate (`q.len() >= capacity`,
-  `winston/src/mailbox.rs:123-125`), find it still true, and re-park. `notify_all`
-  is the re-park *amplifier*, not the avoider.
+- A wake for each pop costs a thread switch per entry on a full queue, because
+  the woken producer fills the one free slot and parks again.
+- A batch frees several slots, so the producers that `notify_all` wakes find
+  room for more than one of them.
+- The time limit keeps a parked caller's wait short when the sink is slow.
 
-`notify_one` is *safe* (not merely fast) because every parked producer waits on
-the identical predicate — "the queue has room" — and any one of them can make
-progress once a slot frees. That is precisely the precondition under which
-`notify_one` cannot lose a wakeup.
+No producer is stranded. A producer parks only on a full queue, and `pop` counts
+toward the batch while any producer is parked, so the queue still holds a full
+batch of messages to be taken. Every parked producer waits on the same
+predicate, "the queue has room", and re-checks it on waking.
 
-### The load-bearing invariant (worth a code comment)
-
-`notify_one()` fires *after* `drop(q)` — i.e. **outside** the queue lock
-(`winston/src/mailbox.rs:199-201`). That is normally where lost-wakeup bugs live.
-It is safe here only because `push_blocking` uses `wait_while` with a predicate
-re-check *under* the lock: a producer that acquires the lock after the pop but
-before the notify sees room and returns from `wait_while` without ever parking,
-so the "missed" signal is irrelevant. This coupling — *notify outside the lock is
-fine because the waiter re-checks the predicate under the lock* — is the real
-correctness property of this path and is currently implicit. **Follow-up:**
-promote it to a one-line comment at `mailbox.rs:201`.
+`notify_all()` fires outside the queue lock. A producer that takes the lock after
+the pop and before the notify sees room and never parks.
 
 ### Why the condvar is structurally MP-safe
 
@@ -114,8 +102,7 @@ difference from the async path below:
 
 ```text
 Condvar waitlist:  [ T1, T2, T3, T4 ]     ← all remembered
-   notify_one → wake T1, list [T2,T3,T4]
-   notify_one → wake T2, list [T3,T4]      ← everyone eventually served
+   notify_all → wake all; each re-checks for room, the rest park again
 ```
 
 ## Settled — the backpressure event tolerates the producer race by design
@@ -333,7 +320,7 @@ can't-park-a-worker — needs the async producer path. Three ways forward:
 - **(C) Make it MP-safe, then expose it.** Replace the single `AtomicWaker` with a
   waiter queue mirroring the condvar — `Mutex<VecDeque<Waker>>`, push a clone on
   `Pending`, pop-and-wake one per freed slot in `poll_next`. Waking one waiter per
-  freed slot is the async twin of `notify_one` per pop — same 1:1 discipline, no
+  freed slot keeps a 1:1 match between slots and wakes, with no
   thundering herd — and makes the mailbox honestly MPSC on both sides. Then add
   the async `log` entry point.
 
