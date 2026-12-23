@@ -104,11 +104,13 @@ impl Transport for MockTransport {
         self.logs.lock().unwrap().push(entry.info);
         Ok(())
     }
+}
 
-    fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
-        Some(Box::new(MockQueryHandle {
+impl winston_transport::Queryable for MockTransport {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+        Box::new(MockQueryHandle {
             logs: Arc::clone(&self.logs),
-        }))
+        })
     }
 }
 

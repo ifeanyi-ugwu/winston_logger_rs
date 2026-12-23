@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use logform::{FormatPipeline, IntoFormatPipeline};
 use parking_lot::Mutex;
-use winston_transport::{DynQueryHandle, Medium, Transport};
+use winston_transport::{DynQueryHandle, Medium, Queryable, Transport};
 
 use crate::{
     logger_options::OverflowPolicy,
@@ -36,13 +36,9 @@ impl LoggerTransport {
     where
         T: Transport,
     {
-        // Extract the read-side handle *before* the transport gets sealed
-        // into the writer builder closure (which moves it).
-        let query_handle: Option<Arc<dyn DynQueryHandle>> = transport.query_handle().map(Arc::from);
-
         Self {
             builder: Arc::new(Mutex::new(Some(make_worker_builder(transport)))),
-            query_handle,
+            query_handle: None,
             level: None,
             format: None,
             overflow_policy: match T::MEDIUM {
@@ -52,6 +48,26 @@ impl LoggerTransport {
             queue_capacity: DEFAULT_TRANSPORT_QUEUE_CAPACITY,
             on_error: None,
         }
+    }
+
+    /// Register a transport whose history `Logger::query` can read. The read
+    /// handle is taken before the transport moves into its worker.
+    ///
+    /// A transport without a read side does not implement [`Queryable`], so
+    /// registering one as queryable does not compile:
+    ///
+    /// ```compile_fail
+    /// use winston::{transports::stdout, LoggerTransport};
+    /// let _ = LoggerTransport::queryable(stdout());
+    /// ```
+    pub fn queryable<T>(transport: T) -> Self
+    where
+        T: Transport + Queryable,
+    {
+        let query_handle: Arc<dyn DynQueryHandle> = Arc::from(transport.query_handle());
+        let mut this = Self::new(transport);
+        this.query_handle = Some(query_handle);
+        this
     }
 
     pub fn with_level(mut self, level: impl Into<String>) -> Self {

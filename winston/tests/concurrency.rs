@@ -192,7 +192,7 @@ fn test_concurrent_query() {
     let logger = Arc::new(
         Logger::builder()
             .format(logform::timestamp().into_pipeline())
-            .transport(transport)
+            .queryable_transport(transport)
             .build(),
     );
 

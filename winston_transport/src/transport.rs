@@ -115,24 +115,8 @@ impl From<TransportError> for StreamError {
 /// `async fn log(...) { sync_work(); Ok(()) }` and its future resolves
 /// immediately; a sink doing real I/O `await`s it inside `log`.
 ///
-/// Optionally a transport exposes a streaming query over past entries through
-/// [`query_handle`](Transport::query_handle) and an out-of-band ingestion
-/// endpoint through [`ingest_handle`](Transport::ingest_handle).
-///
-/// # Why query and ingest are separate handles
-///
-/// `log` takes `&mut self` and the `WritableStream` owns the transport for its
-/// lifetime, so once the Logger spawns a transport's stream, the transport
-/// instance itself is no longer accessible. Query and out-of-band ingest
-/// nevertheless have to keep working — query scans past entries from the
-/// underlying store; ingest accepts a batch produced elsewhere (e.g., by a
-/// periodic proxy from another transport).
-///
-/// The solution is to *extract* handles from the transport before consuming
-/// it. The handles hold whatever stateless config their work needs (a file
-/// path, a DB connection string, an HTTP client + URL) and open whatever
-/// per-call resources they need (a fresh cursor, a fresh append-mode file
-/// handle, a single batched POST). Default both return `None`.
+/// Optionally a transport also implements [`Queryable`] to expose a streaming
+/// query over past entries, and [`Ingestible`] to accept out-of-band batches.
 pub trait Transport: Send + Sync + 'static {
     /// Where this transport writes. Selects the default overflow policy:
     /// [`Medium::Local`] blocks the caller when the queue is full,
@@ -165,23 +149,26 @@ pub trait Transport: Send + Sync + 'static {
     {
         async { Ok(()) }
     }
+}
 
-    fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
-        None
-    }
+/// A transport whose past entries can be read back. Querying is a capability
+/// of the store, not of the write path, so it is a separate trait: a
+/// transport that keeps no history (a terminal, a write-only service) does not
+/// implement it, and registering one as queryable is a compile error.
+///
+/// The Logger consumes the transport into its worker when it admits it, so the
+/// handle is extracted first and outlives the transport. The handle holds the
+/// stateless config its reads need (a file path, a connection string) and opens
+/// its own resources per call.
+pub trait Queryable {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle>;
+}
 
-    /// Long-lived handle the Logger keeps after the transport's writer half
-    /// is consumed by the `WritableStream`. Each `ingest(batch)` call accepts
-    /// a `Vec<LogInfo>` and writes it to the transport's underlying store,
-    /// independent of the live `log` path the Logger is feeding.
-    ///
-    /// Used to implement transport-to-transport proxying: drain a source
-    /// transport's accumulated logs (via `query_handle`) and feed them into
-    /// a target's `ingest_handle`. Default returns `None` for transports
-    /// that aren't sensible ingestion targets (stdout/stderr, etc.).
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
-        None
-    }
+/// A transport that accepts batches produced elsewhere, such as the output of
+/// another transport's query. The handle writes independently of the live
+/// `log` path. See [`proxy`](crate::proxy) for the copy and drain helpers.
+pub trait Ingestible {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
 
 /// Adapts any [`Transport`] into a `WritableSink<FormattedEntry>`, for driving a

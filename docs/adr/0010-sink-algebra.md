@@ -93,16 +93,16 @@ trait Transport<E = FormattedEntry>: Send + 'static {
     fn flush(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send;
     fn close(self) -> impl Future<Output = Result<(), TransportError>> + Send;
 }
-trait LogReader<R> { fn query(&self, q: &LogQuery) -> BoxStream<'static, Result<R, TransportError>>; }
-trait Queryable    { fn reader(&self) -> Arc<dyn LogReader<LogInfo>>; }
-trait Ingest<R>    { fn ingest(&self, batch: Vec<R>) -> BoxFuture<'_, Result<(), TransportError>>; }
+trait Queryable    { fn query_handle(&self) -> Box<dyn DynQueryHandle>; }
+trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 ```
 
 - `TransportError` is winston's own type. An `Err` from `write` is reported and the
   transport continues.
 - There is no `start`. A transport that needs a connection opens it lazily on the first
   `write` and retries on the next, so a failed startup recovers.
-- `Queryable` and `Ingest` are optional capabilities. `Transport` carries neither.
+- `Queryable` and `Ingestible` are optional capabilities. `Transport` carries neither.
+  `LoggerTransport::queryable(t)` requires `T: Queryable`.
 - `winston_transport` has no streams dependency.
 
 ### L3 Queue

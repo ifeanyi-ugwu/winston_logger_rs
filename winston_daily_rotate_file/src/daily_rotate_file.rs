@@ -7,7 +7,9 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use winston_transport::{DynIngestHandle, Medium, Transport, TransportError, TransportResult};
+use winston_transport::{
+    DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
+};
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,
@@ -380,11 +382,13 @@ impl Transport for DailyRotateFile {
     // means past entries live in N files (and possibly .gz archives) that the
     // transport doesn't track centrally. If you need query, log to a regular
     // `winston_file::FileTransport` (which keeps a single file) alongside.
+}
 
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
-        Some(Box::new(DailyRotateIngestHandle {
+impl Ingestible for DailyRotateFile {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(DailyRotateIngestHandle {
             active_path: Arc::clone(&self.active_path_shared),
-        }))
+        })
     }
 }
 
@@ -827,7 +831,7 @@ mod tests {
             .read()
             .unwrap()
             .clone();
-        let handle = transport.ingest_handle().expect("ingest_handle is Some");
+        let handle = transport.ingest_handle();
 
         futures::executor::block_on(async {
             handle

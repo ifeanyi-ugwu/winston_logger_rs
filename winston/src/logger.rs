@@ -785,11 +785,13 @@ mod tests {
             self.logs.lock().unwrap().push(entry.info);
             Ok(())
         }
+    }
 
-        fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
-            Some(Box::new(TestQueryHandle {
+    impl winston_transport::Queryable for TestTransport {
+        fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+            Box::new(TestQueryHandle {
                 logs: Arc::clone(&self.logs),
-            }))
+            })
         }
     }
 
@@ -1297,7 +1299,7 @@ mod tests {
     fn test_query_returns_results() {
         let logger = Logger::new(None);
         let transport = TestTransport::new();
-        logger.add_transport(transport);
+        logger.add_transport(crate::LoggerTransport::queryable(transport));
 
         logger.log(LogInfo::new("info", "Test message"));
         logger.flush().unwrap();
@@ -1424,8 +1426,8 @@ mod tests {
         let logger = Logger::new(None);
         let t1 = TestTransport::new();
         let t2 = TestTransport::new();
-        logger.add_transport(t1.clone());
-        logger.add_transport(t2.clone());
+        logger.add_transport(crate::LoggerTransport::queryable(t1.clone()));
+        logger.add_transport(crate::LoggerTransport::queryable(t2.clone()));
 
         logger.log(LogInfo::new("info", "first"));
         logger.log(LogInfo::new("info", "second"));

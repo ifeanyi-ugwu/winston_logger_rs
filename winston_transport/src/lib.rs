@@ -9,6 +9,6 @@ pub use logform::{Format, FormattedEntry, LogInfo, Meta};
 pub use proxy::{content_id, DrainReceipt, FanOutStats};
 pub use retry::Retry;
 pub use transport::{
-    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, Medium, QuerySource,
-    Transport, TransportError, TransportResult, TransportSink,
+    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, Medium,
+    QuerySource, Queryable, Transport, TransportError, TransportResult, TransportSink,
 };

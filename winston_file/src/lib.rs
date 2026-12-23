@@ -14,8 +14,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use whatwg_streams::{CountQueuingStrategy, DefaultStream, ReadableStream, Unlocked};
 use winston_transport::{
-    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, Medium,
-    QuerySource, Transport, TransportError, TransportResult,
+    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery,
+    Medium, QuerySource, Queryable, Transport, TransportError, TransportResult,
 };
 
 pub struct FileTransportOptions {
@@ -115,17 +115,21 @@ impl Transport for FileTransport {
         inner.writer.flush()?;
         Ok(())
     }
+}
 
-    fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
-        Some(Box::new(FileQueryHandle {
+impl Queryable for FileTransport {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+        Box::new(FileQueryHandle {
             path: self.path.clone(),
-        }))
+        })
     }
+}
 
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
-        Some(Box::new(FileIngestHandle {
+impl Ingestible for FileTransport {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(FileIngestHandle {
             path: self.path.clone(),
-        }))
+        })
     }
 }
 
@@ -535,7 +539,7 @@ fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{FinalizeExt, Format, json, timestamp};
+    use logform::{FinalizeExt, json, timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use whatwg_streams::{CountQueuingStrategy, ReadableStream, WritableStream};
     use winston_transport::{BoxedQuerySource, TransportSink};
@@ -613,9 +617,7 @@ mod tests {
         // the Logger does this at registration time, before the transport is
         // consumed by its WritableStream.)
         let read_transport = FileTransport::builder().filename(&path).build();
-        let handle = read_transport
-            .query_handle()
-            .expect("query_handle returned None");
+        let handle = read_transport.query_handle();
         let mut q = LogQuery::new();
         q.levels = vec!["info".to_string()];
         let source = handle.query(&q).expect("query returned None");
@@ -766,7 +768,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let transport = FileTransport::builder().filename(&path).build();
-        let handle = transport.ingest_handle().expect("ingest_handle is Some");
+        let handle = transport.ingest_handle();
 
         futures::executor::block_on(async {
             handle

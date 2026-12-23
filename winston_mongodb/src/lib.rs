@@ -28,8 +28,8 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use to_mongodb_filter::ToMongoDbFilter;
 use winston_transport::{
-    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, Medium, Order,
-    QuerySource, Transport, TransportError, TransportResult,
+    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium,
+    Order, QuerySource, Queryable, Transport, TransportError, TransportResult,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,18 +152,22 @@ impl Transport for MongoDBTransport {
             .map_err(TransportError::other)?;
         Ok(())
     }
+}
 
-    fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
-        Some(Box::new(MongoDBQueryHandle {
+impl Queryable for MongoDBTransport {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+        Box::new(MongoDBQueryHandle {
             options: self.options.clone(),
-        }))
+        })
     }
+}
 
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
-        Some(Box::new(MongoDBIngestHandle {
+impl Ingestible for MongoDBTransport {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(MongoDBIngestHandle {
             options: self.options.clone(),
             idempotent: false,
-        }))
+        })
     }
 }
 
@@ -763,9 +767,7 @@ mod tests {
         // three were) and any pre-existing logs in this collection are
         // cleaned out at the start of the test.
         let read_transport = MongoDBTransport::new(options.clone());
-        let handle = read_transport
-            .query_handle()
-            .expect("query_handle returned None");
+        let handle = read_transport.query_handle();
         let mut q = LogQuery::new();
         q.levels = vec!["info".to_string()];
         let source = handle.query(&q).expect("query returned None");
@@ -817,7 +819,7 @@ mod tests {
             .unwrap();
 
         let transport = MongoDBTransport::new(options.clone());
-        let handle = transport.ingest_handle().expect("ingest_handle is Some");
+        let handle = transport.ingest_handle();
 
         handle
             .ingest(vec![

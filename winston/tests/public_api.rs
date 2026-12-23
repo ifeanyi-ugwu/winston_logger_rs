@@ -151,7 +151,7 @@ fn test_query_with_level_filter() {
     let transport = MockTransport::new();
     let logger = Logger::builder()
         .format(logform::timestamp().into_pipeline())
-        .transport(transport.clone())
+        .queryable_transport(transport.clone())
         .build();
 
     log!(logger, info, "Info message");

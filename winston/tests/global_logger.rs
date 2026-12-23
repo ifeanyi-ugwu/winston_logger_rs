@@ -148,7 +148,7 @@ fn test_global_query() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(winston::LoggerTransport::queryable(transport.clone()));
 
     winston::log(LogInfo::new("info", "Info log"));
     winston::log(LogInfo::new("error", "Error log"));

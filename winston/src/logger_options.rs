@@ -79,6 +79,15 @@ impl LoggerOptions {
         self
     }
 
+    /// Adds a transport whose history [`Logger::query`](crate::Logger::query)
+    /// can read. Equivalent to `transport(LoggerTransport::queryable(t))`.
+    pub fn queryable_transport<T>(self, transport: T) -> Self
+    where
+        T: winston_transport::Transport + winston_transport::Queryable,
+    {
+        self.transport(LoggerTransport::queryable(transport))
+    }
+
     /// Replaces all transports with the provided collection.
     ///
     /// This method is **not additive** — it replaces any previously configured

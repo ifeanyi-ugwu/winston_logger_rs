@@ -24,7 +24,7 @@ pub use global::{
 pub use logform as format;
 pub use logger::{Logger, TransportHandle, TransportQueryResult};
 pub use logger_options::{LoggerOptions, OverflowPolicy};
-pub use logger_transport::LoggerTransport;
+pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
 #[cfg(feature = "async-log")]
 #[doc(hidden)]
 pub use paste;

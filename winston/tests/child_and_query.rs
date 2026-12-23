@@ -66,8 +66,8 @@ fn query_reports_each_transport_separately() {
     let a = MockTransport::new();
     let b = MockTransport::new();
     let logger = Logger::builder()
-        .transport(a.clone())
-        .transport(b.clone())
+        .queryable_transport(a.clone())
+        .queryable_transport(b.clone())
         .build();
 
     logger.log(LogInfo::new("info", "same"));
@@ -97,7 +97,7 @@ fn query_skips_transports_that_cannot_be_queried() {
     let queryable = MockTransport::new();
     let logger = Logger::builder()
         .transport(Plain)
-        .transport(queryable.clone())
+        .queryable_transport(queryable.clone())
         .build();
     logger.log(LogInfo::new("info", "x"));
     logger.flush().unwrap();

@@ -49,6 +49,14 @@ impl LoggerBuilder {
         self
     }
 
+    pub fn queryable_transport<T>(mut self, transport: T) -> Self
+    where
+        T: winston_transport::Transport + winston_transport::Queryable,
+    {
+        self.options = self.options.queryable_transport(transport);
+        self
+    }
+
     pub fn transports<I>(mut self, transports: I) -> Self
     where
         I: IntoIterator,

@@ -5,7 +5,9 @@ use std::{
 
 use logform::FormattedEntry;
 
-use crate::{DynIngestHandle, DynQueryHandle, Medium, Transport, TransportResult};
+use crate::{
+    DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportResult,
+};
 
 /// Retries a failed `log` or `flush` with exponential backoff until it succeeds
 /// or `limit` has elapsed, then returns the last error.
@@ -73,12 +75,16 @@ impl<T: Transport> Transport for Retry<T> {
     async fn close(self) -> TransportResult<()> {
         self.inner.close().await
     }
+}
 
-    fn query_handle(&self) -> Option<Box<dyn DynQueryHandle>> {
+impl<T: Queryable> Queryable for Retry<T> {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
         self.inner.query_handle()
     }
+}
 
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
+impl<T: Ingestible> Ingestible for Retry<T> {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         self.inner.ingest_handle()
     }
 }

@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn ship_dailyrotate_into_real_file_transport_end_to_end() {
         use winston_file::FileTransport;
-        use winston_transport::Transport as _;
+        use winston_transport::{Ingestible as _, Transport as _};
 
         let temp_dir = TempDir::new().expect("temp dir");
         let src_path = temp_dir.path().join("src.log");
@@ -426,9 +426,7 @@ mod tests {
         // Target: a real FileTransport at a different path. Its ingest_handle
         // appends each entry as a line.
         let dst = FileTransport::builder().filename(&dst_path).build();
-        let dst_ingest = dst
-            .ingest_handle()
-            .expect("FileTransport has ingest_handle");
+        let dst_ingest = dst.ingest_handle();
 
         let stats = futures::executor::block_on(ship_rotated_files(
             &rotation,

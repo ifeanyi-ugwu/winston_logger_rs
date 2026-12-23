@@ -20,7 +20,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use winston_transport::{
-    content_id, DynIngestHandle, Medium, Transport, TransportError, TransportResult,
+    content_id, DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
 };
 
 /// Flatten `entry` to JSON and stamp an `_id` field with its [`content_id`].
@@ -139,13 +139,15 @@ impl Transport for HttpTransport {
     async fn close(mut self) -> TransportResult<()> {
         self.flush().await
     }
+}
 
-    fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
-        Some(Box::new(HttpIngestHandle {
+impl Ingestible for HttpTransport {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(HttpIngestHandle {
             client: self.client.clone(),
             url: self.options.url.clone(),
             headers: self.options.headers.clone(),
-        }))
+        })
     }
 }
 
@@ -560,7 +562,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", port);
 
         let transport = HttpTransport::builder().url(&url).build();
-        let handle = transport.ingest_handle().expect("ingest_handle is Some");
+        let handle = transport.ingest_handle();
 
         let log_a = timestamp()
             .transform(LogInfo::new("info", "ingest a"))
