@@ -31,6 +31,7 @@ pub fn capture() -> Environment {
         mem_bytes: mem_bytes(),
         os: output("uname", &["-sr"]).unwrap_or_else(|| std::env::consts::OS.into()),
         power: power(),
+        load: load(),
         rustc: output("rustc", &["--version"]).unwrap_or_else(|| "unknown".into()),
         debug_build: cfg!(debug_assertions),
         git_sha: git(&["rev-parse", "--short", "HEAD"]),
@@ -95,6 +96,14 @@ fn power() -> Option<String> {
         "battery"
     };
     Some(source.into())
+}
+
+fn load() -> Option<f64> {
+    // macOS prints `{ 1.23 4.56 7.89 }`, Linux `1.23 4.56 7.89 1/234 5678`.
+    let averages = sysctl("vm.loadavg").or_else(|| fs::read_to_string("/proc/loadavg").ok())?;
+    averages
+        .split_whitespace()
+        .find_map(|field| field.parse().ok())
 }
 
 /// The smallest step the monotonic clock was seen to take.

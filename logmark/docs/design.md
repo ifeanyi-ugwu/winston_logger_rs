@@ -86,6 +86,8 @@ happened during it (coordinated omission).
   them, in any scenario, replaces the 5% threshold for that run.
 - Fewer than 6 rounds have no 95% interval, and nothing is compared.
 - Results are grouped in tiers, not numbered ranks.
+- The report names any round that ran more than 20% from the typical speed
+  across loggers, and records the load average before the run.
 
 ## Scenarios
 

@@ -102,6 +102,8 @@ pub struct Environment {
     pub mem_bytes: Option<u64>,
     pub os: String,
     pub power: Option<String>,
+    /// One-minute load average before the run.
+    pub load: Option<f64>,
     pub rustc: String,
     pub debug_build: bool,
     pub git_sha: Option<String>,

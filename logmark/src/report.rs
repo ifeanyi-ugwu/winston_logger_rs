@@ -3,7 +3,10 @@
 use std::fmt::Write as _;
 
 use crate::schema::{Cell, Measurement, Run, Scenario, AA_LABEL};
-use crate::stats::{median, tiers, Comparison, MIN_DIFFERENCE, MIN_ROUNDS};
+use crate::stats::{median, round_speeds, tiers, Comparison, MIN_DIFFERENCE, MIN_ROUNDS};
+
+/// A round this far from the typical speed means something else was running.
+const DISTURBED: f64 = 0.2;
 
 const OURS: [&str; 2] = ["winston", "winston-direct"];
 
@@ -70,6 +73,28 @@ fn rate(per_sec: f64) -> String {
     }
 }
 
+/// Names the rounds that ran unusually fast or slow for every logger.
+fn disturbance(run: &Run) -> Option<String> {
+    let series: Vec<Vec<f64>> = run
+        .cells
+        .iter()
+        .filter_map(|cell| Row::new(cell).ok())
+        .map(|row| row.rates)
+        .collect();
+    let off: Vec<String> = round_speeds(&series)
+        .iter()
+        .enumerate()
+        .filter(|(_, speed)| (*speed - 1.0).abs() > DISTURBED)
+        .map(|(round, speed)| format!("{} ({speed:.2}x)", round + 1))
+        .collect();
+    (!off.is_empty()).then(|| {
+        format!(
+            "DISTURBED: rounds {} ran far from the typical speed. Close other programs and run again.",
+            off.join(", ")
+        )
+    })
+}
+
 pub fn render(run: &Run) -> String {
     let mut out = String::new();
     let env = &run.environment;
@@ -85,12 +110,14 @@ pub fn render(run: &Run) -> String {
     );
     let _ = writeln!(
         out,
-        "{}, {}, {} | {} | power {} | git {}{dirty}",
+        "{}, {}, {} | {} | power {} | load {} | git {}{dirty}",
         env.cpu,
         env.cores,
         env.os,
         env.rustc,
         env.power.as_deref().unwrap_or("unknown"),
+        env.load
+            .map_or_else(|| "unknown".into(), |load| format!("{load:.1}")),
         env.git_sha.as_deref().unwrap_or("unknown"),
     );
     let _ = writeln!(out, "Written by winston's author.");
@@ -99,6 +126,16 @@ pub fn render(run: &Run) -> String {
     }
     for (logger, reason) in &run.unverified {
         let _ = writeln!(out, "NOT TIMED  {logger} failed verify: {reason}");
+    }
+
+    if let Some(warning) = disturbance(run) {
+        let _ = writeln!(out, "{warning}");
+    }
+    if run.rounds >= MIN_ROUNDS {
+        let _ = writeln!(
+            out,
+            "A tier holds the loggers not told apart from its fastest, in name order."
+        );
     }
 
     let gap = control_gap(run);

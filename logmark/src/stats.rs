@@ -37,6 +37,25 @@ pub fn median_interval(values: &[f64]) -> Option<(f64, f64)> {
     (k > 0).then(|| (sorted[k - 1], sorted[n - k]))
 }
 
+/// How fast each round ran: the median, over every series, of that round's rate
+/// relative to the series' own median. Each series is indexed by round.
+pub fn round_speeds(series: &[Vec<f64>]) -> Vec<f64> {
+    let Some(rounds) = series.iter().map(Vec::len).min() else {
+        return Vec::new();
+    };
+    let medians: Vec<f64> = series.iter().map(|rates| median(rates)).collect();
+    (0..rounds)
+        .map(|round| {
+            let relative: Vec<f64> = series
+                .iter()
+                .zip(&medians)
+                .map(|(rates, middle)| rates[round] / middle)
+                .collect();
+            median(&relative)
+        })
+        .collect()
+}
+
 /// One logger's rate relative to another's, taken round by round so that what
 /// slowed a whole round cancels.
 #[derive(Debug)]
@@ -115,6 +134,12 @@ mod tests {
             60.0, 60.0, 60.0, 140.0, 140.0, 140.0, 140.0, 140.0, 140.0, 60.0,
         ];
         assert!(!Comparison::new(&ours, &theirs).differs(MIN_DIFFERENCE));
+    }
+
+    #[test]
+    fn a_round_that_slowed_every_logger_stands_out() {
+        let series = [vec![50.0, 100.0, 100.0], vec![200.0, 400.0, 400.0]];
+        assert_eq!(round_speeds(&series), vec![0.5, 1.0, 1.0]);
     }
 
     #[test]
