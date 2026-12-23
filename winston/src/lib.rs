@@ -29,8 +29,8 @@ pub use logger_transport::LoggerTransport;
 #[doc(hidden)]
 pub use paste;
 pub use pipeline::{
-    default_spawner, pooled_spawner, single_threaded_spawner, BackpressureEvent, SpawnFn,
-    TransportStats,
+    default_spawner, pooled_spawner, single_threaded_spawner, BackpressureEvent, ErrorHook,
+    SpawnFn, TransportOp, TransportStats,
 };
 pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};
 pub use sink::{Fanout, Formatted, Offer, Pending, Sink, WriteSink};

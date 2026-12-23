@@ -83,3 +83,26 @@ fn failed_write_does_not_affect_sibling_transport() {
 
     assert_eq!(healthy.log_count(), 5);
 }
+
+/// A hook receives every failure, and the counter still advances.
+#[test]
+fn on_error_hook_sees_each_failed_write() {
+    let flaky = FlakyTransport::new(vec![0, 2]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let transport = winston::LoggerTransport::new(flaky.clone()).on_error(move |op, err| {
+        sink.lock().unwrap().push((op, err.to_string()));
+    });
+    let logger = Logger::builder().transport(transport).build();
+
+    for i in 0..4 {
+        logger.log(LogInfo::new("info", format!("entry-{i}")));
+    }
+    logger.flush().unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|(op, _)| *op == winston::TransportOp::Log));
+    assert_eq!(seen[0].1, "transient failure");
+    assert_eq!(flaky.delivered(), vec!["entry-1", "entry-3"]);
+}

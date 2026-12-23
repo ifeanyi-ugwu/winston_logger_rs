@@ -46,8 +46,31 @@ pub struct TransportStats {
     pub failed_total: u64,
 }
 
+/// The transport call that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportOp {
+    Log,
+    Flush,
+    Close,
+}
+
+impl TransportOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            TransportOp::Log => "log",
+            TransportOp::Flush => "flush",
+            TransportOp::Close => "close",
+        }
+    }
+}
+
+/// Receives every failed transport call, on the transport's worker. It runs
+/// outside the logger, so it must not log through the logger it observes.
+pub type ErrorHook = Arc<dyn Fn(TransportOp, &TransportError) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct TransportStatsInner {
+    pub(crate) on_error: std::sync::OnceLock<ErrorHook>,
     pub(crate) dispatched_total: AtomicU64,
     pub(crate) dropped_total: AtomicU64,
     pub(crate) cancelled_total: AtomicU64,
@@ -55,8 +78,13 @@ pub(crate) struct TransportStatsInner {
 }
 
 impl TransportStatsInner {
-    pub(crate) fn record_failure(&self, op: &str, err: &TransportError) {
+    pub(crate) fn record_failure(&self, op: TransportOp, err: &TransportError) {
         let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(hook) = self.on_error.get() {
+            hook(op, err);
+            return;
+        }
+        let op = op.as_str();
         // First failure, then every 1000th, so a dead sink does not flood stderr.
         if n == 1 || n % 1000 == 0 {
             eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
@@ -221,6 +249,7 @@ pub(crate) fn build_route(
     let query_handle = transport.query_handle().cloned();
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
+    let on_error = transport.error_hook().cloned();
     let builder = transport.take_builder()?;
 
     let stats = stats_map
@@ -229,6 +258,9 @@ pub(crate) fn build_route(
         .entry(handle)
         .or_insert_with(|| Arc::new(TransportStatsInner::default()))
         .clone();
+    if let Some(hook) = on_error {
+        let _ = stats.on_error.set(hook);
+    }
 
     let queued = Queued::spawn(
         builder,

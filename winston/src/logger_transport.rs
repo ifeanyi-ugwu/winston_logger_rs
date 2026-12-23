@@ -6,6 +6,7 @@ use winston_transport::{DynQueryHandle, Medium, Transport};
 
 use crate::{
     logger_options::OverflowPolicy,
+    pipeline::{ErrorHook, TransportOp},
     queued::{make_worker_builder, TransportWorkerBuilder, DEFAULT_TRANSPORT_QUEUE_CAPACITY},
 };
 
@@ -27,6 +28,7 @@ pub struct LoggerTransport {
     format: Option<Arc<FormatPipeline>>,
     overflow_policy: OverflowPolicy,
     queue_capacity: usize,
+    on_error: Option<ErrorHook>,
 }
 
 impl LoggerTransport {
@@ -48,6 +50,7 @@ impl LoggerTransport {
                 Medium::Remote => OverflowPolicy::DropNewest,
             },
             queue_capacity: DEFAULT_TRANSPORT_QUEUE_CAPACITY,
+            on_error: None,
         }
     }
 
@@ -80,6 +83,22 @@ impl LoggerTransport {
     pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.queue_capacity = capacity.max(1);
         self
+    }
+
+    /// Replace the default failure report (rate-limited stderr) with `hook`,
+    /// called for every failed `log`, `flush` or `close` on this transport.
+    /// The failure is still counted in `failed_total`. The hook runs on the
+    /// transport's worker and must not log through the logger.
+    pub fn on_error<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(TransportOp, &winston_transport::TransportError) + Send + Sync + 'static,
+    {
+        self.on_error = Some(Arc::new(hook));
+        self
+    }
+
+    pub(crate) fn error_hook(&self) -> Option<&ErrorHook> {
+        self.on_error.as_ref()
     }
 
     pub fn get_level(&self) -> Option<&String> {

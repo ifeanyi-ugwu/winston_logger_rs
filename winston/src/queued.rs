@@ -14,7 +14,8 @@ use crate::{
     logger_options::OverflowPolicy,
     mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
     pipeline::{
-        emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportStats, TransportStatsInner,
+        emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportOp, TransportStats,
+        TransportStatsInner,
     },
     sink::{Offer, Pending, Sink},
 };
@@ -77,12 +78,12 @@ async fn worker<T: Transport>(
         match msg {
             SlotMessage::Entry(entry) => {
                 if let Err(err) = transport.log(entry).await {
-                    stats.record_failure("log", &err);
+                    stats.record_failure(TransportOp::Log, &err);
                 }
             }
             SlotMessage::Flush(ack) => {
                 if let Err(err) = transport.flush().await {
-                    stats.record_failure("flush", &err);
+                    stats.record_failure(TransportOp::Flush, &err);
                 }
                 let _ = ack.send(());
             }
@@ -90,7 +91,7 @@ async fn worker<T: Transport>(
         }
     }
     if let Err(err) = transport.close().await {
-        stats.record_failure("close", &err);
+        stats.record_failure(TransportOp::Close, &err);
     }
     let _ = done.send(());
 }
