@@ -9,6 +9,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
+use crate::logger_levels::LoggerLevels;
 use logform::LogInfo;
 use parking_lot::RwLock;
 use std::{
@@ -211,25 +212,38 @@ impl Logger {
 
     fn compute_min_severity(options: &LoggerOptions) -> Option<u8> {
         let levels = options.levels.as_ref()?;
-        let mut min_severity = options
-            .level
+        let transport_levels: Vec<Option<&str>> = options
+            .transports
             .as_deref()
-            .and_then(|lvl| levels.get_severity(lvl));
+            .unwrap_or(&[])
+            .iter()
+            .map(|(_, t)| t.get_level().map(String::as_str))
+            .collect();
+        Self::min_severity(levels, options.level.as_deref(), &transport_levels)
+    }
 
-        if let Some(transports) = &options.transports {
-            for (_handle, transport) in transports {
-                if let Some(transport_level) = transport.get_level() {
-                    if let Some(transport_severity) = levels.get_severity(transport_level) {
-                        min_severity = Some(
-                            min_severity
-                                .map_or(transport_severity, |cur| cur.max(transport_severity)),
-                        );
-                    }
-                }
+    /// Most permissive severity any route accepts, or `None` when some route
+    /// accepts everything. A route's effective level is its own level, else the
+    /// global level; with no routes, the global level alone decides. A route
+    /// with no effective level is unrestricted, so no entry can be pre-filtered.
+    fn min_severity(
+        levels: &LoggerLevels,
+        global: Option<&str>,
+        transport_levels: &[Option<&str>],
+    ) -> Option<u8> {
+        let effective: Vec<Option<&str>> = if transport_levels.is_empty() {
+            vec![global]
+        } else {
+            transport_levels.iter().map(|tl| tl.or(global)).collect()
+        };
+        let mut max_severity: Option<u8> = None;
+        for level in effective {
+            let level = level?;
+            if let Some(sev) = levels.get_severity(level) {
+                max_severity = Some(max_severity.map_or(sev, |cur| cur.max(sev)));
             }
         }
-
-        min_severity
+        max_severity
     }
 
     fn refresh_effective_levels(
@@ -247,19 +261,12 @@ impl Logger {
             }
         };
 
-        let mut min_sev = state
-            .options
-            .level
-            .as_deref()
-            .and_then(|l| levels.get_severity(l));
-
-        for (_h, transport_level) in &state.transport_levels {
-            if let Some(tl) = transport_level {
-                if let Some(sev) = levels.get_severity(tl) {
-                    min_sev = Some(min_sev.map_or(sev, |cur: u8| cur.max(sev)));
-                }
-            }
-        }
+        let transport_levels: Vec<Option<&str>> = state
+            .transport_levels
+            .iter()
+            .map(|(_, tl)| tl.as_deref())
+            .collect();
+        let min_sev = Self::min_severity(levels, state.options.level.as_deref(), &transport_levels);
 
         state.min_required_severity = min_sev;
         severity_cache.store(min_sev.unwrap_or(u8::MAX), Ordering::Relaxed);
@@ -289,7 +296,7 @@ impl Logger {
         doc = "task under a saturated `Block` slot instead of parking the worker."
     )]
     pub fn log(&self, entry: LogInfo) {
-        if !self.is_level_enabled(&entry.level) {
+        if self.is_closed.load(Ordering::Acquire) || !self.is_level_enabled(&entry.level) {
             return;
         }
         self.routing.load_full().process_entry(Arc::new(entry));
@@ -324,7 +331,7 @@ impl Logger {
     /// - **No retry handle** — a cancelled `log_async` does not return the entry.
     #[cfg(feature = "async-log")]
     pub async fn log_async(&self, entry: LogInfo) {
-        if !self.is_level_enabled(&entry.level) {
+        if self.is_closed.load(Ordering::Acquire) || !self.is_level_enabled(&entry.level) {
             return;
         }
         let routing = self.routing.load_full();
@@ -336,6 +343,9 @@ impl Logger {
     pub fn log_lazy(&self, level: &str, f: impl FnOnce() -> LogInfo) {
         if self.is_level_enabled(level) {
             self.log(f());
+        if self.is_closed.load(Ordering::Acquire) {
+            return;
+        }
         }
     }
 
@@ -1148,6 +1158,52 @@ mod tests {
     fn test_level_filtering_with_trace() {
         let logger = Logger::new(Some(LoggerOptions::new().level("trace")));
         let transport = TestTransport::new();
+    #[test]
+    fn test_log_after_close_is_discarded_not_buffered() {
+        let logger = Logger::new(None);
+        logger.add_transport(TestTransport::new());
+        logger.close();
+
+        logger.log(LogInfo::new("info", "after close"));
+        logger.logi(LogInfo::new("info", "after close, unfiltered"));
+
+        assert_eq!(
+            logger.buffer.lock().unwrap().len(),
+            0,
+            "entries logged after close accumulate in the no-transport buffer"
+        );
+    }
+
+    #[test]
+    fn test_prefilter_admits_level_for_transport_without_level() {
+        // No global level: a transport without its own level takes every entry,
+        // even when a sibling transport is restricted to `error`.
+        let options = LoggerOptions {
+            levels: Some(crate::logger_levels::LoggerLevels::default()),
+            level: None,
+            format: None,
+            transports: Some(Vec::new()),
+        };
+        let logger = Logger::new(Some(options));
+        let restricted = TestTransport::new();
+        let open = TestTransport::new();
+        logger
+            .transport(restricted.clone())
+            .with_level("error")
+            .add();
+        logger.add_transport(open.clone());
+
+        logger.log(LogInfo::new("info", "hello"));
+        logger.flush().unwrap();
+
+        assert_eq!(restricted.get_logs().len(), 0);
+        assert_eq!(
+            open.get_logs().len(),
+            1,
+            "pre-filter rejected an entry the level-less transport accepts"
+        );
+    }
+
         logger.add_transport(transport.clone());
 
         logger.log(LogInfo::new("trace", "Should pass"));
