@@ -109,6 +109,11 @@ impl Transport for FileTransport {
         Ok(())
     }
 
+    async fn flush(&mut self) -> TransportResult<()> {
+        self.inner.lock().writer.flush()?;
+        Ok(())
+    }
+
     async fn close(self) -> TransportResult<()> {
         let mut inner = self.inner.lock();
         inner.writer.flush()?;

@@ -373,6 +373,11 @@ impl Transport for DailyRotateFile {
         Ok(())
     }
 
+    async fn flush(&mut self) -> TransportResult<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
     async fn close(mut self) -> TransportResult<()> {
         self.writer.flush()?;
         Ok(())
