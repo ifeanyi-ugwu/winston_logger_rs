@@ -1,0 +1,296 @@
+# ADR 0010 — Sink algebra
+
+**Status:** Proposed. Migration steps 1 and 2 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+[ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
+[Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
+(the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
+(format output becomes a type, not a field).
+
+## Context
+
+The logger has no seams. Formatting, level filtering, queueing, overflow, stats and
+lifecycle meet inside `Routing` and `TransportSlot`, both private. The public pieces are
+`Format`, `Transport` and a monolithic `Logger`, so nothing between them can be
+reused, wrapped or tested alone.
+
+In JS winston every piece is a stream, so any piece composes with any other. The Rust
+port needs the same property, not the same mechanism.
+
+Symptoms:
+
+- Transports, levels and format are stored in both `SharedState` and `Routing`
+  (`logger.rs:77-83`, `pipeline.rs:457`) under two locks.
+- Two level filters exist (`logger.rs:235-280`, `pipeline.rs:501-518`) and can disagree.
+- `dispatch_entry` and `dispatch_entry_async` (`pipeline.rs:570`, `613`) differ only in how
+  they wait.
+- `Flush` and `Close` travel in the data queue (`pipeline.rs:312`), so `DropOldest`
+  can evict them.
+- `winston_tracing`'s `DirectLayer` rebuilds format, stream and fan-out because the
+  logger's parts cannot be reused.
+- `Transport` carries write, lifecycle, query and ingest. `ingest_handle` is never
+  called by `winston`.
+- `TransportResult` aliases the streams crate's result, and a sink error is terminal by
+  stream semantics. `slot_pump` discards it (`pipeline.rs:370`).
+- `Transport` has no `flush`, so `flush()` waits for `log` calls to return and does not
+  flush a buffered writer.
+- The generic payload (`Transport<L>` on `main`) is replaced by `FormattedEntry` and
+  `LogInfo`.
+
+Requirements the design must keep:
+
+- The dominant caller is synchronous application code.
+- Block and drop overflow, chosen per transport.
+- Per-transport level and format.
+- Query and proxying while a writer is live.
+- Log-anything: the transport and format path keeps free type parameters.
+
+The streams crate cannot carry the hot path. It has no atomic try-enqueue, no hard bound
+(the command channel is unbounded and the backpressure flag is stale while a sink is
+blocked in `write`), no eviction, no way to park a thread, and sink errors are terminal.
+The gaps are recorded in the streams repository.
+
+## Decision
+
+One object-safe `Sink<E>` trait. Queues, filters, formats, fan-out and the logger are
+all `Sink`s or wrap one. Layers, bottom to top; each knows nothing above it.
+
+| Layer | Crate | Responsibility |
+|---|---|---|
+| L0 Record | `logform` | `LogInfo`, `Meta`, `Levels`, `Leveled` |
+| L1 Format | `logform` | Type-changing transforms |
+| L2 Transport | `winston_transport` | Write, flush, close to one destination |
+| L3 Queue | `winston` | Bounded buffer with an overflow policy |
+| L4 Sink | `winston` | Routing, queueing, filtering, fan-out |
+| L5 Logger | `winston` | Handle over one fan-out; `child()` |
+| L6 Edges | various | Builder, global, macros, `log`/`tracing` adapters, proxying, `winston_streams` |
+
+Signatures are sketches. Names and exact bounds are settled at implementation.
+
+### L1 Format
+
+```rust
+trait Format<In> { type Out; fn format(&self, input: In) -> Option<Self::Out>; }
+// timestamp(): LogInfo -> LogInfo      json(): LogInfo -> FormattedEntry
+```
+
+Replaces `Format`, `Finalizer`, `FinalizeExt` and `IntoFormatPipeline`. A structured
+transport takes `LogInfo` and a string transport takes `FormattedEntry`, so a
+structured sink never pays to render. `.finalize()` stays as a deprecated alias of
+`.chain()` for one release.
+
+### L2 Transport
+
+```rust
+trait Transport<E = FormattedEntry>: Send + 'static {
+    const MEDIUM: Medium;                       // Local | Remote, required
+    fn write(&mut self, entry: E) -> impl Future<Output = Result<(), TransportError>> + Send;
+    fn flush(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send;
+    fn close(self) -> impl Future<Output = Result<(), TransportError>> + Send;
+}
+trait LogReader<R> { fn query(&self, q: &LogQuery) -> BoxStream<'static, Result<R, TransportError>>; }
+trait Queryable    { fn reader(&self) -> Arc<dyn LogReader<LogInfo>>; }
+trait Ingest<R>    { fn ingest(&self, batch: Vec<R>) -> BoxFuture<'_, Result<(), TransportError>>; }
+```
+
+- `TransportError` is winston's own type. An `Err` from `write` is reported and the
+  transport continues.
+- There is no `start`. A transport that needs a connection opens it lazily on the first
+  `write` and retries on the next, so a failed startup recovers.
+- `Queryable` and `Ingest` are optional capabilities. `Transport` carries neither.
+- `winston_transport` has no streams dependency.
+
+### L3 Queue
+
+```rust
+fn bounded<T>(capacity: usize, overflow: Overflow) -> (Producer<T>, Consumer<T>);
+enum Push<T> { Accepted, Evicted(T), Rejected(T), Full(T), Closed(T) }
+// Producer: push (non-blocking), push_blocking, push_async
+```
+
+The current `mailbox.rs`, public and generic. It carries data only. Flush and close use
+a separate control lane with the contract "everything up to sequence N is written or
+evicted".
+
+### L4 Sink
+
+```rust
+trait Sink<E>: Send + Sync {
+    fn offer<'a>(&'a self, entry: &E) -> Offer<'a>;
+    fn enabled(&self, level: &str) -> bool;
+    fn flush(&self) -> BoxFuture<'_, Result<(), SinkError>>;
+    fn close(&self) -> BoxFuture<'_, Result<(), SinkError>>;
+}
+enum Offer<'a> { Accepted, Filtered, Dropped, Closed, Pending(Box<dyn Pending + 'a>) }
+trait Pending { fn block(self: Box<Self>); fn wait<'a>(self: Box<Self>) -> BoxFuture<'a, ()> where Self: 'a; }
+```
+
+`Pending` lets one dispatch function serve `log` and `log_async`. It allocates only when a
+queue is saturated, and dispatch is two-phase: offer to every sink, then wait on the
+pending ones, so a slow `Block` sink does not delay the others.
+
+Combinators:
+
+- `Queued<E>`: transport, queue and one worker task. The only combinator that spawns. The
+  worker takes whatever is waiting, up to a batch limit, with no timer.
+- `WriteSink<W: io::Write>`: a mutex around a writer, implementing `Sink<FormattedEntry>`
+  directly. No queue, no task, no async.
+- `Formatted<F, S>`, `LevelFilter<S>`, `Fanout<R>`, `Observed<S>` (stats and events).
+
+`LevelFilter` and `Fanout` require `E: Leveled`. `Queue` and `Transport` do not.
+
+### L5 Logger
+
+```rust
+struct Logger { core: Arc<Core>, bindings: Meta }     // fixed to LogInfo
+fn child(&self, bindings: Meta) -> Logger;
+fn log(&self, r: LogInfo);   async fn log_async(&self, r: LogInfo);
+impl Sink<LogInfo> for Logger                         // loggers nest
+```
+
+`Core` holds one `ArcSwap<Fanout<LogInfo>>` and is the only source of truth for routes,
+levels and format. The logger runs the shared enrichment format once, then offers to
+every route. A queryable transport's reader is stored with its route in the same
+snapshot.
+
+`Logger` is fixed to `LogInfo`. The macros call `LogInfo::new`, the global logger is a
+`static OnceLock<Logger>`, and query reads level, message and metadata. A custom
+record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
+
+### Defaults
+
+| Transport | Path | Overflow | Failed write | Batching |
+|---|---|---|---|---|
+| Console | `WriteSink`, caller's thread | none | report, continue | no |
+| File, daily rotate | `Queued` | `Block` | report, continue | worker drains what is waiting |
+| HTTP, Mongo | `Queued` | `DropNewest` | report, continue | on by default |
+
+- **Overflow follows `Transport::MEDIUM`.** `Remote` defaults to `DropNewest` because a
+  hung endpoint under `Block` parks every logging thread and ties application uptime to
+  the log server. The builder rejects an overflow setting on a `WriteSink`.
+- **Drops are visible.** Counters (`dropped_total`, `failed_total`), a rate-limited stderr
+  line, and an "N entries dropped" record on recovery.
+- **Errors go to an `on_error` hook**, defaulting to rate-limited stderr, and never
+  through the logger. A failing console counts its own failure and does not report it.
+- **`Retry` is an opt-in wrapper** with a time limit. The builder warns on `Retry` plus
+  `Block`.
+- **`init` returns a `#[must_use]` guard** that flushes and closes on drop. A static is
+  never dropped, so without the guard queued lines and buffered writer contents are lost
+  at exit. `process::exit` and abort are not covered.
+- **`Logger::query` returns results per transport**, each with its own `Result`, and a
+  blocking variant for sync callers. Results are not concatenated, so an entry present
+  in two stores is not duplicated and one failing reader does not discard the rest.
+- **`queryable_transport(t)` requires `T: Queryable`.** Querying a transport that cannot
+  be queried is a compile error.
+
+### Streams
+
+The core has no streams dependency. A `winston_streams` crate provides:
+
+- `Transport` to `WritableStream`, and `WritableSink` to `Transport`
+- `LogReader` to `ReadableStream`
+- `Format` to `TransformStream`
+
+Proxying is built on it with `pipe_through` and `pipe_to`. `pipe_to` returns `()` while
+`DrainReceipt` needs a count, so the bridge wraps the destination in a counting sink.
+No streams-backed `Sink` is built in this workspace.
+
+## Consequences
+
+- Each layer is testable alone. L0 to L3 need no `Logger` and L3 needs no async runtime.
+- `DirectLayer` becomes a tracing layer over any `Sink<LogInfo>` and loses its private
+  pipeline.
+- One thread and one queue fewer per transport with the default spawner.
+- Breaking changes: `Format`, `Transport<E>`, `init`'s return type, `Logger::query`'s
+  return type, `Transport::MEDIUM`.
+- Public `Sink` and `Offer` must be right early. Nested combinator types produce long
+  compiler errors, and each route costs one virtual call.
+- HTTP and Mongo need batching and lazy connect before `DropNewest` is a safe default.
+  Today each sends one request per entry.
+- The streams crate gains an upstream backlog (`try_enqueue`, a hard bound, last-writer
+  semantics) that no longer blocks the logger.
+
+## Alternatives considered and rejected
+
+- **A. Cleaned-up fixed pipeline.** Smallest change and fastest hot path, but still
+  closed: no direct sinks, nesting or custom wrappers, and `DirectLayer` stays a
+  duplicate.
+- **B. Streams-native.** Logger as a `TransformStream`, transports as `WritableStream`s.
+  Sync `log()` still needs a mailbox in front, overflow cannot live at the transport
+  boundary, errors are terminal, and each transport needs more tasks.
+- **`Logger<R>`.** Gives custom record types the full logger API, but the macros, the
+  global logger, query and `child()` each need another trait (`FromParts`, `MergeMeta`),
+  and a static cannot be generic.
+- **`Block` everywhere.** One simple rule and no silent loss, at the cost of a log-server
+  outage freezing the application.
+- **Forced explicit overflow.** Deliberate choices, but friction in the first five
+  minutes and `Block` gets copied.
+- **Retry by default.** Survives brief outages, but retries run in the worker so the queue
+  fills behind them, `E: Clone` is required, and non-idempotent endpoints see duplicates.
+  Needs a time source in the core.
+- **Disable after N failures.** Less noise, but turns a temporary outage into permanent
+  silence.
+- **Queued console.** Lower caller latency under high volume, and available as an opt-in.
+  The default loses the final lines before a panic or exit and breaks ordering against
+  `println!`.
+- **`reader()` on `Transport`.** Automatic discovery, but keeps query in the core
+  contract and a non-queryable transport silently returns nothing.
+- **Remove `Logger::query`.** Smallest logger, but a visible winston feature that is
+  cheap to keep.
+- **Streams-backed `Sink`.** Cannot meet the `Sink` contract even with `try_enqueue`:
+  terminal errors and no eviction. A comparison benchmark belongs in the streams
+  repository.
+
+## Verification before implementation
+
+The Context rests on a code read. Each item needs a failing test before its fix, and an
+item the test does not reproduce is dropped from the Context.
+
+- A failed `write` ends the transport and `dispatched_total` keeps rising.
+- `flush()` leaves a `BufWriter` unflushed.
+- `DropOldest` evicts a `Flush` or `Close` message.
+- `log()` after `close()` enters the unbounded no-transport buffer.
+- `add_transport`/`configure` interleaving leaves a slot `remove_transport` cannot find.
+- With no global level and one transport at `error`, the pre-filter and `passes_level`
+  disagree.
+- Dropping a `DirectLayer` loses queued entries.
+
+Step 2 benchmark. Criterion (`logger_benchmark`, alternating A/B, medians of 3) showed one
+worker per transport 17% faster with the default spawner at 16 transports, neutral for the
+file transport, and 15-37% slower on the shared-executor spawners at fan-out of 2 or more.
+A direct probe (6 alternating rounds of 1000 logs plus a flush, release build) did not
+reproduce the slowdown: wall time on `single` is -14% to +1% for 1 to 8 transports and -10%
+at 16, and on `pooled(4)` it is within noise except +16% at 16. The probe does show the
+cost. The worker is faster than the producer, so it drains its mailbox and parks on 12-87% of
+entries at 4 or more transports, where the old pump parked on about 1%. Each park costs a
+cross-thread wake: `single` uses 35-38% more CPU at 8 and 16 transports, and `pooled(4)`
+shows 10-20x the involuntary context switches and system time. Spinning before parking
+removes the system time but multiplies user CPU and does not reduce wall time, so the worker
+parks directly. The `queue_depth` benchmark swept the removed high-water mark and was deleted.
+
+A prototype of `Sink` and `Offer` against `DirectLayer` and `WriteSink` gates the public
+signatures in step 3.
+
+## Migration
+
+Each step compiles and ships.
+
+1. Failing tests, then fixes on the current code. Add `Transport::flush` with a default.
+2. Remove `WritableStream` from the hot path: one worker per transport, `TransportError`.
+   Retire `with_ws_high_water_mark`.
+3. Extract L3 and L4 inside `winston`. Rebuild `TransportSlot` from the combinators,
+   merge the two dispatch functions, and port `DirectLayer`.
+4. Collapse logger state into one `ArcSwap`. Add `child()`, async `flush`/`close`, the
+   exit guard and per-transport query.
+5. Breaking: `Format<In>`, `Transport<E>`, `MEDIUM`, `Queryable`. Move `logform` and the
+   transport crates together.
+6. Add `winston_streams` and move proxying and the file drain's public `ReadableStream`
+   onto it. Remove streams from every other crate.
+
+## References
+
+- [ADR 0002](0002-direct-dispatch-backpressure.md), [0004](0004-two-tasks-per-transport.md),
+  [0005](0005-loginfo-data-model-and-formattedentry-boundary.md),
+  [0007](0007-shallow-writablestream-high-water-mark.md),
+  [0008](0008-two-pass-format-composition.md), [0009](0009-async-logging-door.md)
+- [docs/mailbox-concurrency-investigation.md](../mailbox-concurrency-investigation.md)
+- [docs/backpressure-prior-art.md](../backpressure-prior-art.md)

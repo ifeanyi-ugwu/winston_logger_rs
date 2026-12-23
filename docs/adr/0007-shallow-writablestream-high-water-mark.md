@@ -1,6 +1,6 @@
 # ADR 0007 — Shallow WritableStream high-water mark
 
-**Status:** Accepted
+**Status:** Superseded by [ADR 0010](0010-sink-algebra.md). The per-transport `WritableStream`, its high-water mark and `LoggerTransport::with_ws_high_water_mark` no longer exist; each transport runs on one worker task.
 
 Supersedes the "Single buffer / shallow WS high-water mark" section of
 [ADR 0006](0006-lock-free-routing.md), which rejected this change on a

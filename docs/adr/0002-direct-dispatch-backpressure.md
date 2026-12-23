@@ -2,6 +2,8 @@
 
 **Status:** Accepted
 
+> **Amended by [ADR 0010](0010-sink-algebra.md).** The per-slot `WritableStream` is gone, so worst-case in-flight is `Σ_i (queue_capacity[i] + 1)`: the mailbox plus the entry being written. The earlier amendment below is superseded.
+>
 > **Amended by [ADR 0007](0007-shallow-writablestream-high-water-mark.md).** The
 > per-slot `WritableStream` queue is no longer bounded by `HWM = queue_capacity`;
 > its high-water mark is a fixed cache-fit constant (`min(queue_capacity, 64)` by

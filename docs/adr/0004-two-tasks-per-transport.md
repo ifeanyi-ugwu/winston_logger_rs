@@ -1,6 +1,6 @@
 # ADR 0004 — Two tasks per transport
 
-**Status:** Accepted
+**Status:** Superseded by [ADR 0010](0010-sink-algebra.md). The per-transport `WritableStream`, its high-water mark and `LoggerTransport::with_ws_high_water_mark` no longer exist; each transport runs on one worker task.
 
 > **Amended by [ADR 0007](0007-shallow-writablestream-high-water-mark.md).** The
 > `WritableStream` queue depth is no longer `HWM = queue_capacity`; it is a fixed
