@@ -203,9 +203,11 @@ test through a `WritableStream` use it as a dev-dependency. `winston_streams` pr
 
 - `TransportSink`: drives a `Transport` through a `WritableStream`.
 - `BoxedQuerySource` and `readable`: expose a query source as a `ReadableStream`.
-
-The inverse adapters (`WritableSink` to `Transport`) and `Format` to `TransformStream`
-are not built, because nothing in the workspace needs them.
+- `SinkTransport`: runs a `WritableSink` as a `Transport`. A `WritableSink` needs a
+  controller that only a running stream can supply, so the adapter builds a
+  `WritableStream` around the sink and writes through its writer. A stream error is
+  terminal, so a failed sink fails every later write.
+- `transform_stream`: runs a `Format<LogInfo>` as a `TransformStream`.
 
 `Logger::query` pulls each source directly. The proxy drains (`pipe_to_ingest`,
 `fan_out_to_ingests`, `ship_rotated_files`) are plain async loops that read one entry,

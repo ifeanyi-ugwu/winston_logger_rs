@@ -4341,6 +4341,7 @@ dependencies = [
  "futures",
  "logform",
  "whatwg_streams",
+ "winston",
  "winston_transport",
 ]
 

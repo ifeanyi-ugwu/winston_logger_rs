@@ -14,3 +14,4 @@ winston_transport.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+winston.workspace = true
