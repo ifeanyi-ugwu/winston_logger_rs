@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 to 3 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Proposed. Migration steps 1 to 4 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
@@ -173,9 +173,11 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
   through the logger. A failing console counts its own failure and does not report it.
 - **`Retry` is an opt-in wrapper** with a time limit. The builder warns on `Retry` plus
   `Block`.
-- **`init` returns a `#[must_use]` guard** that flushes and closes on drop. A static is
-  never dropped, so without the guard queued lines and buffered writer contents are lost
-  at exit. `process::exit` and abort are not covered.
+- **`init_guarded` returns a `#[must_use]` guard** that flushes and closes on drop. A
+  static is never dropped, so without the guard queued lines and buffered writer
+  contents are lost at exit. `init` keeps returning `()`: a guard returned from it would
+  close the logger at once for callers that ignore the result. `process::exit` and abort
+  are not covered.
 - **`Logger::query` returns results per transport**, each with its own `Result`, and a
   blocking variant for sync callers. Results are not concatenated, so an entry present
   in two stores is not duplicated and one failing reader does not discard the rest.
