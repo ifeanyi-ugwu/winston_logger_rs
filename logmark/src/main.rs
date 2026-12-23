@@ -1,3 +1,8 @@
+mod adapters;
+mod probe;
+mod verify;
+mod workload;
+
 use chrono::Local;
 use env_logger::fmt::Formatter;
 use log::info;
@@ -1609,6 +1614,9 @@ fn print_stats_report(
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Some(code) = verify::command(&args[1..]) {
+        exit(code);
+    }
     if args.len() > 3 && args[1] == "--benchmark" {
         let _ = run_individual_benchmark(&args[2], &args[3]);
         exit(0);
