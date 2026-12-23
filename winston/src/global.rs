@@ -27,6 +27,44 @@ pub fn init(logger: Logger) {
         .expect("Global logger already initialized. Call init() only once.");
 }
 
+/// Like [`init`], and returns a guard that flushes and closes the global logger
+/// when it drops.
+///
+/// The global logger lives in a `static`, which is never dropped, so entries
+/// still queued and the contents of buffered writers are lost at exit unless
+/// something closes it. Bind the guard in `main` and let it drop on return:
+///
+/// ```rust
+/// fn main() {
+///     let _guard = winston::init_guarded(winston::Logger::new(None));
+///     // ...
+/// }
+/// ```
+///
+/// The guard does not run on `std::process::exit` or an abort, so call
+/// [`close`] before either. `init` returns nothing because a guard returned
+/// from it would close the logger at once for any caller that ignores the
+/// result.
+///
+/// # Panics
+/// Panics if called more than once.
+pub fn init_guarded(logger: Logger) -> Guard {
+    init(logger);
+    Guard(())
+}
+
+/// Flushes and closes the global logger on drop. Returned by [`init_guarded`].
+#[must_use = "dropping the guard closes the global logger; bind it to a variable that lives until exit"]
+pub struct Guard(());
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(logger) = try_global_logger() {
+            logger.close();
+        }
+    }
+}
+
 /// Get the global logger instance.
 ///
 /// # Panics
@@ -101,12 +139,20 @@ pub fn close() {
     global_logger().close();
 }
 
-/// Async query against the global logger. Drains every queryable transport's
-/// `ReadableSource<LogInfo>` and returns the collected results.
-pub async fn query(
-    options: &winston_transport::LogQuery,
-) -> Result<Vec<logform::LogInfo>, String> {
+/// Async query against the global logger: one result per queryable transport.
+/// See [`Logger::query`](crate::Logger::query).
+pub async fn query(options: &winston_transport::LogQuery) -> Vec<crate::TransportQueryResult> {
     global_logger().query(options).await
+}
+
+/// Async twin of [`flush`] for the global logger.
+pub async fn flush_async() {
+    global_logger().flush_async().await;
+}
+
+/// Async twin of [`close`] for the global logger.
+pub async fn close_async() {
+    global_logger().close_async().await;
 }
 
 /// Add a transport to the global logger and return a handle for later removal.

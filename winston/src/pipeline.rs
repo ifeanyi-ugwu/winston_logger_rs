@@ -12,7 +12,7 @@ use futures::channel::mpsc as fmpsc;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
-use winston_transport::TransportError;
+use winston_transport::{DynQueryHandle, TransportError};
 
 use crate::{
     logger::TransportHandle,
@@ -204,6 +204,8 @@ pub(crate) struct Route {
     pub(crate) handle: TransportHandle,
     pub(crate) level: Option<String>,
     pub(crate) format: Option<Arc<FormatPipeline>>,
+    /// Read side of the transport, extracted before the worker took ownership.
+    pub(crate) query_handle: Option<Arc<dyn DynQueryHandle>>,
     pub(crate) queued: Queued,
 }
 
@@ -220,6 +222,7 @@ pub(crate) fn build_route(
 ) -> Option<Arc<Route>> {
     let level = transport.get_level().cloned();
     let format = transport.get_format();
+    let query_handle = transport.query_handle().cloned();
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
     let builder = transport.take_builder()?;
@@ -244,6 +247,7 @@ pub(crate) fn build_route(
         handle,
         level,
         format,
+        query_handle,
         queued,
     }))
 }
@@ -350,6 +354,9 @@ pub(crate) struct Routing {
     pub(crate) global_format: Option<Arc<FormatPipeline>>,
     pub(crate) global_level: Option<String>,
     pub(crate) levels: Option<LoggerLevels>,
+    /// Most permissive severity any route admits; `None` when nothing can be
+    /// pre-filtered. Derived from the fields above.
+    min_severity: Option<u8>,
     /// Entries logged before any transport was admitted. Drained into the
     /// routes the moment the first transport arrives.
     pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
@@ -365,6 +372,11 @@ impl Routing {
         buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
         event_senders: EventSenders,
     ) -> Self {
+        let route_levels: Vec<Option<&str>> =
+            routes.iter().map(|r| r.level.as_deref()).collect();
+        let min_severity = levels
+            .as_ref()
+            .and_then(|l| min_severity(l, global_level.as_deref(), &route_levels));
         let shared_levels = levels.clone().map(Arc::new);
         let sinks = routes
             .iter()
@@ -388,8 +400,21 @@ impl Routing {
             global_format,
             global_level,
             levels,
+            min_severity,
             buffer,
             event_senders,
+        }
+    }
+
+    /// Cheap check for the caller's hot path: can any route admit `level`?
+    /// A level no route admits is discarded before an entry is built.
+    pub(crate) fn is_level_enabled(&self, level: &str) -> bool {
+        match self.min_severity {
+            None => true,
+            Some(min) => matches!(
+                self.levels.as_ref().and_then(|l| l.get_severity(level)),
+                Some(sev) if sev <= min
+            ),
         }
     }
 
@@ -493,27 +518,60 @@ impl Routing {
         self.dispatch_entry_async(&entry).await;
     }
 
-    /// Flush every route and block the calling thread until each worker acks.
+    /// Flush every route: resolves when each worker has written earlier
+    /// entries, called the transport's `flush` and acked.
+    pub(crate) fn flush_all(&self) -> BoxFuture<'_, ()> {
+        self.fanout.flush()
+    }
+
+    /// Blocking [`flush_all`](Routing::flush_all).
     pub(crate) fn flush_all_sync(&self) {
         if self.routes.is_empty() {
             return;
         }
-        futures::executor::block_on(self.fanout.flush());
+        futures::executor::block_on(self.flush_all());
     }
+}
+
+/// Most permissive severity any route admits, or `None` when some route
+/// accepts everything. A route's effective level is its own level, else the
+/// global level; with no routes, the global level alone decides. A route with
+/// no effective level is unrestricted, so no entry can be pre-filtered.
+fn min_severity(
+    levels: &LoggerLevels,
+    global: Option<&str>,
+    route_levels: &[Option<&str>],
+) -> Option<u8> {
+    let effective: Vec<Option<&str>> = if route_levels.is_empty() {
+        vec![global]
+    } else {
+        route_levels.iter().map(|tl| tl.or(global)).collect()
+    };
+    let mut max_severity: Option<u8> = None;
+    for level in effective {
+        let level = level?;
+        if let Some(sev) = levels.get_severity(level) {
+            max_severity = Some(max_severity.map_or(sev, |cur| cur.max(sev)));
+        }
+    }
+    max_severity
 }
 
 /// Tear down every route: flush and close each in parallel, then drop its
 /// stats entry. One slow transport doesn't compound shutdown latency for the
 /// others.
-pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
     if routes.is_empty() {
         return;
     }
-    futures::executor::block_on(async {
-        futures::future::join_all(routes.iter().map(|r| r.queued.close())).await;
-    });
+    futures::future::join_all(routes.iter().map(|r| r.queued.close())).await;
     let mut map = stats_map.write().unwrap();
     for route in &routes {
         map.remove(&route.handle);
     }
+}
+
+/// Blocking [`close_routes`].
+pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+    futures::executor::block_on(close_routes(routes, stats_map));
 }

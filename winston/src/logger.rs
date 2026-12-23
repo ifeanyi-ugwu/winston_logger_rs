@@ -3,24 +3,22 @@ use crate::{
     logger_options::{LoggerOptions, OverflowPolicy},
     logger_transport::{IntoLoggerTransport, LoggerTransport},
     pipeline::{
-        self, build_route, close_routes_sync, BackpressureEvent, EventSenders, Routing,
-        TransportStats, TransportStatsInner, TransportStatsMap,
+        self, build_route, close_routes, close_routes_sync, BackpressureEvent, EventSenders,
+        Routing, TransportStats, TransportStatsMap,
     },
 };
 use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
-use crate::logger_levels::LoggerLevels;
-use logform::LogInfo;
-use parking_lot::RwLock;
+use logform::{LogInfo, Meta};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
 use whatwg_streams::{CountQueuingStrategy, ReadableStream};
-use winston_transport::{BoxedQuerySource, LogQuery, Transport};
+use winston_transport::{BoxedQuerySource, DynQueryHandle, LogQuery, Transport, TransportError};
 
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -31,6 +29,16 @@ impl TransportHandle {
     pub(crate) fn new() -> Self {
         TransportHandle(NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed))
     }
+}
+
+/// One transport's answer to [`Logger::query`].
+#[derive(Debug)]
+pub struct TransportQueryResult {
+    /// The transport that was asked.
+    pub handle: TransportHandle,
+    /// Its matching entries, or why reading them failed. One transport's
+    /// failure does not discard the others' results.
+    pub result: Result<Vec<LogInfo>, TransportError>,
 }
 
 pub struct TransportBuilder<'a> {
@@ -67,31 +75,17 @@ impl<'a> TransportBuilder<'a> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct SharedState {
-    pub(crate) options: LoggerOptions,
-    min_required_severity: Option<u8>,
-    /// Level metadata for each active transport, used only for pre-filter
-    /// cache recomputation when transports are added/removed.
-    transport_levels: Vec<(TransportHandle, Option<String>)>,
-}
-
-/// The Logger.
+/// Shared state behind every [`Logger`] handle. Dropping the last handle
+/// closes it.
 ///
-/// `log()` dispatches synchronously to per-transport mailboxes — there is no
-/// caller channel, no bridge thread, and no fanout task.
-/// The slowest `OverflowPolicy::Block` slot sets the producer's rate; Drop
-/// policies short-circuit at their own mailbox boundary without coupling the
-/// caller to that transport.
+/// Routes, levels and format live in one immutable [`Routing`] behind an
+/// `ArcSwap`. `log()` does one lock-free load and dispatches against it, with
+/// no slot-list copy and no lock, so a `Block`-policy park can't stall admin
+/// operations. Every mutation rebuilds a `Routing` under `admin_lock` and
+/// stores it.
 ///
-/// See `docs/adr/0002-direct-dispatch-backpressure.md` for the design.
-pub struct Logger {
-    pub(crate) shared_state: Arc<RwLock<SharedState>>,
-
-    /// Immutable routing (slots + global format/level/levels) behind an
-    /// `ArcSwap`. `log()` does one lock-free `load_full` and dispatches against
-    /// it — no slot-list copy, no lock — so a `Block`-policy park can't stall
-    /// admin operations. Mutations rebuild a `Routing` and `store` it.
+/// See `docs/adr/0002-direct-dispatch-backpressure.md` for the dispatch design.
+pub(crate) struct Core {
     routing: ArcSwap<Routing>,
 
     /// Serialises admin operations (add/remove/configure/close) that rebuild
@@ -99,373 +93,188 @@ pub struct Logger {
     admin_lock: parking_lot::Mutex<()>,
 
     /// Entries logged before any transport was admitted. Also held by the
-    /// `Routing` (same `Arc`); kept on the Logger for direct access from
-    /// tests and any future query path.
+    /// `Routing` (same `Arc`).
     pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
 
     is_closed: AtomicBool,
 
-    /// Lock-free pre-filter cache; `u8::MAX` means "accept everything".
-    min_required_severity_cache: AtomicU8,
-
-    /// Snapshot of the active levels map (name → severity). Read by
-    /// `is_level_enabled` to resolve an entry's severity without
-    /// touching `shared_state`. Updated whenever levels change.
-    levels_snapshot: RwLock<HashMap<String, u8>>,
-
-    /// Held so `Logger::query` can spawn the per-call `ReadableStream` it
-    /// drains. Same spawner the per-transport workers run on.
+    /// Held so `query` can spawn the per-call `ReadableStream` it drains. Same
+    /// spawner the per-transport workers run on.
     spawn_fn: pipeline::SpawnFn,
 
-    /// Per-transport counters, shared with each slot (same `Arc`).
+    /// Per-transport counters, shared with each route (same `Arc`).
     pub(crate) stats_map: TransportStatsMap,
 
     /// Live `BackpressureEvent` subscribers, shared with the `Routing` (same `Arc`).
     pub(crate) event_senders: EventSenders,
 }
 
-impl Logger {
-    pub fn new(options: Option<LoggerOptions>) -> Self {
-        Self::new_with_spawner(options, pipeline::default_spawner())
-    }
-
-    pub fn new_with_spawner(options: Option<LoggerOptions>, spawn_fn: pipeline::SpawnFn) -> Self {
+impl Core {
+    fn new(options: Option<LoggerOptions>, spawn_fn: pipeline::SpawnFn) -> Self {
         let options = options.unwrap_or_default();
-
-        let min_required_severity = Self::compute_min_severity(&options);
-
-        let transport_levels: Vec<(TransportHandle, Option<String>)> = options
-            .transports
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|(h, t)| (*h, t.get_level().cloned()))
-            .collect();
-
-        let shared_state = Arc::new(RwLock::new(SharedState {
-            options: options.clone(),
-            min_required_severity,
-            transport_levels,
-        }));
 
         let buffer = Arc::new(Mutex::new(VecDeque::new()));
         let stats_map: TransportStatsMap =
             Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
         let event_senders: EventSenders = Arc::new(Mutex::new(Vec::new()));
 
-        // Pre-create stats entries for initially-configured transports so
-        // `transport_stats(handle)` returns `Some` immediately.
-        {
-            let mut map = stats_map.write().unwrap();
-            for (h, _) in options.transports.as_deref().unwrap_or(&[]) {
-                map.entry(*h)
-                    .or_insert_with(|| Arc::new(TransportStatsInner::default()));
-            }
-        }
-
         // Build initial routes inline (no message-passing). Each `build_route`
         // spawns the per-transport worker on `spawn_fn`.
         let mut routes = Vec::new();
-        for (handle, transport) in options.transports.clone().unwrap_or_default() {
-            if let Some(route) = build_route(&spawn_fn, &stats_map, &event_senders, handle, transport) {
+        for (handle, transport) in options.transports.unwrap_or_default() {
+            if let Some(route) =
+                build_route(&spawn_fn, &stats_map, &event_senders, handle, transport)
+            {
                 routes.push(route);
             }
         }
 
         let routing = ArcSwap::from_pointee(Routing::new(
             routes,
-            options.format.clone(),
-            options.level.clone(),
-            options.levels.clone(),
+            options.format,
+            options.level,
+            options.levels,
             Arc::clone(&buffer),
             Arc::clone(&event_senders),
         ));
 
-        let severity_cache = min_required_severity.unwrap_or(u8::MAX);
-
-        let levels_snapshot = options
-            .levels
-            .as_ref()
-            .map(|l| l.into_iter().map(|(k, &v)| (k.clone(), v)).collect())
-            .unwrap_or_default();
-
-        Logger {
-            shared_state,
+        Core {
             routing,
             admin_lock: parking_lot::Mutex::new(()),
             buffer,
             is_closed: AtomicBool::new(false),
-            min_required_severity_cache: AtomicU8::new(severity_cache),
-            levels_snapshot: RwLock::new(levels_snapshot),
             spawn_fn,
             stats_map,
             event_senders,
         }
     }
 
-    fn compute_min_severity(options: &LoggerOptions) -> Option<u8> {
-        let levels = options.levels.as_ref()?;
-        let transport_levels: Vec<Option<&str>> = options
-            .transports
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|(_, t)| t.get_level().map(String::as_str))
-            .collect();
-        Self::min_severity(levels, options.level.as_deref(), &transport_levels)
+    fn is_closed(&self) -> bool {
+        self.is_closed.load(Ordering::Acquire)
     }
 
-    /// Most permissive severity any route accepts, or `None` when some route
-    /// accepts everything. A route's effective level is its own level, else the
-    /// global level; with no routes, the global level alone decides. A route
-    /// with no effective level is unrestricted, so no entry can be pre-filtered.
-    fn min_severity(
-        levels: &LoggerLevels,
-        global: Option<&str>,
-        transport_levels: &[Option<&str>],
-    ) -> Option<u8> {
-        let effective: Vec<Option<&str>> = if transport_levels.is_empty() {
-            vec![global]
-        } else {
-            transport_levels.iter().map(|tl| tl.or(global)).collect()
-        };
-        let mut max_severity: Option<u8> = None;
-        for level in effective {
-            let level = level?;
-            if let Some(sev) = levels.get_severity(level) {
-                max_severity = Some(max_severity.map_or(sev, |cur| cur.max(sev)));
-            }
-        }
-        max_severity
+    pub(crate) fn routing(&self) -> Arc<Routing> {
+        self.routing.load_full()
     }
 
-    fn refresh_effective_levels(
-        state: &mut SharedState,
-        severity_cache: &AtomicU8,
-        levels_snapshot: &RwLock<HashMap<String, u8>>,
-    ) {
-        let levels = match &state.options.levels {
-            Some(l) => l,
-            None => {
-                state.min_required_severity = None;
-                severity_cache.store(u8::MAX, Ordering::Relaxed);
-                *levels_snapshot.write() = HashMap::new();
-                return;
-            }
-        };
-
-        let transport_levels: Vec<Option<&str>> = state
-            .transport_levels
-            .iter()
-            .map(|(_, tl)| tl.as_deref())
-            .collect();
-        let min_sev = Self::min_severity(levels, state.options.level.as_deref(), &transport_levels);
-
-        state.min_required_severity = min_sev;
-        severity_cache.store(min_sev.unwrap_or(u8::MAX), Ordering::Relaxed);
-        *levels_snapshot.write() = levels.into_iter().map(|(k, &v)| (k.clone(), v)).collect();
-    }
-
-    /// Level check for the caller's hot path. `u8::MAX` sentinel means "no
-    /// filter" and short-circuits to true without any lock. Otherwise checks
-    /// the levels snapshot — a `parking_lot::RwLock` held only for the
-    /// duration of one HashMap lookup on a small fixed-size map.
-    pub fn is_level_enabled(&self, level: &str) -> bool {
-        let min = self.min_required_severity_cache.load(Ordering::Relaxed);
-        if min == u8::MAX {
-            return true;
-        }
-        let snapshot = self.levels_snapshot.read();
-        matches!(snapshot.get(level), Some(&sev) if sev <= min)
-    }
-
-    /// Sync dispatch to every slot. Under `OverflowPolicy::Block` this
-    /// parks the calling thread on the slot's `Condvar` until room appears
-    /// — the slowest Block slot sets the producer's rate.
-    #[cfg_attr(
-        feature = "async-log",
-        doc = "",
-        doc = "On an async runtime, prefer [`log_async`](Logger::log_async), which yields the",
-        doc = "task under a saturated `Block` slot instead of parking the worker."
-    )]
-    pub fn log(&self, entry: LogInfo) {
-        if self.is_closed.load(Ordering::Acquire) || !self.is_level_enabled(&entry.level) {
-            return;
-        }
-        self.routing.load_full().process_entry(Arc::new(entry));
-    }
-
-    /// Async dispatch to every slot — the cooperative twin of [`log`](Logger::log).
-    ///
-    /// Behaves exactly like `log`, except a saturated `OverflowPolicy::Block`
-    /// slot makes this **yield the task** (awaiting mailbox room) instead of
-    /// parking the calling thread. Use it on an async runtime, where parking a
-    /// worker on a slow `Block` sink would stall the executor (and deadlock a
-    /// single-threaded runtime); sync callers keep using [`log`](Logger::log).
-    ///
-    /// It awaits room to *enqueue*, never the sink *write* — the same hand-off
-    /// point as `log`; await-until-durable is [`flush`](Logger::flush).
-    ///
-    /// # Cancellation
-    ///
-    /// Lossless under backpressure, **not** under cancellation. The awaiting
-    /// future holds the entry; if it is dropped (a `select!` loser, a `timeout`,
-    /// an aborted task) *while a slot is backpressured*, that slot's entry is
-    /// lost — never enqueued. An entry is only at risk while its target mailbox
-    /// is full; an un-backpressured `log_async` enqueues on the first poll and
-    /// cannot be cancel-lost.
-    ///
-    /// - **Counted, not silent** — a cancellation-loss increments the slot's
-    ///   [`cancelled_total`](crate::TransportStats::cancelled_total), distinct
-    ///   from `dropped_total` (policy drops).
-    /// - **Best-effort per transport** — on cancellation the entry stays in
-    ///   every transport that already accepted it and is dropped only for those
-    ///   still awaiting room; partial delivery across transports is possible.
-    /// - **No retry handle** — a cancelled `log_async` does not return the entry.
-    #[cfg(feature = "async-log")]
-    pub async fn log_async(&self, entry: LogInfo) {
-        if self.is_closed.load(Ordering::Acquire) || !self.is_level_enabled(&entry.level) {
+    fn log(&self, entry: LogInfo) {
+        if self.is_closed() {
             return;
         }
         let routing = self.routing.load_full();
+        if !routing.is_level_enabled(&entry.level) {
+            return;
+        }
+        routing.process_entry(Arc::new(entry));
+    }
+
+    #[cfg(feature = "async-log")]
+    async fn log_async(&self, entry: LogInfo) {
+        if self.is_closed() {
+            return;
+        }
+        let routing = self.routing.load_full();
+        if !routing.is_level_enabled(&entry.level) {
+            return;
+        }
         routing.process_entry_async(Arc::new(entry)).await;
     }
 
-    /// Constructs and logs an entry only if the level passes the filter.
-    /// The closure is never called for levels that would be discarded.
-    pub fn log_lazy(&self, level: &str, f: impl FnOnce() -> LogInfo) {
-        if self.is_level_enabled(level) {
-            self.log(f());
-        }
-    }
-
-    /// Skip the fast-level pre-filter. Useful when the caller has already
-    /// decided the entry is interesting and wants the dispatch path
-    /// without re-checking.
-    pub fn logi(&self, entry: LogInfo) {
-        if self.is_closed.load(Ordering::Acquire) {
+    fn logi(&self, entry: LogInfo) {
+        if self.is_closed() {
             return;
         }
         self.routing.load_full().process_entry(Arc::new(entry));
     }
 
-    /// Synchronous flush: send a `Flush` barrier into every transport's mailbox
-    /// and block until every worker has written earlier entries, called the
-    /// transport's `flush` and acked. Returns `Ok` immediately
-    /// if the Logger is already closed.
-    pub fn flush(&self) -> Result<(), String> {
-        if self.is_closed.load(Ordering::Acquire) {
-            return Ok(());
+    fn flush(&self) {
+        if !self.is_closed() {
+            self.routing.load_full().flush_all_sync();
         }
-        self.routing.load_full().flush_all_sync();
-        Ok(())
     }
 
-    /// Sync teardown: flush, then close every transport. Each worker runs the
-    /// transport's `close` (its final durable flush) before exiting.
-    pub fn close(&self) {
-        if self.is_closed.swap(true, Ordering::SeqCst) {
+    async fn flush_async(&self) {
+        if self.is_closed() {
             return;
+        }
+        let routing = self.routing.load_full();
+        routing.flush_all().await;
+    }
+
+    /// Mark closed and publish an empty route list. Returns the routes the
+    /// caller must close, or `None` when already closed. The routes are closed
+    /// outside the admin lock because closing waits on each worker.
+    fn begin_close(&self) -> Option<Vec<Arc<pipeline::Route>>> {
+        if self.is_closed.swap(true, Ordering::SeqCst) {
+            return None;
         }
         let _admin = self.admin_lock.lock();
         let cur = self.routing.load_full();
-        // Flush first so any in-flight entries hit the sink before close.
-        cur.flush_all_sync();
-        // Publish an empty route list, then close the old routes outside any
-        // lock (close_routes_sync blocks until each worker exits).
-        let old_routes = cur.routes.clone();
+        let old = cur.routes.clone();
         self.routing.store(Arc::new(cur.with_routes(Vec::new())));
-        drop(cur);
-        close_routes_sync(old_routes, &self.stats_map);
+        Some(old)
     }
 
-    /// Drain past entries matching `options` from every queryable transport.
-    /// Each transport that exposed a `query_handle` at registration time
-    /// gets asked to open a fresh `QuerySource`; sources are
-    /// read sequentially.
-    pub async fn query(&self, options: &LogQuery) -> Result<Vec<LogInfo>, String> {
-        let handles: Vec<_> = {
-            let state = self.shared_state.read();
-            state
-                .options
-                .transports
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|(_, t)| t.query_handle().cloned())
-                .collect()
+    fn close(&self) {
+        if let Some(old) = self.begin_close() {
+            close_routes_sync(old, &self.stats_map);
+        }
+    }
+
+    async fn close_async(&self) {
+        if let Some(old) = self.begin_close() {
+            close_routes(old, &self.stats_map).await;
+        }
+    }
+
+    async fn query(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
+        let routing = self.routing.load_full();
+        let asked: Vec<_> = routing
+            .routes
+            .iter()
+            .filter_map(|r| r.query_handle.clone().map(|h| (r.handle, h)))
+            .collect();
+        futures::future::join_all(asked.into_iter().map(|(handle, query_handle)| async move {
+            TransportQueryResult {
+                handle,
+                result: self.query_one(&*query_handle, options).await,
+            }
+        }))
+        .await
+    }
+
+    async fn query_one(
+        &self,
+        handle: &dyn DynQueryHandle,
+        options: &LogQuery,
+    ) -> Result<Vec<LogInfo>, TransportError> {
+        // Fast path: in-memory sources skip stream task/channel overhead.
+        if let Some(entries) = handle.query_sync(options) {
+            return Ok(entries);
+        }
+        // Slow path: real I/O sources (file, network) use ReadableStream.
+        let Some(source) = handle.query(options) else {
+            return Ok(Vec::new());
         };
-
-        let mut results = Vec::new();
-        for handle in handles {
-            // Fast path: in-memory sources skip stream task/channel overhead.
-            if let Some(entries) = handle.query_sync(options) {
-                results.extend(entries);
-                continue;
-            }
-            // Slow path: real I/O sources (file, network) use ReadableStream.
-            let Some(source) = handle.query(options) else {
-                continue;
-            };
-            let spawn_for_stream = Arc::clone(&self.spawn_fn);
-            let stream = ReadableStream::builder(BoxedQuerySource(source))
-                .strategy(CountQueuingStrategy::new(64))
-                .spawn(move |fut| spawn_for_stream(fut));
-            let (_locked, reader) = stream
-                .get_reader()
-                .map_err(|_| "Failed to acquire reader".to_string())?;
-            loop {
-                match reader.read().await {
-                    Ok(Some(entry)) => results.push(entry),
-                    Ok(None) => break,
-                    Err(e) => return Err(format!("Query failed: {}", e)),
-                }
-            }
+        let spawn_for_stream = Arc::clone(&self.spawn_fn);
+        let stream = ReadableStream::builder(BoxedQuerySource(source))
+            .strategy(CountQueuingStrategy::new(64))
+            .spawn(move |fut| spawn_for_stream(fut));
+        let (_locked, reader) = stream
+            .get_reader()
+            .map_err(|_| TransportError::from("failed to acquire a reader"))?;
+        let mut entries = Vec::new();
+        while let Some(entry) = reader.read().await? {
+            entries.push(entry);
         }
-
-        Ok(results)
+        Ok(entries)
     }
 
-    pub fn transport<T>(&self, transport: T) -> TransportBuilder<'_>
-    where
-        T: Transport,
-    {
-        TransportBuilder {
-            logger: self,
-            logger_transport: LoggerTransport::new(transport),
-        }
-    }
-
-    pub fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
+    fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
         let handle = TransportHandle::new();
         let logger_transport = transport.into_logger_transport();
-        let level = logger_transport.get_level().cloned();
 
-        // Update sync-side metadata for pre-filter recomputation.
-        {
-            let mut state = self.shared_state.write();
-            state.transport_levels.push((handle, level));
-            Self::refresh_effective_levels(
-                &mut state,
-                &self.min_required_severity_cache,
-                &self.levels_snapshot,
-            );
-            state
-                .options
-                .transports
-                .get_or_insert_with(Vec::new)
-                .push((handle, logger_transport.clone()));
-        }
-
-        // Pre-create the stats entry so `transport_stats(handle)` returns
-        // `Some` immediately, without racing the worker's first push.
-        self.stats_map
-            .write()
-            .unwrap()
-            .entry(handle)
-            .or_insert_with(|| Arc::new(TransportStatsInner::default()));
-
-        // Admit the slot: build it, then publish a routing with it appended.
+        // Admit the route: build it, then publish a routing with it appended.
         let (was_first, added) = {
             let _admin = self.admin_lock.lock();
             let cur = self.routing.load_full();
@@ -496,10 +305,7 @@ impl Logger {
         handle
     }
 
-    /// Snapshot of the transport's lifetime counters.
-    ///
-    /// Returns `None` if no transport is registered under `handle`.
-    pub fn transport_stats(&self, handle: TransportHandle) -> Option<TransportStats> {
+    fn transport_stats(&self, handle: TransportHandle) -> Option<TransportStats> {
         self.stats_map
             .read()
             .unwrap()
@@ -507,42 +313,13 @@ impl Logger {
             .map(|s| s.snapshot())
     }
 
-    /// Subscribe to per-transport backpressure transitions.
-    ///
-    /// Each call returns a fresh receiver. Dropping the receiver
-    /// unsubscribes (the emit path prunes dead senders on its next emit).
-    /// Events are edge-triggered (full↔has-room transitions); rate stays
-    /// bounded under sustained pressure.
-    pub fn subscribe_backpressure(&self) -> fmpsc::UnboundedReceiver<BackpressureEvent> {
+    fn subscribe_backpressure(&self) -> fmpsc::UnboundedReceiver<BackpressureEvent> {
         let (tx, rx) = fmpsc::unbounded();
         self.event_senders.lock().unwrap().push(tx);
         rx
     }
 
-    pub fn remove_transport(&self, handle: TransportHandle) -> bool {
-        let removed = {
-            let mut state = self.shared_state.write();
-            let before = state.transport_levels.len();
-            state.transport_levels.retain(|(h, _)| *h != handle);
-            let removed = state.transport_levels.len() < before;
-
-            if removed {
-                if let Some(transports) = &mut state.options.transports {
-                    transports.retain(|(h, _)| *h != handle);
-                }
-                Self::refresh_effective_levels(
-                    &mut state,
-                    &self.min_required_severity_cache,
-                    &self.levels_snapshot,
-                );
-            }
-            removed
-        };
-
-        if !removed {
-            return false;
-        }
-
+    fn remove_transport(&self, handle: TransportHandle) -> bool {
         // Publish a routing without the matching route, then close it outside
         // the admin lock (close blocks until the worker exits).
         let taken = {
@@ -562,130 +339,290 @@ impl Logger {
             }
             taken
         };
-        if let Some(route) = taken {
-            close_routes_sync(vec![route], &self.stats_map);
+        match taken {
+            Some(route) => {
+                close_routes_sync(vec![route], &self.stats_map);
+                true
+            }
+            None => false,
         }
-        true
     }
 
-    pub fn configure(&self, new_options: Option<LoggerOptions>) {
+    fn configure(&self, new_options: Option<LoggerOptions>) {
         let default_options = LoggerOptions::default();
 
-        // `replace_transports`: `Some(vec)` = replace slots with these; `None` = keep live slots.
-        let (format, level, levels, replace_transports) = {
-            let mut state = self.shared_state.write();
-
-            match new_options {
-                Some(options) => {
-                    state.options.format = options
-                        .format
-                        .or_else(|| state.options.format.take().or(default_options.format));
-                    state.options.levels = options
-                        .levels
-                        .or_else(|| state.options.levels.take().or(default_options.levels));
-                    state.options.level = options
-                        .level
-                        .or_else(|| state.options.level.take().or(default_options.level));
-
-                    // `None` means "leave transports alone"; `Some` (including empty) replaces.
-                    let replace = options.transports.map(|new_transports| {
-                        state.options.transports = Some(new_transports.clone());
-                        state.transport_levels = new_transports
-                            .iter()
-                            .map(|(h, t)| (*h, t.get_level().cloned()))
-                            .collect();
-                        new_transports
-                    });
-
-                    Self::refresh_effective_levels(
-                        &mut state,
-                        &self.min_required_severity_cache,
-                        &self.levels_snapshot,
-                    );
-
-                    (
-                        state.options.format.clone(),
-                        state.options.level.clone(),
-                        state.options.levels.clone(),
-                        replace,
-                    )
-                }
-                None => {
-                    // configure(None) = clear transports, preserve everything else.
-                    state.options.transports = Some(Vec::new());
-                    state.transport_levels = vec![];
-                    Self::refresh_effective_levels(
-                        &mut state,
-                        &self.min_required_severity_cache,
-                        &self.levels_snapshot,
-                    );
-                    (
-                        state.options.format.clone(),
-                        state.options.level.clone(),
-                        state.options.levels.clone(),
-                        Some(Vec::new()),
-                    )
-                }
-            }
-        };
-
-        if let Some(new_transports) = replace_transports {
-            // Pre-create stats for the new transports; stale entries get
-            // cleared by close_routes_sync below.
-            {
-                let mut map = self.stats_map.write().unwrap();
-                for (h, _) in &new_transports {
-                    map.entry(*h)
-                        .or_insert_with(|| Arc::new(TransportStatsInner::default()));
-                }
-            }
-
-            // Build new routes, publish the new routing, then close old routes
-            // outside the admin lock (close blocks until the worker exits).
-            let old_routes = {
-                let _admin = self.admin_lock.lock();
-                let cur = self.routing.load_full();
-                let old_routes = cur.routes.clone();
-                let mut routes = Vec::new();
-                for (h, t) in new_transports {
-                    if let Some(route) =
-                        build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
-                    {
-                        routes.push(route);
-                    }
-                }
-                self.routing.store(Arc::new(Routing::new(
-                    routes,
-                    format,
-                    level,
-                    levels,
-                    Arc::clone(&self.buffer),
-                    Arc::clone(&self.event_senders),
-                )));
-                old_routes
-            };
-            close_routes_sync(old_routes, &self.stats_map);
-
-            // Drain any pre-transport buffer through the new slot list.
-            self.routing.load_full().drain_buffer_to_routes();
-        } else {
-            // Transports unchanged: republish routing with new format/level/levels,
-            // reusing the live slot list.
+        // Merge, build and publish under one admin lock hold, so a concurrent
+        // add/remove can't land between reading the current routing and
+        // storing the new one.
+        let (old_routes, replaced) = {
             let _admin = self.admin_lock.lock();
             let cur = self.routing.load_full();
+
+            // `None` replaces nothing; `Some` (including empty) replaces the routes.
+            let (format, level, levels, replace_transports) = match new_options {
+                Some(options) => (
+                    options
+                        .format
+                        .or_else(|| cur.global_format.clone())
+                        .or(default_options.format),
+                    options
+                        .level
+                        .or_else(|| cur.global_level.clone())
+                        .or(default_options.level),
+                    options
+                        .levels
+                        .or_else(|| cur.levels.clone())
+                        .or(default_options.levels),
+                    options.transports,
+                ),
+                // configure(None) = clear transports, preserve everything else.
+                None => (
+                    cur.global_format.clone(),
+                    cur.global_level.clone(),
+                    cur.levels.clone(),
+                    Some(Vec::new()),
+                ),
+            };
+
+            let replaced = replace_transports.is_some();
+            let (routes, old_routes) = match replace_transports {
+                Some(new_transports) => {
+                    let mut routes = Vec::new();
+                    for (h, t) in new_transports {
+                        if let Some(route) = build_route(
+                            &self.spawn_fn,
+                            &self.stats_map,
+                            &self.event_senders,
+                            h,
+                            t,
+                        ) {
+                            routes.push(route);
+                        }
+                    }
+                    (routes, cur.routes.clone())
+                }
+                None => (cur.routes.clone(), Vec::new()),
+            };
+
             self.routing.store(Arc::new(Routing::new(
-                cur.routes.clone(),
+                routes,
                 format,
                 level,
                 levels,
                 Arc::clone(&self.buffer),
                 Arc::clone(&self.event_senders),
             )));
+            (old_routes, replaced)
+        };
+
+        close_routes_sync(old_routes, &self.stats_map);
+        if replaced {
+            // Drain any pre-transport buffer through the new route list.
+            self.routing.load_full().drain_buffer_to_routes();
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A logger handle. Cloning is cheap and every clone shares the same
+/// transports, levels and format. The transports close when the last handle
+/// drops.
+///
+/// [`child`](Logger::child) returns a handle that adds fixed metadata to every
+/// entry it logs.
+#[derive(Clone)]
+pub struct Logger {
+    pub(crate) core: Arc<Core>,
+    bindings: Meta,
+}
+
+impl Logger {
+    pub fn new(options: Option<LoggerOptions>) -> Self {
+        Self::new_with_spawner(options, pipeline::default_spawner())
+    }
+
+    pub fn new_with_spawner(options: Option<LoggerOptions>, spawn_fn: pipeline::SpawnFn) -> Self {
+        Logger {
+            core: Arc::new(Core::new(options, spawn_fn)),
+            bindings: Meta::new(),
         }
     }
 
     pub fn builder() -> LoggerBuilder {
         LoggerBuilder::new()
+    }
+
+    /// A handle that adds `bindings` to every entry it logs. A key the entry
+    /// already carries wins over a binding, and `bindings` win over the
+    /// parent's. The child shares this logger's transports, so it never closes
+    /// them before the last handle drops.
+    pub fn child(&self, bindings: Meta) -> Logger {
+        let mut merged = self.bindings.clone();
+        for (key, value) in &bindings {
+            merged.insert(key.to_string(), value.clone());
+        }
+        Logger {
+            core: Arc::clone(&self.core),
+            bindings: merged,
+        }
+    }
+
+    fn bound(&self, mut entry: LogInfo) -> LogInfo {
+        for (key, value) in &self.bindings {
+            if !entry.meta.contains_key(key) {
+                entry.meta.insert(key.to_string(), value.clone());
+            }
+        }
+        entry
+    }
+
+    pub fn is_level_enabled(&self, level: &str) -> bool {
+        self.core.routing.load().is_level_enabled(level)
+    }
+
+    /// Sync dispatch to every transport. Under `OverflowPolicy::Block` this
+    /// parks the calling thread on the transport's `Condvar` until room appears
+    /// — the slowest Block transport sets the producer's rate.
+    #[cfg_attr(
+        feature = "async-log",
+        doc = "",
+        doc = "On an async runtime, prefer [`log_async`](Logger::log_async), which yields the",
+        doc = "task under a saturated `Block` transport instead of parking the worker."
+    )]
+    pub fn log(&self, entry: LogInfo) {
+        self.core.log(self.bound(entry));
+    }
+
+    /// Async dispatch to every transport — the cooperative twin of [`log`](Logger::log).
+    ///
+    /// Behaves exactly like `log`, except a saturated `OverflowPolicy::Block`
+    /// transport makes this **yield the task** (awaiting mailbox room) instead
+    /// of parking the calling thread. Use it on an async runtime, where parking
+    /// a worker on a slow `Block` sink would stall the executor (and deadlock a
+    /// single-threaded runtime); sync callers keep using [`log`](Logger::log).
+    ///
+    /// It awaits room to *enqueue*, never the sink *write* — the same hand-off
+    /// point as `log`; await-until-durable is [`flush`](Logger::flush_async).
+    ///
+    /// # Cancellation
+    ///
+    /// Lossless under backpressure, **not** under cancellation. The awaiting
+    /// future holds the entry; if it is dropped (a `select!` loser, a `timeout`,
+    /// an aborted task) *while a transport is backpressured*, that transport's
+    /// entry is lost — never enqueued. An entry is only at risk while its target
+    /// mailbox is full; an un-backpressured `log_async` enqueues on the first
+    /// poll and cannot be cancel-lost.
+    ///
+    /// - **Counted, not silent** — a cancellation-loss increments the transport's
+    ///   [`cancelled_total`](crate::TransportStats::cancelled_total), distinct
+    ///   from `dropped_total` (policy drops).
+    /// - **Best-effort per transport** — on cancellation the entry stays in
+    ///   every transport that already accepted it and is dropped only for those
+    ///   still awaiting room; partial delivery across transports is possible.
+    /// - **No retry handle** — a cancelled `log_async` does not return the entry.
+    #[cfg(feature = "async-log")]
+    pub async fn log_async(&self, entry: LogInfo) {
+        self.core.log_async(self.bound(entry)).await;
+    }
+
+    /// Constructs and logs an entry only if the level passes the filter.
+    /// The closure is never called for levels that would be discarded.
+    pub fn log_lazy(&self, level: &str, f: impl FnOnce() -> LogInfo) {
+        if self.is_level_enabled(level) {
+            self.log(f());
+        }
+    }
+
+    /// Skip the fast-level pre-filter. Useful when the caller has already
+    /// decided the entry is interesting and wants the dispatch path
+    /// without re-checking.
+    pub fn logi(&self, entry: LogInfo) {
+        self.core.logi(self.bound(entry));
+    }
+
+    /// Synchronous flush: block until every transport has written the entries
+    /// accepted so far and flushed. Returns `Ok` immediately if the Logger is
+    /// already closed. Blocks the calling thread, so on an async runtime use
+    /// [`flush_async`](Logger::flush_async).
+    pub fn flush(&self) -> Result<(), String> {
+        self.core.flush();
+        Ok(())
+    }
+
+    /// Async twin of [`flush`](Logger::flush): yields the task while the
+    /// transports drain.
+    pub async fn flush_async(&self) {
+        self.core.flush_async().await;
+    }
+
+    /// Sync teardown: flush, then close every transport. Each worker runs the
+    /// transport's `close` (its final durable flush) before exiting. Entries
+    /// logged afterwards are discarded.
+    pub fn close(&self) {
+        self.core.close();
+    }
+
+    /// Async twin of [`close`](Logger::close).
+    pub async fn close_async(&self) {
+        self.core.close_async().await;
+    }
+
+    /// Ask every queryable transport for past entries matching `options`.
+    ///
+    /// One result per queryable transport, in registration order. An entry
+    /// stored by two transports appears once in each result, and a transport
+    /// that fails reports its own error without affecting the others.
+    pub async fn query(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
+        self.core.query(options).await
+    }
+
+    /// Blocking [`query`](Logger::query) for synchronous callers.
+    pub fn query_blocking(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
+        futures::executor::block_on(self.query(options))
+    }
+
+    pub fn transport<T>(&self, transport: T) -> TransportBuilder<'_>
+    where
+        T: Transport,
+    {
+        TransportBuilder {
+            logger: self,
+            logger_transport: LoggerTransport::new(transport),
+        }
+    }
+
+    pub fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
+        self.core.add_transport(transport)
+    }
+
+    /// Snapshot of the transport's lifetime counters.
+    ///
+    /// Returns `None` if no transport is registered under `handle`.
+    pub fn transport_stats(&self, handle: TransportHandle) -> Option<TransportStats> {
+        self.core.transport_stats(handle)
+    }
+
+    /// Subscribe to per-transport backpressure transitions.
+    ///
+    /// Each call returns a fresh receiver. Dropping the receiver
+    /// unsubscribes (the emit path prunes dead senders on its next emit).
+    /// Events are edge-triggered (full↔has-room transitions); rate stays
+    /// bounded under sustained pressure.
+    pub fn subscribe_backpressure(&self) -> fmpsc::UnboundedReceiver<BackpressureEvent> {
+        self.core.subscribe_backpressure()
+    }
+
+    pub fn remove_transport(&self, handle: TransportHandle) -> bool {
+        self.core.remove_transport(handle)
+    }
+
+    pub fn configure(&self, new_options: Option<LoggerOptions>) {
+        self.core.configure(new_options);
     }
 }
 
@@ -698,14 +635,8 @@ impl Default for Logger {
 impl std::fmt::Debug for Logger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Logger")
-            .field("is_closed", &self.is_closed)
+            .field("is_closed", &self.core.is_closed())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for Logger {
-    fn drop(&mut self) {
-        self.close();
     }
 }
 
@@ -895,15 +826,15 @@ mod tests {
     #[test]
     fn test_logger_creation_with_default_options() {
         let logger = Logger::new(None);
-        assert!(logger.shared_state.read().options.levels.is_some());
+        assert!(logger.core.routing().levels.is_some());
     }
 
     #[test]
     fn test_logger_creation_with_custom_options() {
         let options = LoggerOptions::new().level("debug");
         let logger = Logger::new(Some(options));
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.level.as_deref(), Some("debug"));
+        let state = logger.core.routing();
+        assert_eq!(state.global_level.as_deref(), Some("debug"));
     }
 
     #[test]
@@ -914,8 +845,8 @@ mod tests {
         let handle = logger.add_transport(transport);
 
         {
-            let state = logger.shared_state.read();
-            assert_eq!(state.options.transports.as_ref().unwrap().len(), 1);
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 1);
         }
 
         assert!(logger.remove_transport(handle));
@@ -928,8 +859,8 @@ mod tests {
         let handle1 = logger.add_transport(TestTransport::new());
         let handle2 = logger.add_transport(TestTransport::new());
 
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.transports.as_ref().unwrap().len(), 2);
+        let state = logger.core.routing();
+        assert_eq!(state.routes.len(), 2);
         assert_ne!(handle1, handle2);
     }
 
@@ -940,8 +871,8 @@ mod tests {
 
         assert!(logger.remove_transport(handle));
 
-        let state = logger.shared_state.read();
-        assert!(state.options.transports.as_ref().unwrap().is_empty());
+        let state = logger.core.routing();
+        assert!(state.routes.is_empty());
     }
 
     #[test]
@@ -1174,7 +1105,7 @@ mod tests {
         logger.logi(LogInfo::new("info", "after close, unfiltered"));
 
         assert_eq!(
-            logger.buffer.lock().unwrap().len(),
+            logger.core.buffer.lock().unwrap().len(),
             0,
             "entries logged after close accumulate in the no-transport buffer"
         );
@@ -1246,14 +1177,14 @@ mod tests {
         let logger = Logger::new(None);
         logger.add_transport(TestTransport::new());
 
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.transports.as_ref().unwrap().len(), 1);
+        let state = logger.core.routing();
+        assert_eq!(state.routes.len(), 1);
         drop(state);
 
         logger.configure(Some(LoggerOptions::new()));
 
-        let state = logger.shared_state.read();
-        assert!(state.options.transports.as_ref().unwrap().is_empty());
+        let state = logger.core.routing();
+        assert!(state.routes.is_empty());
     }
 
     #[test]
@@ -1321,7 +1252,7 @@ mod tests {
 
         logger.flush().unwrap();
 
-        let buffer = logger.buffer.lock().unwrap();
+        let buffer = logger.core.buffer.lock().unwrap();
         assert_eq!(buffer.len(), 1);
     }
 
@@ -1332,7 +1263,7 @@ mod tests {
         logger.log(LogInfo::new("info", "Buffered"));
         logger.flush().unwrap();
 
-        let buffer = logger.buffer.lock().unwrap();
+        let buffer = logger.core.buffer.lock().unwrap();
         assert_eq!(buffer.len(), 1);
         drop(buffer);
 
@@ -1359,16 +1290,16 @@ mod tests {
 
         let query = LogQuery::new();
         let results = futures::executor::block_on(logger.query(&query));
-        assert!(results.is_ok());
-        assert_eq!(results.unwrap().len(), 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].result.as_ref().unwrap().len(), 1);
     }
 
     #[test]
     fn test_compute_min_severity() {
-        let options = LoggerOptions::new().level("warn");
-        let min_sev = Logger::compute_min_severity(&options);
-        assert!(min_sev.is_some());
-        assert!(min_sev.unwrap() > 0);
+        let logger = Logger::new(Some(LoggerOptions::new().level("warn")));
+        assert!(logger.is_level_enabled("warn"));
+        assert!(logger.is_level_enabled("error"));
+        assert!(!logger.is_level_enabled("info"));
     }
 
     #[test]
@@ -1401,8 +1332,8 @@ mod tests {
     #[test]
     fn test_transport_accepts_raw_transport() {
         let logger = Logger::builder().transport(TestTransport::new()).build();
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.transports.as_ref().unwrap().len(), 1);
+        let state = logger.core.routing();
+        assert_eq!(state.routes.len(), 1);
     }
 
     #[test]
@@ -1433,8 +1364,8 @@ mod tests {
         let handle = logger.add_transport(transport.clone());
 
         {
-            let state = logger.shared_state.read();
-            assert_eq!(state.options.transports.as_ref().unwrap().len(), 1);
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 1);
         }
 
         logger.log(LogInfo::new("info", "Test"));
@@ -1469,8 +1400,8 @@ mod tests {
             .transports(vec![TestTransport::new(), TestTransport::new()])
             .build();
 
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.transports.as_ref().unwrap().len(), 2);
+        let state = logger.core.routing();
+        assert_eq!(state.routes.len(), 2);
     }
 
     /// Verifies query aggregates entries across multiple registered transports.
@@ -1487,7 +1418,10 @@ mod tests {
         logger.flush().unwrap();
 
         let results =
-            futures::executor::block_on(logger.query(&LogQuery::new())).unwrap();
+            futures::executor::block_on(logger.query(&LogQuery::new()))
+                .into_iter()
+                .flat_map(|r| r.result.unwrap())
+                .collect::<Vec<_>>();
         // Each transport saw both entries; query drains both sources.
         assert_eq!(results.len(), 4);
     }
@@ -1552,10 +1486,7 @@ mod tests {
             .with_queue_capacity(4)
             .with_overflow_policy(OverflowPolicy::Block);
         let logger = Logger::builder().transport(lt).build();
-        let lt_handle = {
-            let s = logger.shared_state.read();
-            s.options.transports.as_ref().unwrap()[0].0
-        };
+        let lt_handle = logger.core.routing().routes[0].handle;
 
         // PermitGuard declared after logger → drops first on panic/exit,
         // unblocking the sink so logger Drop's close completes.
@@ -1615,7 +1546,7 @@ mod tests {
         let logger = Logger::new(None);
         let _r1 = logger.subscribe_backpressure();
         let _r2 = logger.subscribe_backpressure();
-        assert_eq!(logger.event_senders.lock().unwrap().len(), 2);
+        assert_eq!(logger.core.event_senders.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -1913,10 +1844,7 @@ mod tests {
         .with_queue_capacity(2)
         .with_overflow_policy(OverflowPolicy::DropOldest);
         let logger = Logger::builder().transport(lt).build();
-        let lt_handle = {
-            let s = logger.shared_state.read();
-            s.options.transports.as_ref().unwrap()[0].0
-        };
+        let lt_handle = logger.core.routing().routes[0].handle;
         let _permit_guard = PermitGuard(permit_tx.clone());
 
         // Block the sink so the mailbox saturates and DropOldest evicts.

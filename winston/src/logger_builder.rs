@@ -81,17 +81,17 @@ mod tests {
         let builder = LoggerBuilder::new();
         let logger = builder.build();
 
-        let state = logger.shared_state.read();
-        assert!(state.options.levels.is_some());
-        assert_eq!(state.options.level.as_deref(), Some("info"));
+        let state = logger.core.routing();
+        assert!(state.levels.is_some());
+        assert_eq!(state.global_level.as_deref(), Some("info"));
     }
 
     #[test]
     fn test_builder_with_level() {
         let logger = LoggerBuilder::new().level("debug").build();
 
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.level.as_deref(), Some("debug"));
+        let state = logger.core.routing();
+        assert_eq!(state.global_level.as_deref(), Some("debug"));
     }
 
     #[test]
@@ -102,8 +102,8 @@ mod tests {
 
         let logger = LoggerBuilder::new().levels(custom_levels.clone()).build();
 
-        let state = logger.shared_state.read();
-        let levels = state.options.levels.as_ref().unwrap();
+        let state = logger.core.routing();
+        let levels = state.levels.as_ref().unwrap();
         assert_eq!(levels.get_severity("critical"), Some(0));
         assert_eq!(levels.get_severity("normal"), Some(5));
     }
@@ -112,7 +112,7 @@ mod tests {
     fn test_builder_chaining() {
         let logger = LoggerBuilder::new().level("warn").build();
 
-        let state = logger.shared_state.read();
-        assert_eq!(state.options.level.as_deref(), Some("warn"));
+        let state = logger.core.routing();
+        assert_eq!(state.global_level.as_deref(), Some("warn"));
     }
 }

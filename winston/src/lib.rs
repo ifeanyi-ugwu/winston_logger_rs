@@ -14,8 +14,8 @@ pub mod transports;
 #[cfg(feature = "log-backend")]
 pub use global::register_with_log;
 pub use global::{
-    add_transport, close, configure, flush, init, is_initialized, is_level_enabled, log,
-    query, remove_transport, try_log,
+    add_transport, close, close_async, configure, flush, flush_async, init, init_guarded,
+    is_initialized, is_level_enabled, log, query, remove_transport, try_log, Guard,
 };
 #[cfg(feature = "async-log")]
 pub use global::log_async;
@@ -25,7 +25,7 @@ pub use global::log_async;
 #[doc(hidden)]
 pub use paste;
 pub use logform as format;
-pub use logger::Logger;
+pub use logger::{Logger, TransportHandle, TransportQueryResult};
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::LoggerTransport;
 pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};

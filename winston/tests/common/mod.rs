@@ -173,5 +173,9 @@ pub fn query_blocking(
     logger: &winston::Logger,
     options: &LogQuery,
 ) -> Result<Vec<LogInfo>, String> {
-    futures::executor::block_on(logger.query(options))
+    let mut all = Vec::new();
+    for r in futures::executor::block_on(logger.query(options)) {
+        all.extend(r.result.map_err(|e| e.to_string())?);
+    }
+    Ok(all)
 }
