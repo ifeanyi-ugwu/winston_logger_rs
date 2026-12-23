@@ -28,6 +28,8 @@ impl FlakyTransport {
 }
 
 impl Transport for FlakyTransport {
+    const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         let idx = {
             let mut calls = self.calls.lock().unwrap();

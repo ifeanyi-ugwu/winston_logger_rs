@@ -8,9 +8,23 @@ use whatwg_streams::{
 
 use crate::log_query::LogQuery;
 
-/// Result type returned by transport operations (`log`, `flush`, `start`,
+/// Result type returned by transport operations (`log`, `flush`,
 /// `close`, `ingest`, `QuerySource::next`).
 pub type TransportResult<T> = Result<T, TransportError>;
+
+/// Where a transport writes, which decides how a full queue is handled by
+/// default. A transport that connects to a remote service opens the
+/// connection on its first `log` and retries on the next, so a failed
+/// connection recovers without a separate start phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    /// A file, terminal or in-process buffer. A slow write is bounded by the
+    /// local device, so the caller waits.
+    Local,
+    /// A network or database destination. A slow or unreachable service must
+    /// not stall the application, so the newest entry is dropped.
+    Remote,
+}
 
 /// Error returned by transport operations.
 ///
@@ -93,7 +107,7 @@ impl From<TransportError> for StreamError {
 /// string sink writes `entry.to_string()`; a structured sink reads `entry.info`.
 ///
 /// A transport never touches queueing or threading. The Logger runs one worker
-/// task per transport that calls `start`, then `log` for each entry in order,
+/// task per transport that calls `log` for each entry in order,
 /// `flush` on request, and `close` at teardown. A slow `log` backs up the
 /// transport's mailbox, which applies its overflow policy.
 ///
@@ -120,11 +134,11 @@ impl From<TransportError> for StreamError {
 /// per-call resources they need (a fresh cursor, a fresh append-mode file
 /// handle, a single batched POST). Default both return `None`.
 pub trait Transport: Send + Sync + 'static {
-    /// Set up the sink before the first `log` — open a connection, create
-    /// indexes, etc. Runs once. Default does nothing.
-    fn start(&mut self) -> impl Future<Output = TransportResult<()>> + Send {
-        async { Ok(()) }
-    }
+    /// Where this transport writes. Selects the default overflow policy:
+    /// [`Medium::Local`] blocks the caller when the queue is full,
+    /// [`Medium::Remote`] drops the newest entry. Required, so a new transport
+    /// states its failure mode instead of inheriting one.
+    const MEDIUM: Medium;
 
     /// Write one formatted entry to the backing store.
     ///
@@ -176,13 +190,6 @@ pub trait Transport: Send + Sync + 'static {
 pub struct TransportSink<T>(pub T);
 
 impl<T: Transport> WritableSink<FormattedEntry> for TransportSink<T> {
-    async fn start(
-        &mut self,
-        _controller: &mut WritableStreamDefaultController,
-    ) -> StreamResult<()> {
-        self.0.start().await.map_err(StreamError::from)
-    }
-
     async fn write(
         &mut self,
         entry: FormattedEntry,

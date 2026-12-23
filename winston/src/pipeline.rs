@@ -40,7 +40,7 @@ pub struct TransportStats {
     /// (policy drops); always 0 for sync `log` and when the `async-log`
     /// feature is off.
     pub cancelled_total: u64,
-    /// `start`, `log`, `flush` or `close` calls on the transport that returned
+    /// `log`, `flush` or `close` calls on the transport that returned
     /// an error. The failed entry is not retried, and the transport keeps
     /// receiving later entries.
     pub failed_total: u64,

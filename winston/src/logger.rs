@@ -779,6 +779,8 @@ mod tests {
     }
 
     impl Transport for TestTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
             self.logs.lock().unwrap().push(entry.info);
             Ok(())
@@ -914,6 +916,8 @@ mod tests {
         entries: Arc<Mutex<Vec<(LogInfo, Option<String>)>>>,
     }
     impl Transport for CapturingSink {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
             self.entries
                 .lock()
@@ -1466,6 +1470,8 @@ mod tests {
     }
 
     impl Transport for PermittedTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(&mut self, _entry: FormattedEntry) -> TransportResult<()> {
             let _ = self.permits.next().await;
             Ok(())
@@ -1662,6 +1668,8 @@ mod tests {
             logs: Arc<Mutex<Vec<String>>>,
         }
         impl Transport for GatedRecorder {
+            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
             async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
                 let _ = self.permits.next().await;
                 self.logs.lock().unwrap().push(entry.info.message.clone());
@@ -1722,6 +1730,8 @@ mod tests {
             logs: Arc<Mutex<Vec<String>>>,
         }
         impl Transport for GatedSink {
+            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
             async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
                 let _ = self.permits.next().await;
                 self.logs.lock().unwrap().push(entry.info.message.clone());
@@ -1842,6 +1852,8 @@ mod tests {
             seen: Arc<Mutex<Vec<String>>>,
         }
         impl Transport for Wrapped {
+            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
             async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
                 let message = entry.info.message.clone();
                 self.inner.log(entry).await?;

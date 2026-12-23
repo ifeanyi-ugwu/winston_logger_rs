@@ -73,9 +73,6 @@ async fn worker<T: Transport>(
     done: oneshot::Sender<()>,
     stats: Arc<TransportStatsInner>,
 ) {
-    if let Err(err) = transport.start().await {
-        stats.record_failure("start", &err);
-    }
     while let Some(msg) = mailbox_rx.next().await {
         match msg {
             SlotMessage::Entry(entry) => {

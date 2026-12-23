@@ -15,6 +15,8 @@ fn benchmark_logging(c: &mut Criterion) {
     #[derive(Clone)]
     struct NoOpTransport;
     impl Transport for NoOpTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(&mut self, _entry: FormattedEntry) -> TransportResult<()> {
             Ok(())
         }

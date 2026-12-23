@@ -579,6 +579,8 @@ mod tests {
     struct CaptureTransport(Arc<Mutex<Vec<LogInfo>>>);
 
     impl Transport for CaptureTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
             self.0.lock().unwrap().push(entry.info);
             Ok(())

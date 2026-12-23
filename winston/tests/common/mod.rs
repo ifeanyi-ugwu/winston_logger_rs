@@ -92,6 +92,8 @@ impl MockTransport {
 }
 
 impl Transport for MockTransport {
+    const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         if self.config.should_fail_log {
             return Ok(());

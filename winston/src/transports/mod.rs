@@ -36,6 +36,8 @@ impl<W> Transport for WriterTransport<W, FormattedEntry>
 where
     W: Write + Send + Sync + 'static,
 {
+    const MEDIUM: Medium = Medium::Local;
+
     // Stdout/stderr/etc. don't keep history — query is unsupported.
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {

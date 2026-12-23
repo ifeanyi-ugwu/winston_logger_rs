@@ -28,8 +28,8 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use to_mongodb_filter::ToMongoDbFilter;
 use winston_transport::{
-    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, Order, QuerySource,
-    Transport, TransportError, TransportResult,
+    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, Medium, Order,
+    QuerySource, Transport, TransportError, TransportResult,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,8 +78,7 @@ pub struct MongoDBOptions {
 /// a handle that opens a fresh source per query — see [`MongoDBQueryHandle`].
 pub struct MongoDBTransport {
     options: MongoDBOptions,
-    /// Filled in `start`. None until then; `write` errors if called before
-    /// `start` (which only happens if the WritableStream skipped `start`).
+    /// Opened by the first `log`. None until a connection succeeds.
     collection: Option<Collection<LogDocument>>,
 }
 
@@ -116,25 +115,30 @@ impl MongoDBTransportBuilder {
     }
 }
 
-impl Transport for MongoDBTransport {
-    async fn start(&mut self) -> TransportResult<()> {
-        let client = Client::with_uri_str(&self.options.connection_string)
-            .await
-            .map_err(TransportError::other)?;
-        let db = client.database(&self.options.database);
-        let collection: Collection<LogDocument> = db.collection(&self.options.collection);
-        create_indexes(&collection)
-            .await
-            .map_err(TransportError::other)?;
-        self.collection = Some(collection);
-        Ok(())
+impl MongoDBTransport {
+    /// Connects on first use. A failed attempt leaves `collection` unset, so
+    /// the next write retries.
+    async fn connected(&mut self) -> TransportResult<&Collection<LogDocument>> {
+        if self.collection.is_none() {
+            let client = Client::with_uri_str(&self.options.connection_string)
+                .await
+                .map_err(TransportError::other)?;
+            let db = client.database(&self.options.database);
+            let collection: Collection<LogDocument> = db.collection(&self.options.collection);
+            create_indexes(&collection)
+                .await
+                .map_err(TransportError::other)?;
+            self.collection = Some(collection);
+        }
+        Ok(self.collection.as_ref().expect("set above"))
     }
+}
+
+impl Transport for MongoDBTransport {
+    const MEDIUM: Medium = Medium::Remote;
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-        let collection = self
-            .collection
-            .as_ref()
-            .ok_or_else(|| TransportError::from("MongoDBTransport not started"))?;
+        let collection = self.connected().await?;
         let info = entry.info;
         let doc = LogDocument {
             timestamp: Utc::now(),

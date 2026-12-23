@@ -26,6 +26,8 @@ use winston::{Logger, LoggerTransport, OverflowPolicy, Transport, TransportResul
 struct SlowSink;
 
 impl Transport for SlowSink {
+    const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         std::thread::sleep(Duration::from_millis(20));
         println!("  sink wrote: {}", entry.info.message);

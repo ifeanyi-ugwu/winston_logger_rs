@@ -23,6 +23,8 @@ impl BufferedTransport {
 }
 
 impl Transport for BufferedTransport {
+    const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         self.pending.lock().unwrap().push(entry.info.message);
         Ok(())

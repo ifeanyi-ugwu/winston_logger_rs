@@ -7,7 +7,7 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use winston_transport::{DynIngestHandle, Transport, TransportError, TransportResult};
+use winston_transport::{DynIngestHandle, Medium, Transport, TransportError, TransportResult};
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,
@@ -356,6 +356,8 @@ impl DailyRotateFile {
 }
 
 impl Transport for DailyRotateFile {
+    const MEDIUM: Medium = Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         // Use the full Display so any logform finalizer (json, printf, etc.)
         // gets honored. This matches `winston_file::FileTransport` and lets

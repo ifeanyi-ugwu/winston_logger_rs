@@ -19,7 +19,9 @@ use logform::{FormattedEntry, LogInfo};
 use reqwest::Client;
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
-use winston_transport::{content_id, DynIngestHandle, Transport, TransportError, TransportResult};
+use winston_transport::{
+    content_id, DynIngestHandle, Medium, Transport, TransportError, TransportResult,
+};
 
 /// Flatten `entry` to JSON and stamp an `_id` field with its [`content_id`].
 /// The endpoint can dedup on `_id` to make a re-POST (after a crash-retry on
@@ -105,6 +107,8 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
+    const MEDIUM: Medium = Medium::Remote;
+
     // No query — HTTP transport doesn't keep a local log store.
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {

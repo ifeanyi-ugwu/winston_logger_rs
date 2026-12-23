@@ -14,8 +14,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use whatwg_streams::{CountQueuingStrategy, DefaultStream, ReadableStream, Unlocked};
 use winston_transport::{
-    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, QuerySource,
-    Transport, TransportError, TransportResult,
+    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, LogQuery, Medium,
+    QuerySource, Transport, TransportError, TransportResult,
 };
 
 pub struct FileTransportOptions {
@@ -102,6 +102,8 @@ impl FileTransport {
 }
 
 impl Transport for FileTransport {
+    const MEDIUM: Medium = Medium::Local;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         let mut inner = self.inner.lock();
         writeln!(&mut inner.writer, "{}", entry)?;

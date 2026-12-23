@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use logform::{FormatPipeline, IntoFormatPipeline};
 use parking_lot::Mutex;
-use winston_transport::{DynQueryHandle, Transport};
+use winston_transport::{DynQueryHandle, Medium, Transport};
 
 use crate::{
     logger_options::OverflowPolicy,
@@ -43,7 +43,10 @@ impl LoggerTransport {
             query_handle,
             level: None,
             format: None,
-            overflow_policy: OverflowPolicy::default(),
+            overflow_policy: match T::MEDIUM {
+                Medium::Local => OverflowPolicy::Block,
+                Medium::Remote => OverflowPolicy::DropNewest,
+            },
             queue_capacity: DEFAULT_TRANSPORT_QUEUE_CAPACITY,
         }
     }

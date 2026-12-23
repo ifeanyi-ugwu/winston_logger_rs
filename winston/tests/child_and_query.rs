@@ -85,6 +85,8 @@ fn query_reports_each_transport_separately() {
 fn query_skips_transports_that_cannot_be_queried() {
     struct Plain;
     impl winston_transport::Transport for Plain {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
         async fn log(
             &mut self,
             _: logform::FormattedEntry,
