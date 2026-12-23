@@ -77,9 +77,9 @@ pub trait Transport: Send + Sync {
 
 **Built-in transports:**
 
-- `stdout()` / `stderr()` - Console output
+- `stdout()` / `stderr()` - Console output, written on the calling thread (a `LoggerTransport`, so `.with_level(..)` and `.with_format(..)` apply)
 - `File` - File logging with querying support
-- `WriterTransport` - Generic writer for custom destinations
+- `WriterTransport` - Generic writer for custom destinations, queued behind a worker
 
 **Multiple transports example:**
 
@@ -108,7 +108,7 @@ let file_handle = logger.transport(File::builder().filename("app.log").build())
 // Option 2: Pre-configure with LoggerTransport (works both build-time and runtime)
 use winston::LoggerTransport;
 
-let console_transport = LoggerTransport::new(stdout())
+let console_transport = stdout()
     .with_level("info")
     .with_format(colorize());
 

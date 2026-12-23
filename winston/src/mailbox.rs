@@ -200,10 +200,6 @@ impl<T> MailboxSender<T> {
             listener.await;
         }
     }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
-    }
 }
 
 impl<T> Drop for MailboxSender<T> {

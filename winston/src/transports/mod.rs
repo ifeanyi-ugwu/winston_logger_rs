@@ -4,6 +4,8 @@ use std::{
     marker::PhantomData,
 };
 
+use crate::{LoggerTransport, WriteSink};
+
 pub use winston_file::FileTransport as File;
 pub use winston_transport::*;
 
@@ -51,12 +53,14 @@ where
     }
 }
 
-/// Convenience: `WriterTransport` that writes to standard output.
-pub fn stdout() -> WriterTransport<io::Stdout, FormattedEntry> {
-    WriterTransport::new(io::stdout())
+/// Standard output, written on the calling thread. The line is out before
+/// `log` returns, so it is not lost if the process exits next. Wrap a custom or
+/// buffered writer in [`WriterTransport`] to get a queue and a worker instead.
+pub fn stdout() -> LoggerTransport {
+    LoggerTransport::from_sink(WriteSink::new(io::stdout()))
 }
 
-/// Convenience: `WriterTransport` that writes to standard error.
-pub fn stderr() -> WriterTransport<io::Stderr, FormattedEntry> {
-    WriterTransport::new(io::stderr())
+/// Standard error, written on the calling thread. See [`stdout`].
+pub fn stderr() -> LoggerTransport {
+    LoggerTransport::from_sink(WriteSink::new(io::stderr()))
 }

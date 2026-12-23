@@ -153,6 +153,7 @@ impl Core {
         self.is_closed.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn routing(&self) -> Arc<Routing> {
         self.routing.load_full()
     }

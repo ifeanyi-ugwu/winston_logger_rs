@@ -17,6 +17,7 @@ use winston_transport::{DynQueryHandle, TransportError};
 use crate::{
     logger::TransportHandle,
     logger_levels::LoggerLevels,
+    logger_transport::Backend,
     logger_transport::LoggerTransport,
     queued::Queued,
     sink::{Fanout, Offer, Sink},
@@ -230,7 +231,7 @@ pub(crate) struct Route {
     pub(crate) format: Option<Arc<FormatPipeline>>,
     /// Read side of the transport, extracted before the worker took ownership.
     pub(crate) query_handle: Option<Arc<dyn DynQueryHandle>>,
-    pub(crate) queued: Queued,
+    pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
 }
 
 /// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
@@ -250,7 +251,7 @@ pub(crate) fn build_route(
     let overflow = transport.overflow_policy();
     let capacity = transport.queue_capacity();
     let on_error = transport.error_hook().cloned();
-    let builder = transport.take_builder()?;
+    let backend = transport.take_backend()?;
 
     let stats = stats_map
         .write()
@@ -262,22 +263,56 @@ pub(crate) fn build_route(
         let _ = stats.on_error.set(hook);
     }
 
-    let queued = Queued::spawn(
-        builder,
-        spawn_fn,
-        capacity,
-        overflow,
-        Some(handle),
-        stats,
-        Some(Arc::clone(event_senders)),
-    );
+    let sink: Arc<dyn Sink<FormattedEntry>> = match backend {
+        Backend::Worker(builder) => Arc::new(Queued::spawn(
+            builder,
+            spawn_fn,
+            capacity,
+            overflow,
+            Some(handle),
+            stats,
+            Some(Arc::clone(event_senders)),
+        )),
+        Backend::Direct(inner) => Arc::new(Counted { inner, stats }),
+    };
     Some(Arc::new(Route {
         handle,
         level,
         format,
         query_handle,
-        queued,
+        sink,
     }))
+}
+
+/// Feeds a direct sink's outcome into the route's stats, which a queued route
+/// updates itself.
+struct Counted {
+    inner: Arc<dyn Sink<FormattedEntry>>,
+    stats: Arc<TransportStatsInner>,
+}
+
+impl Sink<FormattedEntry> for Counted {
+    fn offer(&self, entry: FormattedEntry) -> Offer {
+        let offer = self.inner.offer(entry);
+        match offer {
+            Offer::Accepted => {
+                self.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+            }
+            Offer::Dropped => {
+                self.stats.failed_total.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        offer
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
 }
 
 /// An entry after the global transforms ran once. The level gate reads the
@@ -408,7 +443,7 @@ impl Routing {
         let sinks = routes
             .iter()
             .map(|route| {
-                let queued: Arc<dyn Sink<FormattedEntry>> = Arc::new(route.queued.clone());
+                let queued = Arc::clone(&route.sink);
                 let format: Arc<dyn Sink<Staged>> = Arc::new(StagedFormat {
                     route_format: route.format.clone(),
                     global_format: global_format.clone(),
@@ -591,7 +626,7 @@ pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportS
     if routes.is_empty() {
         return;
     }
-    futures::future::join_all(routes.iter().map(|r| r.queued.close())).await;
+    futures::future::join_all(routes.iter().map(|r| r.sink.close())).await;
     let mut map = stats_map.write().unwrap();
     for route in &routes {
         map.remove(&route.handle);

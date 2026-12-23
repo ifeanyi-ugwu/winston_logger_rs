@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+use logform::FormattedEntry;
 use logform::{FormatPipeline, IntoFormatPipeline};
 use parking_lot::Mutex;
 use winston_transport::{DynQueryHandle, Medium, Queryable, Transport};
@@ -8,7 +9,15 @@ use crate::{
     logger_options::OverflowPolicy,
     pipeline::{ErrorHook, TransportOp},
     queued::{make_worker_builder, TransportWorkerBuilder, DEFAULT_TRANSPORT_QUEUE_CAPACITY},
+    sink::Sink,
 };
+
+/// How a route delivers entries: through a queue and a worker that owns a
+/// [`Transport`], or straight into a sink on the caller's thread.
+pub(crate) enum Backend {
+    Worker(TransportWorkerBuilder),
+    Direct(Arc<dyn Sink<FormattedEntry>>),
+}
 
 /// Configuration the Logger holds about a registered transport.
 ///
@@ -20,7 +29,7 @@ use crate::{
 pub struct LoggerTransport {
     /// One-shot. The Logger takes this when admitting the transport;
     /// subsequent reads see `None`.
-    builder: Arc<Mutex<Option<TransportWorkerBuilder>>>,
+    backend: Arc<Mutex<Option<Backend>>>,
     /// Long-lived. Open as many query streams as you like, even after the
     /// worker has taken the transport.
     query_handle: Option<Arc<dyn DynQueryHandle>>,
@@ -37,7 +46,9 @@ impl LoggerTransport {
         T: Transport,
     {
         Self {
-            builder: Arc::new(Mutex::new(Some(make_worker_builder(transport)))),
+            backend: Arc::new(Mutex::new(Some(Backend::Worker(make_worker_builder(
+                transport,
+            ))))),
             query_handle: None,
             level: None,
             format: None,
@@ -48,6 +59,17 @@ impl LoggerTransport {
             queue_capacity: DEFAULT_TRANSPORT_QUEUE_CAPACITY,
             on_error: None,
         }
+    }
+
+    /// Deliver to `sink` on the calling thread, with no queue and no worker.
+    /// The entry is written before `log` returns, so it survives a crash that
+    /// follows, and a slow sink slows the caller. Use it for a terminal. The
+    /// overflow policy and queue capacity do not apply, and `on_error` is not
+    /// called: a failed write is counted in `failed_total`.
+    pub fn from_sink(sink: impl Sink<FormattedEntry> + 'static) -> Self {
+        let mut this = Self::new(NoTransport);
+        this.backend = Arc::new(Mutex::new(Some(Backend::Direct(Arc::new(sink)))));
+        this
     }
 
     /// Register a transport whose history `Logger::query` can read. The read
@@ -139,8 +161,8 @@ impl LoggerTransport {
 
     /// Take the one-shot writer builder. Returns `None` if already consumed.
     /// Only slot admission calls this.
-    pub(crate) fn take_builder(&self) -> Option<TransportWorkerBuilder> {
-        self.builder.lock().take()
+    pub(crate) fn take_backend(&self) -> Option<Backend> {
+        self.backend.lock().take()
     }
 }
 
@@ -172,5 +194,17 @@ where
 impl IntoLoggerTransport for LoggerTransport {
     fn into_logger_transport(self) -> LoggerTransport {
         self
+    }
+}
+
+/// Placeholder that lets a direct route reuse `LoggerTransport::new`'s defaults.
+/// Never spawned: `from_sink` replaces its backend.
+struct NoTransport;
+
+impl Transport for NoTransport {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, _: FormattedEntry) -> winston_transport::TransportResult<()> {
+        Ok(())
     }
 }

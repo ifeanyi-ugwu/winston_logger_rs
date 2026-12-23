@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 to 4 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Proposed. Migration steps 1 to 4 are implemented. Step 5 is partly implemented: `MEDIUM`, no `start`, `Queryable`/`Ingestible`, `Format<In>`, `Retry`, `on_error` and the direct console sink are in; `Transport<E>` and batching in the worker are not. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
