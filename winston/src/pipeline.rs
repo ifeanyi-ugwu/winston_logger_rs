@@ -1,0 +1,650 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+};
+
+use futures::channel::mpsc as fmpsc;
+use futures::future::BoxFuture;
+use futures::StreamExt;
+use logform::{FormatPipeline, FormattedEntry, LogInfo};
+use winston_transport::{DynQueryHandle, TransportError};
+
+use crate::{
+    logger::TransportHandle,
+    logger_levels::LoggerLevels,
+    logger_transport::Backend,
+    logger_transport::LoggerTransport,
+    queued::Queued,
+    sink::{Fanout, Offer, Sink},
+};
+
+/// Snapshot of a transport's lifetime counters.
+///
+/// Returned by [`Logger::transport_stats`](crate::Logger::transport_stats).
+/// All fields are monotonically non-decreasing — instantaneous queue depth
+/// is not (yet) exposed; derive throughput / drop rate by sampling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransportStats {
+    /// Entries successfully handed to the transport's mailbox.
+    pub dispatched_total: u64,
+    /// Entries dropped at the mailbox boundary because the mailbox was
+    /// full and the slot's [`OverflowPolicy`] selected a drop variant.
+    pub dropped_total: u64,
+    /// Entries lost when a `log_async` future was cancelled while this slot
+    /// was backpressured — the awaiting `send` dropped before it enqueued
+    /// (ADR 0009's cancellation contract). Distinct from `dropped_total`
+    /// (policy drops); always 0 for sync `log` and when the `async-log`
+    /// feature is off.
+    pub cancelled_total: u64,
+    /// `log`, `flush` or `close` calls on the transport that returned
+    /// an error. The failed entry is not retried, and the transport keeps
+    /// receiving later entries.
+    pub failed_total: u64,
+}
+
+/// The transport call that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportOp {
+    Log,
+    Flush,
+    Close,
+}
+
+impl TransportOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            TransportOp::Log => "log",
+            TransportOp::Flush => "flush",
+            TransportOp::Close => "close",
+        }
+    }
+}
+
+/// Receives every failed transport call, on the transport's worker. It runs
+/// outside the logger, so it must not log through the logger it observes.
+pub type ErrorHook = Arc<dyn Fn(TransportOp, &TransportError) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct TransportStatsInner {
+    pub(crate) on_error: std::sync::OnceLock<ErrorHook>,
+    pub(crate) dispatched_total: AtomicU64,
+    pub(crate) dropped_total: AtomicU64,
+    pub(crate) cancelled_total: AtomicU64,
+    pub(crate) failed_total: AtomicU64,
+}
+
+impl TransportStatsInner {
+    pub(crate) fn record_failure(&self, op: TransportOp, err: &TransportError) {
+        let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(hook) = self.on_error.get() {
+            hook(op, err);
+            return;
+        }
+        let op = op.as_str();
+        // First failure, then every 1000th, so a dead sink does not flood stderr.
+        if n == 1 || n.is_multiple_of(1000) {
+            eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> TransportStats {
+        TransportStats {
+            dispatched_total: self.dispatched_total.load(Ordering::Relaxed),
+            dropped_total: self.dropped_total.load(Ordering::Relaxed),
+            cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Shared map between the Logger (read-only consumer) and route admission
+/// (which inserts on admit, removes on tear-down). Cheap reads via
+/// `Arc::clone` on the inner — counter loads happen against the cloned
+/// `TransportStatsInner` without holding the map lock.
+pub(crate) type TransportStatsMap = Arc<RwLock<HashMap<TransportHandle, Arc<TransportStatsInner>>>>;
+
+/// Edge-triggered notification of per-transport backpressure transitions.
+///
+/// Subscribe via [`Logger::subscribe_backpressure`](crate::Logger::subscribe_backpressure).
+/// Emitted only when a slot's mailbox crosses the empty↔full boundary —
+/// not per-entry — so the event rate stays bounded even under sustained
+/// pressure. Pair with [`TransportStats`] for steady-state numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackpressureEvent {
+    /// The slot's mailbox transitioned from has-room to full. Subsequent
+    /// dispatches will trigger the slot's [`OverflowPolicy`].
+    Saturated { handle: TransportHandle },
+    /// The slot's mailbox transitioned from full back to has-room.
+    Recovered { handle: TransportHandle },
+}
+
+/// Multi-subscriber broadcast list for `BackpressureEvent`. The fanout
+/// prunes disconnected senders on each emit, so dropping the receiver is
+/// the only "unsubscribe" needed.
+pub(crate) type EventSenders = Arc<Mutex<Vec<fmpsc::UnboundedSender<BackpressureEvent>>>>;
+
+pub(crate) fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
+    let mut s = senders.lock().unwrap();
+    s.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
+}
+
+/// A runtime-agnostic task spawner.  Pass `tokio::runtime::Handle::spawn`,
+/// `smol::spawn`, or any other executor's spawn primitive wrapped in an `Arc`.
+pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
+
+/// The built-in spawner: runs each future on its own OS thread. Used
+/// automatically when no spawner is provided.
+///
+/// Simple and isolating — a transport that blocks in `poll` can't stall any
+/// other. But each transport runs on its own worker thread, so a logger
+/// with many transports spawns many OS threads and oversubscribes the scheduler:
+/// fan-out cost scales super-linearly past ~4 transports (see
+/// `docs/spawner-oversubscription-investigation.md`). For many transports, prefer
+/// [`pooled_spawner`] (bounded threads, tolerates blocking) or
+/// [`single_threaded_spawner`] (fastest, non-blocking sinks only).
+pub fn default_spawner() -> SpawnFn {
+    Arc::new(|fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>| {
+        std::thread::spawn(move || {
+            futures::executor::block_on(fut);
+        });
+    })
+}
+
+type SpawnedFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Spawn one OS thread running a cooperative executor (a `FuturesUnordered`
+/// pumped by an mpsc channel) and return the sender that feeds futures to it.
+/// Shared by [`single_threaded_spawner`] and [`pooled_spawner`].
+fn spawn_cooperative_executor(name: String) -> fmpsc::UnboundedSender<SpawnedFuture> {
+    let (tx, rx) = fmpsc::unbounded::<SpawnedFuture>();
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            futures::executor::block_on(async move {
+                let mut rx = rx;
+                let mut tasks = futures::stream::FuturesUnordered::<SpawnedFuture>::new();
+                loop {
+                    futures::select! {
+                        incoming = rx.next() => match incoming {
+                            Some(fut) => tasks.push(fut),
+                            None => break,
+                        },
+                        _ = tasks.select_next_some() => {},
+                    }
+                }
+                while tasks.next().await.is_some() {}
+            });
+        })
+        .expect("failed to spawn winston executor thread");
+    tx
+}
+
+/// Single-threaded spawner: every spawned future runs on one shared OS thread,
+/// multiplexed cooperatively via a `FuturesUnordered` set.
+///
+/// The fastest option for fully async / non-blocking transports: no thread
+/// per transport. But every worker shares the one thread, so a
+/// transport that performs synchronous blocking I/O inside `poll` stalls every
+/// other task — pick [`default_spawner`] or [`pooled_spawner`] in that case.
+pub fn single_threaded_spawner() -> SpawnFn {
+    let tx = spawn_cooperative_executor("winston-executor".into());
+    Arc::new(move |fut| {
+        let _ = tx.unbounded_send(fut);
+    })
+}
+
+/// Bounded-pool spawner: `n` cooperative executor threads, with spawned futures
+/// distributed round-robin.
+///
+/// Caps total threads at `n` regardless of transport count, so it does **not**
+/// oversubscribe the scheduler the way [`default_spawner`] does at many
+/// transports — while a transport that blocks in `poll` stalls only the tasks
+/// sharing its worker, not all of them (unlike [`single_threaded_spawner`]). The
+/// scalable middle ground: prefer it for loggers with many transports,
+/// especially a mix of blocking and non-blocking sinks.
+///
+/// `n` is clamped to at least 1; a good value is roughly the core count. See
+/// `docs/spawner-oversubscription-investigation.md`.
+pub fn pooled_spawner(n: usize) -> SpawnFn {
+    let n = n.max(1);
+    let senders: Vec<_> = (0..n)
+        .map(|i| spawn_cooperative_executor(format!("winston-executor-{i}")))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    Arc::new(move |fut| {
+        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
+        let _ = senders[idx].unbounded_send(fut);
+    })
+}
+
+/// A transport registered with the Logger: its routing configuration and the
+/// queue that feeds it.
+pub(crate) struct Route {
+    pub(crate) handle: TransportHandle,
+    pub(crate) level: Option<String>,
+    pub(crate) format: Option<Arc<FormatPipeline>>,
+    /// Read side of the transport, extracted before the worker took ownership.
+    pub(crate) query_handle: Option<Arc<dyn DynQueryHandle>>,
+    pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
+    /// Whether the transport wants a rendered line; see `TransportEntry::RENDERS`.
+    pub(crate) renders: bool,
+}
+
+/// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
+/// wire its mailbox at the transport's `queue_capacity`. Returns `None` if the
+/// transport's worker builder was already consumed (e.g. a duplicate add) —
+/// that route is silently skipped.
+pub(crate) fn build_route(
+    spawn_fn: &SpawnFn,
+    stats_map: &TransportStatsMap,
+    event_senders: &EventSenders,
+    handle: TransportHandle,
+    transport: LoggerTransport,
+) -> Option<Arc<Route>> {
+    let level = transport.get_level().cloned();
+    let format = transport.get_format();
+    let query_handle = transport.query_handle().cloned();
+    let overflow = transport.overflow_policy();
+    let capacity = transport.queue_capacity();
+    let on_error = transport.error_hook().cloned();
+    let renders = transport.renders();
+    let backend = transport.take_backend()?;
+
+    let stats = stats_map
+        .write()
+        .unwrap()
+        .entry(handle)
+        .or_insert_with(|| Arc::new(TransportStatsInner::default()))
+        .clone();
+    if let Some(hook) = on_error {
+        let _ = stats.on_error.set(hook);
+    }
+
+    let sink: Arc<dyn Sink<FormattedEntry>> = match backend {
+        Backend::Worker(builder) => Arc::new(Queued::spawn(
+            builder,
+            spawn_fn,
+            capacity,
+            overflow,
+            Some(handle),
+            stats,
+            Some(Arc::clone(event_senders)),
+        )),
+        Backend::Direct(inner) => Arc::new(Counted { inner, stats }),
+    };
+    Some(Arc::new(Route {
+        handle,
+        level,
+        format,
+        query_handle,
+        sink,
+        renders,
+    }))
+}
+
+/// Feeds a direct sink's outcome into the route's stats, which a queued route
+/// updates itself.
+struct Counted {
+    inner: Arc<dyn Sink<FormattedEntry>>,
+    stats: Arc<TransportStatsInner>,
+}
+
+impl Sink<FormattedEntry> for Counted {
+    fn offer(&self, entry: FormattedEntry) -> Offer {
+        let offer = self.inner.offer(entry);
+        match offer {
+            Offer::Accepted => {
+                self.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+            }
+            Offer::Dropped => {
+                self.stats.failed_total.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        offer
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// An entry after the global transforms ran once. The level gate reads the
+/// original level, before any transform could change it.
+#[derive(Clone)]
+struct Staged {
+    original: Arc<LogInfo>,
+    enriched: Arc<LogInfo>,
+}
+
+/// Admits a staged entry when its original level passes the route's effective
+/// level (the route's own level, else the global level).
+struct LevelGate {
+    levels: Option<Arc<LoggerLevels>>,
+    effective: Option<String>,
+    inner: Arc<dyn Sink<Staged>>,
+}
+
+impl LevelGate {
+    fn passes(&self, entry_level: &str) -> bool {
+        let Some(levels) = &self.levels else {
+            return true;
+        };
+        let Some(effective) = &self.effective else {
+            return true;
+        };
+        match (
+            levels.get_severity(entry_level),
+            levels.get_severity(effective),
+        ) {
+            (Some(entry_sev), Some(req_sev)) => entry_sev <= req_sev,
+            _ => false,
+        }
+    }
+}
+
+impl Sink<Staged> for LevelGate {
+    fn offer(&self, staged: Staged) -> Offer {
+        if self.passes(&staged.original.level) {
+            self.inner.offer(staged)
+        } else {
+            Offer::Filtered
+        }
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// Stage 2 of the two-pass format (ADR 0008): compose the route's format on the
+/// already-global-transformed entry and finalize it.
+///
+/// - **Route has a format** → run its transforms, then its finalizer
+///   (authoritative, `None` included). A route transform that drops the entry is
+///   [`Offer::Filtered`].
+/// - **No route format** → inherit the global finalizer (its transforms already
+///   ran); with no global finalizer either, passthrough.
+struct StagedFormat {
+    route_format: Option<Arc<FormatPipeline>>,
+    global_format: Option<Arc<FormatPipeline>>,
+    /// False for a structured transport: only the route's transforms run, and
+    /// no line is rendered.
+    renders: bool,
+    inner: Arc<dyn Sink<FormattedEntry>>,
+}
+
+impl Sink<Staged> for StagedFormat {
+    fn offer(&self, staged: Staged) -> Offer {
+        let enriched = (*staged.enriched).clone();
+        let entry = match (&self.route_format, &self.global_format) {
+            (Some(rf), _) if !self.renders => rf
+                .transform(enriched)
+                .map(|info| FormattedEntry::new(info, None)),
+            (Some(rf), _) => rf.apply(enriched),
+            (None, Some(gf)) if self.renders => gf.finalize(enriched),
+            _ => Some(FormattedEntry::new(enriched, None)),
+        };
+        match entry {
+            Some(entry) => self.inner.offer(entry),
+            None => Offer::Filtered,
+        }
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.inner.flush()
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// Immutable routing state for the hot dispatch path. Held by `Logger`
+/// behind an `ArcSwap`: `log()` does a single lock-free `load_full`, then
+/// dispatches against the loaded `Routing`. A `Block`-policy park holds only
+/// this `Arc`, never a lock, so a parked producer can't stall admin
+/// operations. Admin operations rebuild a `Routing` and `store` it under a
+/// serialising mutex.
+pub(crate) struct Routing {
+    pub(crate) routes: Vec<Arc<Route>>,
+    /// One gate-format-queue chain per route.
+    fanout: Fanout<Staged>,
+    pub(crate) global_format: Option<Arc<FormatPipeline>>,
+    pub(crate) global_level: Option<String>,
+    pub(crate) levels: Option<LoggerLevels>,
+    /// Most permissive severity any route admits; `None` when nothing can be
+    /// pre-filtered. Derived from the fields above.
+    min_severity: Option<u8>,
+    /// Entries logged before any transport was admitted. Drained into the
+    /// routes the moment the first transport arrives.
+    pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+    pub(crate) event_senders: EventSenders,
+}
+
+impl Routing {
+    pub(crate) fn new(
+        routes: Vec<Arc<Route>>,
+        global_format: Option<Arc<FormatPipeline>>,
+        global_level: Option<String>,
+        levels: Option<LoggerLevels>,
+        buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+        event_senders: EventSenders,
+    ) -> Self {
+        let route_levels: Vec<Option<&str>> = routes.iter().map(|r| r.level.as_deref()).collect();
+        let min_severity = levels
+            .as_ref()
+            .and_then(|l| min_severity(l, global_level.as_deref(), &route_levels));
+        let shared_levels = levels.clone().map(Arc::new);
+        let sinks = routes
+            .iter()
+            .map(|route| {
+                let queued = Arc::clone(&route.sink);
+                let format: Arc<dyn Sink<Staged>> = Arc::new(StagedFormat {
+                    route_format: route.format.clone(),
+                    global_format: global_format.clone(),
+                    renders: route.renders,
+                    inner: queued,
+                });
+                Arc::new(LevelGate {
+                    levels: shared_levels.clone(),
+                    effective: route.level.clone().or_else(|| global_level.clone()),
+                    inner: format,
+                }) as Arc<dyn Sink<Staged>>
+            })
+            .collect();
+        Self {
+            routes,
+            fanout: Fanout::new(sinks),
+            global_format,
+            global_level,
+            levels,
+            min_severity,
+            buffer,
+            event_senders,
+        }
+    }
+
+    /// Cheap check for the caller's hot path: can any route admit `level`?
+    /// A level no route admits is discarded before an entry is built.
+    pub(crate) fn is_level_enabled(&self, level: &str) -> bool {
+        match self.min_severity {
+            None => true,
+            Some(min) => matches!(
+                self.levels.as_ref().and_then(|l| l.get_severity(level)),
+                Some(sev) if sev <= min
+            ),
+        }
+    }
+
+    /// Clone the routing with a different route list, reusing the (small)
+    /// global format/level/levels and the shared buffer/event_senders. Used
+    /// by `add`/`remove`/`close` to publish a new route list.
+    pub(crate) fn with_routes(&self, routes: Vec<Arc<Route>>) -> Self {
+        Self::new(
+            routes,
+            self.global_format.clone(),
+            self.global_level.clone(),
+            self.levels.clone(),
+            Arc::clone(&self.buffer),
+            Arc::clone(&self.event_senders),
+        )
+    }
+
+    /// Stage 1 of the two-pass format (ADR 0008): run the **global transforms**
+    /// once, so a time- or state-dependent transform (`timestamp`, a sampling
+    /// filter) is evaluated a single time and every route observes the same
+    /// result. `None` when a global transform drops the entry.
+    fn stage(&self, entry: &Arc<LogInfo>) -> Option<Staged> {
+        let enriched = match &self.global_format {
+            Some(gf) => Arc::new(gf.transform((**entry).clone())?),
+            None => Arc::clone(entry),
+        };
+        Some(Staged {
+            original: Arc::clone(entry),
+            enriched,
+        })
+    }
+
+    /// Offer one entry to every route, then park the calling thread for each
+    /// `Block` route whose mailbox was full. Other routes already have the
+    /// entry, so a slow route paces only the caller (ADR 0002). The per-route
+    /// workers run independently, so the total wait is the slowest drain, not
+    /// the sum (ADR 0003).
+    pub(crate) fn dispatch_entry(&self, entry: &Arc<LogInfo>) {
+        if let Some(staged) = self.stage(entry) {
+            self.fanout.offer(staged).block();
+        }
+    }
+
+    /// Async twin of [`dispatch_entry`](Routing::dispatch_entry): a saturated
+    /// `Block` route is awaited instead of parking the thread (ADR 0009).
+    #[cfg(feature = "async-log")]
+    pub(crate) async fn dispatch_entry_async(&self, entry: &Arc<LogInfo>) {
+        if let Some(staged) = self.stage(entry) {
+            self.fanout.offer(staged).wait().await;
+        }
+    }
+
+    /// Drain entries that were logged before any transport was admitted.
+    /// Called from the admin path after the first route is admitted.
+    pub(crate) fn drain_buffer_to_routes(&self) {
+        let buffered: Vec<Arc<LogInfo>> = {
+            let mut buf = self.buffer.lock().unwrap();
+            buf.drain(..).collect()
+        };
+        for entry in &buffered {
+            self.dispatch_entry(entry);
+        }
+    }
+
+    /// Empty-message gate, no-transport buffering, dispatch. The full
+    /// `Logger::log` happy-path runs through here.
+    pub(crate) fn process_entry(&self, entry: Arc<LogInfo>) {
+        if entry.message.is_empty() && entry.meta.is_empty() {
+            return;
+        }
+
+        if self.routes.is_empty() {
+            self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
+            eprintln!(
+                "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
+                entry.message
+            );
+            return;
+        }
+
+        self.dispatch_entry(&entry);
+    }
+
+    /// Async twin of [`process_entry`](Routing::process_entry). The
+    /// `Logger::log_async` happy path runs through here.
+    #[cfg(feature = "async-log")]
+    pub(crate) async fn process_entry_async(&self, entry: Arc<LogInfo>) {
+        if entry.message.is_empty() && entry.meta.is_empty() {
+            return;
+        }
+
+        if self.routes.is_empty() {
+            self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
+            eprintln!(
+                "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
+                entry.message
+            );
+            return;
+        }
+
+        self.dispatch_entry_async(&entry).await;
+    }
+
+    /// Flush every route: resolves when each worker has written earlier
+    /// entries, called the transport's `flush` and acked.
+    pub(crate) fn flush_all(&self) -> BoxFuture<'_, ()> {
+        self.fanout.flush()
+    }
+
+    /// Blocking [`flush_all`](Routing::flush_all).
+    pub(crate) fn flush_all_sync(&self) {
+        if self.routes.is_empty() {
+            return;
+        }
+        futures::executor::block_on(self.flush_all());
+    }
+}
+
+/// Most permissive severity any route admits, or `None` when some route
+/// accepts everything. A route's effective level is its own level, else the
+/// global level; with no routes, the global level alone decides. A route with
+/// no effective level is unrestricted, so no entry can be pre-filtered.
+fn min_severity(
+    levels: &LoggerLevels,
+    global: Option<&str>,
+    route_levels: &[Option<&str>],
+) -> Option<u8> {
+    let effective: Vec<Option<&str>> = if route_levels.is_empty() {
+        vec![global]
+    } else {
+        route_levels.iter().map(|tl| tl.or(global)).collect()
+    };
+    let mut max_severity: Option<u8> = None;
+    for level in effective {
+        let level = level?;
+        if let Some(sev) = levels.get_severity(level) {
+            max_severity = Some(max_severity.map_or(sev, |cur| cur.max(sev)));
+        }
+    }
+    max_severity
+}
+
+/// Tear down every route: flush and close each in parallel, then drop its
+/// stats entry. One slow transport doesn't compound shutdown latency for the
+/// others.
+pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+    if routes.is_empty() {
+        return;
+    }
+    futures::future::join_all(routes.iter().map(|r| r.sink.close())).await;
+    let mut map = stats_map.write().unwrap();
+    for route in &routes {
+        map.remove(&route.handle);
+    }
+}
+
+/// Blocking [`close_routes`].
+pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+    futures::executor::block_on(close_routes(routes, stats_map));
+}

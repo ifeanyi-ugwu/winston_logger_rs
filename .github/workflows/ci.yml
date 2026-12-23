@@ -49,3 +49,5 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           manifest-path: ./Cargo.toml
+          # Not on crates.io yet, so there is no baseline to compare against.
+          exclude: winston_streams

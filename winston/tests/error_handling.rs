@@ -1,7 +1,7 @@
 mod common;
 
 use common::{MockConfig, MockTransport};
-use logform::LogInfo;
+use logform::{FinalizeExt, LogInfo};
 use winston::Logger;
 
 #[test]
@@ -47,7 +47,9 @@ fn test_transport_flush_failure() {
 
 #[test]
 fn test_logging_without_transports_then_adding() {
-    let logger = Logger::builder().format(logform::passthrough()).build();
+    let logger = Logger::builder()
+        .format(logform::passthrough().into_pipeline())
+        .build();
 
     // Log without transports - should buffer
     logger.log(LogInfo::new("info", "Buffered message 1"));
@@ -138,7 +140,7 @@ fn test_query_with_no_results() {
     logger.flush().unwrap();
 
     let query = winston::LogQuery::new().levels(vec!["error"]);
-    let results = logger.query(&query).unwrap();
+    let results = common::query_blocking(&logger, &query).unwrap();
 
     assert_eq!(results.len(), 0);
 }

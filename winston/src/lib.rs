@@ -5,16 +5,36 @@ mod logger_builder;
 mod logger_levels;
 mod logger_options;
 mod logger_transport;
+mod mailbox;
+mod pipeline;
+mod queued;
+mod sink;
 pub mod transports;
 
+#[cfg(feature = "async-log")]
+pub use global::log_async;
 #[cfg(feature = "log-backend")]
 pub use global::register_with_log;
 pub use global::{
-    add_transport, close, configure, flush, init, is_initialized, is_level_enabled_fast, log,
-    query, remove_transport, try_log,
+    add_transport, close, close_async, configure, flush, flush_async, init, init_guarded,
+    is_initialized, is_level_enabled, log, query, remove_transport, try_log, Guard,
 };
+// Re-exported so `create_async_level_macros!` can name-concat via `$crate::paste`
+// in downstream crates.
 pub use logform as format;
-pub use logger::Logger;
-pub use logger_options::{BackpressureStrategy, LoggerOptions};
-pub use logger_transport::LoggerTransport;
-pub use winston_transport::LogQuery;
+pub use logger::{Logger, TransportHandle, TransportQueryResult};
+pub use logger_options::{LoggerOptions, OverflowPolicy};
+pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
+#[cfg(feature = "async-log")]
+#[doc(hidden)]
+pub use paste;
+pub use pipeline::{
+    default_spawner, pooled_spawner, single_threaded_spawner, BackpressureEvent, ErrorHook,
+    SpawnFn, TransportOp, TransportStats,
+};
+pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};
+pub use sink::{Fanout, Formatted, Offer, Pending, Sink, WriteSink};
+pub use winston_transport::{
+    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, FanOutStats, LogQuery, Medium,
+    QuerySource, Transport, TransportError, TransportResult,
+};

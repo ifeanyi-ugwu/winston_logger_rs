@@ -1,8 +1,11 @@
 pub mod config;
+mod finalizer;
 mod formats;
 mod log_info;
+mod meta;
 mod utils;
 
+pub use finalizer::{FinalizeExt, Finalizer, FormatPipeline, FormattedEntry, IntoFormatPipeline};
 pub use formats::{
     align::align, cli::cli, colorize::colorize, json::json, label::label, logstash::logstash,
     metadata::metadata, ms::ms, pad_levels::pad_levels, passthrough::passthrough,
@@ -10,3 +13,4 @@ pub use formats::{
     uncolorize::uncolorize, Format,
 };
 pub use log_info::LogInfo;
+pub use meta::{Meta, MetaKey};

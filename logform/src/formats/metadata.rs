@@ -42,10 +42,10 @@ impl MetadataFormat {
     }
 }
 
-impl Format for MetadataFormat {
-    type Input = LogInfo;
+impl Format<LogInfo> for MetadataFormat {
+    type Out = LogInfo;
 
-    fn transform(&self, mut info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
         let mut metadata = HashMap::new();
 
         if !self.fill_with.is_empty() {
@@ -63,7 +63,7 @@ impl Format for MetadataFormat {
                 .meta
                 .keys()
                 .filter(|key| !self.fill_except.contains(*key))
-                .cloned()
+                .map(|key| key.to_string())
                 .collect();
             for key in keys_to_move {
                 if let Some(value) = info.meta.remove(&key) {

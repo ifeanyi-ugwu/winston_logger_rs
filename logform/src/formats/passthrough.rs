@@ -11,20 +11,10 @@ impl PassthroughFormat {
     }
 }
 
-//TODO: make format take an input and output
-/*impl Format for PassthroughFormat {
-    type Input = LogInfo;
-    type Output = LogInfo;
+impl Format<LogInfo> for PassthroughFormat {
+    type Out = LogInfo;
 
-    fn transform(&self, info: Self::Input) -> Option<Self::Output> {
-        Some(info)
-    }
-}*/
-
-impl Format for PassthroughFormat {
-    type Input = LogInfo;
-
-    fn transform(&self, info: Self::Input) -> Option<Self::Input> {
+    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         Some(info)
     }
 }

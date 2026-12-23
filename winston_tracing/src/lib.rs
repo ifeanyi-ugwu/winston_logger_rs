@@ -1,11 +1,14 @@
-use logform::{Format, LogInfo};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
+use std::{sync::Arc, time::Instant};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
-use winston::Logger;
+use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn};
 use winston_transport::Transport;
 
-struct SpanFields(HashMap<String, serde_json::Value>);
+/// Mailbox depth of each transport added with [`DirectLayerBuilder::transport`].
+const DIRECT_QUEUE_CAPACITY: usize = 1024;
+
+struct SpanFields(Meta);
 
 fn map_level(level: &Level) -> &'static str {
     match *level {
@@ -17,19 +20,13 @@ fn map_level(level: &Level) -> &'static str {
     }
 }
 
-fn insert_location(meta: &mut HashMap<String, serde_json::Value>, m: &tracing::Metadata<'_>) {
-    meta.insert(
-        "target".to_string(),
-        serde_json::Value::String(m.target().to_string()),
-    );
+fn insert_location(meta: &mut Meta, m: &tracing::Metadata<'_>) {
+    meta.insert("target", serde_json::Value::String(m.target().to_string()));
     if let Some(file) = m.file() {
-        meta.insert(
-            "file".to_string(),
-            serde_json::Value::String(file.to_string()),
-        );
+        meta.insert("file", serde_json::Value::String(file.to_string()));
     }
     if let Some(line) = m.line() {
-        meta.insert("line".to_string(), serde_json::Value::Number(line.into()));
+        meta.insert("line", serde_json::Value::Number(line.into()));
     }
 }
 
@@ -39,16 +36,17 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let level = map_level(event.metadata().level()).to_string();
-    let mut fields: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut fields = Meta::new();
 
     // Walk ancestor spans outermost → innermost so that more specific
-    // (closer) spans override broader context.
+    // (closer) spans override broader context. Cloning the span's `Meta`
+    // preserves each key's `Cow` — static field names stay borrowed.
     if let Some(scope) = ctx.event_scope(event) {
         let spans: Vec<_> = scope.collect();
         for span in spans.iter().rev() {
             if let Some(sf) = span.extensions().get::<SpanFields>() {
-                for (k, v) in &sf.0 {
-                    fields.insert(k.clone(), v.clone());
+                for (k, v) in sf.0.clone() {
+                    fields.insert(k, v);
                 }
             }
         }
@@ -70,54 +68,43 @@ where
     LogInfo::from_parts(level, message, fields)
 }
 
-struct FieldVisitor<'a>(&'a mut HashMap<String, serde_json::Value>);
+struct FieldVisitor<'a>(&'a mut Meta);
 
 impl tracing::field::Visit for FieldVisitor<'_> {
     fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
         let number = serde_json::Number::from_f64(value).unwrap_or_else(|| 0.into());
         self.0
-            .insert(field.name().to_string(), serde_json::Value::Number(number));
+            .insert(field.name(), serde_json::Value::Number(number));
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.0.insert(
-            field.name().to_string(),
-            serde_json::Value::Number(value.into()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::Number(value.into()));
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(
-            field.name().to_string(),
-            serde_json::Value::Number(value.into()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::Number(value.into()));
     }
 
     fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
         // serde_json::Number doesn't support i128; store as string to avoid silent truncation.
-        self.0.insert(
-            field.name().to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
-        self.0.insert(
-            field.name().to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.0
-            .insert(field.name().to_string(), serde_json::Value::Bool(value));
+        self.0.insert(field.name(), serde_json::Value::Bool(value));
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.insert(
-            field.name().to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_error(
@@ -138,7 +125,7 @@ impl tracing::field::Visit for FieldVisitor<'_> {
         } else {
             serde_json::Value::Array(chain)
         };
-        self.0.insert(field.name().to_string(), val);
+        self.0.insert(field.name(), val);
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -148,82 +135,113 @@ impl tracing::field::Visit for FieldVisitor<'_> {
         if s == "Empty" {
             return;
         }
-        self.0
-            .insert(field.name().to_string(), serde_json::Value::String(s));
+        self.0.insert(field.name(), serde_json::Value::String(s));
     }
 }
 
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
-/// directly through a logform format pipeline into one or more transports —
-/// no [`Logger`] required.
+/// directly into one or more sinks — no [`Logger`] required.
 ///
-/// Because there is no background thread or channel, each event is formatted
-/// and dispatched synchronously inside the tracing callback. If a transport
-/// is slow, wrap it in a [`winston_transport::threaded_transport::ThreadedTransport`]
-/// before passing it here.
+/// The layer is a [`Formatted`] stage over a [`Fanout`] of [`Sink`]s, the same
+/// pieces the [`Logger`] is built from. Each transport added with
+/// [`transport`](DirectLayerBuilder::transport) gets its own bounded queue and
+/// worker task, spawned via the `SpawnFn` passed to the builder. The queue
+/// drops the newest entry when full, so the tracing callback never blocks on a
+/// slow transport and one slow transport never delays another. Drops are
+/// counted in [`Queued::stats`].
+///
+/// A sink added with [`sink`](DirectLayerBuilder::sink) is offered every entry
+/// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
+/// the callback block until it delivers.
 ///
 /// # Example
 ///
 /// ```rust,no_run
 /// use tracing_subscriber::prelude::*;
 /// use winston_tracing::DirectLayer;
-/// use winston::transports;
+/// use winston::{default_spawner, WriteSink};
 ///
 /// tracing_subscriber::registry()
 ///     .with(
-///         DirectLayer::builder()
+///         DirectLayer::builder(default_spawner())
 ///             .format(logform::json())
-///             .transport(transports::stdout())
+///             .sink(WriteSink::new(std::io::stdout()))
 ///             .build(),
 ///     )
 ///     .init();
 ///
 /// tracing::info!(user_id = 42, "user logged in");
 /// ```
+#[derive(Clone)]
 pub struct DirectLayer {
-    format: Option<Arc<dyn Format<Input = LogInfo> + Send + Sync>>,
-    transports: Vec<Arc<dyn Transport<LogInfo> + Send + Sync>>,
+    sink: Arc<Formatted<Fanout<FormattedEntry>>>,
+    has_sinks: bool,
     min_level: Option<LevelFilter>,
 }
 
 impl DirectLayer {
-    pub fn builder() -> DirectLayerBuilder {
+    pub fn builder(spawn_fn: SpawnFn) -> DirectLayerBuilder {
         DirectLayerBuilder {
+            spawn_fn,
             format: None,
-            transports: Vec::new(),
+            sinks: Vec::new(),
             min_level: None,
         }
+    }
+
+    /// Block until every event emitted so far has been written by every
+    /// transport and flushed. Clones share the sinks, so keep a clone before
+    /// handing the layer to the subscriber.
+    pub fn flush(&self) {
+        futures::executor::block_on(self.sink.flush());
     }
 }
 
 pub struct DirectLayerBuilder {
-    format: Option<Arc<dyn Format<Input = LogInfo> + Send + Sync>>,
-    transports: Vec<Arc<dyn Transport<LogInfo> + Send + Sync>>,
+    spawn_fn: SpawnFn,
+    format: Option<Arc<FormatPipeline>>,
+    sinks: Vec<Arc<dyn Sink<FormattedEntry>>>,
     min_level: Option<LevelFilter>,
 }
 
 impl DirectLayerBuilder {
     /// Set the logform format pipeline. All events pass through this before
-    /// reaching transports. A format that returns `None` silently drops the entry.
+    /// reaching sinks. A format that returns `None` drops the entry.
     pub fn format<F>(mut self, format: F) -> Self
     where
-        F: Format<Input = LogInfo> + Send + Sync + 'static,
+        F: logform::IntoFormatPipeline,
     {
-        self.format = Some(Arc::new(format));
+        self.format = Some(Arc::new(format.into_format_pipeline()));
         self
     }
 
-    /// Add a transport. Multiple transports receive every (post-format) entry.
-    pub fn transport<T>(mut self, transport: T) -> Self
+    /// Add a transport behind its own bounded queue and worker task. Multiple
+    /// transports each receive every (post-format) entry.
+    pub fn transport<T>(self, transport: T) -> Self
     where
-        T: Transport<LogInfo> + Send + Sync + 'static,
+        T: Transport,
     {
-        self.transports.push(Arc::new(transport));
+        let queued = Queued::new(
+            transport,
+            &self.spawn_fn,
+            DIRECT_QUEUE_CAPACITY,
+            OverflowPolicy::DropNewest,
+        );
+        self.sink(queued)
+    }
+
+    /// Add any sink, such as a [`Queued`] with a different overflow policy or a
+    /// [`WriteSink`](winston::WriteSink).
+    pub fn sink<S>(mut self, sink: S) -> Self
+    where
+        S: Sink<FormattedEntry> + 'static,
+    {
+        self.sinks.push(Arc::new(sink));
         self
     }
 
     /// Set the minimum log level. Events below this level are filtered out
-    /// before any format or transport runs.
+    /// before any format or sink runs.
     ///
     /// Accepts the same strings as Winston: `"error"`, `"warn"`, `"info"`,
     /// `"debug"`, `"trace"`.
@@ -234,8 +252,8 @@ impl DirectLayerBuilder {
 
     pub fn build(self) -> DirectLayer {
         DirectLayer {
-            format: self.format,
-            transports: self.transports,
+            has_sinks: !self.sinks.is_empty(),
+            sink: Arc::new(Formatted::new(self.format, Fanout::new(self.sinks))),
             min_level: self.min_level,
         }
     }
@@ -263,12 +281,9 @@ where
         ctx: Context<'_, S>,
     ) {
         let span = ctx.span(id).expect("span not found, this is a bug");
-        let mut fields = HashMap::new();
+        let mut fields = Meta::new();
         // Seed with the span name so child events know which span they fired in.
-        fields.insert(
-            "span".to_string(),
-            serde_json::Value::String(span.name().to_string()),
-        );
+        fields.insert("span", serde_json::Value::String(span.name().to_string()));
         attrs.record(&mut FieldVisitor(&mut fields));
         span.extensions_mut().insert(SpanFields(fields));
     }
@@ -297,23 +312,11 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if self.transports.is_empty() {
+        if !self.has_sinks {
             return;
         }
-
         let info = build_log_info(event, &ctx);
-
-        let info = match &self.format {
-            Some(fmt) => match fmt.transform(info) {
-                Some(i) => i,
-                None => return,
-            },
-            None => info,
-        };
-
-        for transport in &self.transports {
-            transport.log(info.clone());
-        }
+        self.sink.offer(info).block();
     }
 }
 struct SpanCreatedAt(Instant);
@@ -466,12 +469,9 @@ where
         let span = ctx.span(id).expect("span not found, this is a bug");
         let span_name = span.name().to_string();
 
-        let mut fields = HashMap::new();
+        let mut fields = Meta::new();
         // Seed with the span name so child events know which span they fired in.
-        fields.insert(
-            "span".to_string(),
-            serde_json::Value::String(span_name.clone()),
-        );
+        fields.insert("span", serde_json::Value::String(span_name.clone()));
         attrs.record(&mut FieldVisitor(&mut fields));
 
         {
@@ -504,8 +504,7 @@ where
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.logger
-            .is_level_enabled_fast(map_level(metadata.level()))
+        self.logger.is_level_enabled(map_level(metadata.level()))
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -516,7 +515,7 @@ where
             (Level::WARN, LevelFilter::WARN),
             (Level::ERROR, LevelFilter::ERROR),
         ] {
-            if self.logger.is_level_enabled_fast(map_level(&level)) {
+            if self.logger.is_level_enabled(map_level(&level)) {
                 return Some(filter);
             }
         }
@@ -540,11 +539,11 @@ where
             f.remove("span");
             f
         } else {
-            HashMap::new()
+            Meta::new()
         };
 
         if let Some(ms) = elapsed_ms {
-            meta.insert("duration_ms".to_string(), serde_json::json!(ms));
+            meta.insert("duration_ms", serde_json::json!(ms));
         }
 
         let metadata = span.metadata();
@@ -566,15 +565,25 @@ pub mod prelude {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use logform::{FinalizeExt, Format};
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::prelude::*;
+    use winston::default_spawner;
+    use winston_transport::TransportResult;
 
+    /// Test transport: pushes each entry into a shared `Vec`. Cloning shares
+    /// the underlying `Arc<Mutex<Vec<LogInfo>>>` so the test thread retains a
+    /// handle to inspect what was written even after the consumer takes the
+    /// transport.
     #[derive(Clone)]
     struct CaptureTransport(Arc<Mutex<Vec<LogInfo>>>);
 
-    impl Transport<LogInfo> for CaptureTransport {
-        fn log(&self, info: LogInfo) {
-            self.0.lock().unwrap().push(info);
+    impl Transport for CaptureTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
+        async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+            self.0.lock().unwrap().push(entry.info);
+            Ok(())
         }
     }
 
@@ -583,14 +592,29 @@ mod tests {
         (CaptureTransport(store.clone()), store)
     }
 
+    /// Per-test-event grace period: enqueue is fire-and-forget into the
+    /// per-transport WritableStream task, so test assertions need a moment
+    /// for the task to drain. 100ms is generous for the in-memory writes
+    /// these tests do; the alternative would be to also flush, which means
+    /// taking a `Logger` route — that defeats the point of `DirectLayer`'s
+    /// no-Logger story.
+    fn drain() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
     #[test]
     fn direct_event_fields_become_meta() {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder().transport(transport).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(transport)
+                    .build(),
+            )
             .set_default();
 
         tracing::info!(user_id = 42u64, "login");
+        drain();
 
         let logs = captured.lock().unwrap();
         assert_eq!(logs.len(), 1);
@@ -603,12 +627,17 @@ mod tests {
     fn direct_span_fields_propagate() {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder().transport(transport).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(transport)
+                    .build(),
+            )
             .set_default();
 
         let span = tracing::info_span!("request", request_id = "abc");
         let _enter = span.enter();
         tracing::warn!("slow");
+        drain();
 
         let logs = captured.lock().unwrap();
         assert_eq!(logs[0].meta["request_id"], serde_json::json!("abc"));
@@ -618,8 +647,8 @@ mod tests {
     #[test]
     fn direct_format_can_drop_entry() {
         struct DropAll;
-        impl Format for DropAll {
-            type Input = LogInfo;
+        impl Format<LogInfo> for DropAll {
+            type Out = LogInfo;
             fn transform(&self, _: LogInfo) -> Option<LogInfo> {
                 None
             }
@@ -628,14 +657,15 @@ mod tests {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
             .with(
-                DirectLayer::builder()
-                    .format(DropAll)
+                DirectLayer::builder(default_spawner())
+                    .format(DropAll.into_pipeline())
                     .transport(transport)
                     .build(),
             )
             .set_default();
 
         tracing::info!("should be dropped");
+        drain();
 
         assert!(captured.lock().unwrap().is_empty());
     }
@@ -643,8 +673,8 @@ mod tests {
     #[test]
     fn direct_format_can_mutate_entry() {
         struct AddField;
-        impl Format for AddField {
-            type Input = LogInfo;
+        impl Format<LogInfo> for AddField {
+            type Out = LogInfo;
             fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
                 info.meta
                     .insert("injected".to_string(), serde_json::json!(true));
@@ -655,14 +685,15 @@ mod tests {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
             .with(
-                DirectLayer::builder()
-                    .format(AddField)
+                DirectLayer::builder(default_spawner())
+                    .format(AddField.into_pipeline())
                     .transport(transport)
                     .build(),
             )
             .set_default();
 
         tracing::info!("hello");
+        drain();
 
         let logs = captured.lock().unwrap();
         assert_eq!(logs[0].meta["injected"], serde_json::json!(true));
@@ -673,10 +704,16 @@ mod tests {
         let (t1, c1) = capture();
         let (t2, c2) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder().transport(t1).transport(t2).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(t1)
+                    .transport(t2)
+                    .build(),
+            )
             .set_default();
 
         tracing::info!("broadcast");
+        drain();
 
         assert_eq!(c1.lock().unwrap().len(), 1);
         assert_eq!(c2.lock().unwrap().len(), 1);
@@ -687,7 +724,7 @@ mod tests {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
             .with(
-                DirectLayer::builder()
+                DirectLayer::builder(default_spawner())
                     .level("warn")
                     .transport(transport)
                     .build(),
@@ -698,6 +735,7 @@ mod tests {
         tracing::debug!("also filtered");
         tracing::warn!("passes");
         tracing::error!("also passes");
+        drain();
 
         let logs = captured.lock().unwrap();
         assert_eq!(logs.len(), 2);
@@ -706,9 +744,77 @@ mod tests {
     }
 
     #[test]
+    fn direct_flush_waits_for_delivery() {
+        let (transport, captured) = capture();
+        let layer = DirectLayer::builder(default_spawner())
+            .transport(transport)
+            .build();
+        let _guard = tracing_subscriber::registry()
+            .with(layer.clone())
+            .set_default();
+
+        for i in 0..50 {
+            tracing::info!(i, "event");
+        }
+        layer.flush();
+
+        assert_eq!(captured.lock().unwrap().len(), 50);
+    }
+
+    #[test]
+    fn direct_accepts_any_sink() {
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _guard = tracing_subscriber::registry()
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .sink(winston::WriteSink::new(Shared(Arc::clone(&out))))
+                    .build(),
+            )
+            .set_default();
+
+        tracing::info!("synchronous line");
+
+        // No drain: a WriteSink has no queue, so the line is there on return.
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("synchronous line"), "got {written:?}");
+    }
+
+    #[test]
+    fn direct_dropping_the_layer_still_delivers_queued_entries() {
+        let (transport, captured) = capture();
+        {
+            let _guard = tracing_subscriber::registry()
+                .with(
+                    DirectLayer::builder(default_spawner())
+                        .transport(transport)
+                        .build(),
+                )
+                .set_default();
+            for _ in 0..50 {
+                tracing::info!("queued");
+            }
+        }
+        drain();
+
+        assert_eq!(captured.lock().unwrap().len(), 50);
+    }
+
+    #[test]
     fn direct_no_transports_does_not_panic() {
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder().build())
+            .with(DirectLayer::builder(default_spawner()).build())
             .set_default();
 
         tracing::info!("no transports configured");
@@ -719,7 +825,7 @@ mod tests {
         let logger = Arc::new(
             Logger::builder()
                 .level("trace")
-                .format(logform::passthrough())
+                .format(logform::passthrough().into_pipeline())
                 .transport(transport)
                 .build(),
         );

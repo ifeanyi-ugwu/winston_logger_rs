@@ -145,10 +145,10 @@ impl Colorizer {
     }
 }
 
-impl Format for Colorizer {
-    type Input = LogInfo;
+impl Format<LogInfo> for Colorizer {
+    type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         self.transform(info)
     }
 }

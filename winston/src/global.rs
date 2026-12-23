@@ -1,7 +1,5 @@
 use crate::{logger::TransportHandle, Logger};
-use logform::LogInfo;
 use std::sync::OnceLock;
-use winston_transport::Transport;
 
 static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
 
@@ -28,6 +26,42 @@ pub fn init(logger: Logger) {
         .expect("Global logger already initialized. Call init() only once.");
 }
 
+/// Like [`init`], and returns a guard that flushes and closes the global logger
+/// when it drops.
+///
+/// The global logger lives in a `static`, which is never dropped, so entries
+/// still queued and the contents of buffered writers are lost at exit unless
+/// something closes it. Bind the guard in `main` and let it drop on return:
+///
+/// ```rust
+/// let _guard = winston::init_guarded(winston::Logger::new(None));
+/// // ... runs until the guard drops at the end of `main`.
+/// ```
+///
+/// The guard does not run on `std::process::exit` or an abort, so call
+/// [`close`] before either. `init` returns nothing because a guard returned
+/// from it would close the logger at once for any caller that ignores the
+/// result.
+///
+/// # Panics
+/// Panics if called more than once.
+pub fn init_guarded(logger: Logger) -> Guard {
+    init(logger);
+    Guard(())
+}
+
+/// Flushes and closes the global logger on drop. Returned by [`init_guarded`].
+#[must_use = "dropping the guard closes the global logger; bind it to a variable that lives until exit"]
+pub struct Guard(());
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(logger) = try_global_logger() {
+            logger.close();
+        }
+    }
+}
+
 /// Get the global logger instance.
 ///
 /// # Panics
@@ -49,16 +83,32 @@ pub fn is_initialized() -> bool {
     GLOBAL_LOGGER.get().is_some()
 }
 
+/// Log against the global logger.
+#[cfg_attr(
+    feature = "async-log",
+    doc = "",
+    doc = "On an async runtime, prefer [`log_async`](crate::log_async()), which yields the",
+    doc = "task under a saturated `Block` slot instead of parking the worker."
+)]
 pub fn log(entry: logform::LogInfo) {
     global_logger().log(entry);
 }
 
-/// Lock-free level check against the global logger.
+/// Async dispatch against the global logger — the cooperative twin of [`log`].
+/// Yields the task under a saturated `Block` slot instead of parking the
+/// thread. See [`Logger::log_async`](crate::Logger::log_async) for the
+/// semantics and the cancellation contract.
+#[cfg(feature = "async-log")]
+pub async fn log_async(entry: logform::LogInfo) {
+    global_logger().log_async(entry).await;
+}
+
+/// Level check against the global logger without constructing an entry.
 /// Returns `true` if the global logger is not yet initialized (let the later
 /// `log()` call handle the panic) or if the level passes the cached filter.
-pub fn is_level_enabled_fast(level: &str) -> bool {
+pub fn is_level_enabled(level: &str) -> bool {
     match try_global_logger() {
-        Some(logger) => logger.is_level_enabled_fast(level),
+        Some(logger) => logger.is_level_enabled(level),
         None => true,
     }
 }
@@ -86,15 +136,26 @@ pub fn close() {
     global_logger().close();
 }
 
-pub fn query(options: &winston_transport::LogQuery) -> Result<Vec<logform::LogInfo>, String> {
-    global_logger().query(options)
+/// Async query against the global logger: one result per queryable transport.
+/// See [`Logger::query`](crate::Logger::query).
+pub async fn query(options: &winston_transport::LogQuery) -> Vec<crate::TransportQueryResult> {
+    global_logger().query(options).await
+}
+
+/// Async twin of [`flush`] for the global logger.
+pub async fn flush_async() {
+    global_logger().flush_async().await;
+}
+
+/// Async twin of [`close`] for the global logger.
+pub async fn close_async() {
+    global_logger().close_async().await;
 }
 
 /// Add a transport to the global logger and return a handle for later removal.
-pub fn add_transport<T>(transport: T) -> TransportHandle
-where
-    T: Transport<LogInfo> + Send + Sync + 'static,
-{
+pub fn add_transport(
+    transport: impl crate::logger_transport::IntoLoggerTransport,
+) -> TransportHandle {
     global_logger().add_transport(transport)
 }
 

@@ -3,10 +3,10 @@ use crate::LogInfo;
 
 pub struct AlignFormat;
 
-impl Format for AlignFormat {
-    type Input = LogInfo;
+impl Format<LogInfo> for AlignFormat {
+    type Out = LogInfo;
 
-    fn transform(&self, mut info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
         info.message = format!("\t{}", info.message);
         Some(info)
     }

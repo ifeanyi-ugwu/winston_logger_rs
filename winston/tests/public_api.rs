@@ -1,8 +1,8 @@
 mod common;
 
 use common::{wait_for_logs, MockTransport};
-use logform::LogInfo;
-use winston::{log, BackpressureStrategy, Logger, LoggerOptions};
+use logform::{FinalizeExt, LogInfo};
+use winston::{log, Logger, LoggerOptions};
 
 #[test]
 fn test_logger_builder_api() {
@@ -10,8 +10,6 @@ fn test_logger_builder_api() {
 
     let logger = Logger::builder()
         .level("info")
-        .channel_capacity(512)
-        .backpressure_strategy(BackpressureStrategy::Block)
         .transport(transport.clone())
         .build();
 
@@ -152,8 +150,8 @@ fn test_configure_updates_logger() {
 fn test_query_with_level_filter() {
     let transport = MockTransport::new();
     let logger = Logger::builder()
-        .format(logform::timestamp())
-        .transport(transport.clone())
+        .format(logform::timestamp().into_pipeline())
+        .queryable_transport(transport.clone())
         .build();
 
     log!(logger, info, "Info message");
@@ -162,7 +160,7 @@ fn test_query_with_level_filter() {
     wait_for_logs(&logger);
 
     let query = winston::LogQuery::new().levels(vec!["error"]);
-    let results = logger.query(&query).unwrap();
+    let results = common::query_blocking(&logger, &query).unwrap();
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].level, "error");
@@ -230,7 +228,7 @@ fn test_level_hierarchy() {
 fn test_metadata_preservation() {
     let transport = MockTransport::new();
     let logger = Logger::builder()
-        .format(logform::passthrough())
+        .format(logform::passthrough().into_pipeline())
         .transport(transport.clone())
         .build();
 

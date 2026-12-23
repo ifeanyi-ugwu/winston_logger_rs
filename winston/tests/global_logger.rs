@@ -1,7 +1,7 @@
 mod common;
 
 use common::MockTransport;
-use logform::LogInfo;
+use logform::{FinalizeExt, LogInfo};
 use serial_test::serial;
 use winston::Logger;
 
@@ -135,23 +135,30 @@ fn test_global_flush() {
 #[serial]
 fn test_global_query() {
     if !winston::is_initialized() {
-        winston::init(Logger::builder().format(logform::timestamp()).build());
+        winston::init(
+            Logger::builder()
+                .format(logform::timestamp().into_pipeline())
+                .build(),
+        );
     } else {
         // Reconfigure to ensure timestamp format is present
         winston::configure(Some(
-            winston::LoggerOptions::new().format(logform::timestamp()),
+            winston::LoggerOptions::new().format(logform::timestamp().into_pipeline()),
         ));
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(winston::LoggerTransport::queryable(transport.clone()));
 
     winston::log(LogInfo::new("info", "Info log"));
     winston::log(LogInfo::new("error", "Error log"));
     winston::flush().unwrap();
 
     let query = winston::LogQuery::new().levels(vec!["error"]);
-    let results = winston::query(&query).unwrap();
+    let results: Vec<LogInfo> = futures::executor::block_on(winston::query(&query))
+        .into_iter()
+        .flat_map(|r| r.result.unwrap())
+        .collect();
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].level, "error");

@@ -22,10 +22,10 @@ impl MsFormat {
     }
 }
 
-impl Format for MsFormat {
-    type Input = LogInfo;
+impl Format<LogInfo> for MsFormat {
+    type Out = LogInfo;
 
-    fn transform(&self, mut input: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, mut input: LogInfo) -> Option<LogInfo> {
         let curr = Instant::now();
         let mut prev_time = self.prev_time.lock().ok()?;
         let diff = match *prev_time {

@@ -1,394 +1,27 @@
-//use std::collections::HashMap;
-use chrono::{DateTime, Utc};
-use dateparser::parse;
-use logform::{Format, LogInfo};
-use serde_json::Value;
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt::Write as FmtWrite;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use winston_proxy_transport::Proxy;
-use winston_transport::{LogQuery, Order, Transport};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use dateparser::parse;
+use logform::{FormattedEntry, LogInfo};
+use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use winston_transport::{
+    DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium, QuerySource,
+    Queryable, Transport, TransportError, TransportResult,
+};
 
 pub struct FileTransportOptions {
-    pub level: Option<String>,
-    pub format: Option<Arc<dyn Format<Input = LogInfo> + Send + Sync>>,
-    pub filename: Option<PathBuf>,
-    /*
-    unused yet
-    pub dirname: Option<String>,
-    pub options: Option<HashMap<String, String>>,
-    pub maxsize: Option<u64>,
-    pub stream: Option<Box<dyn Write + Send + Sync>>,
-    pub rotation_format: Option<Box<dyn Fn() -> String + Send + Sync>>,
-    pub zipped_archive: Option<bool>,
-    pub max_files: Option<u64>,
-    pub eol: Option<String>,
-    pub tailable: Option<bool>,
-    pub lazy: Option<bool>,
-     */
-}
-
-pub struct FileTransport {
-    file: Mutex<BufWriter<File>>,
-    options: FileTransportOptions,
-    proxy_lock: Mutex<()>,
-}
-
-impl FileTransport {
-    pub fn new(options: FileTransportOptions) -> Self {
-        let file_path = options
-            .filename
-            .clone()
-            .expect("File path is required for FileTransport");
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file_path)
-            .expect("Failed to open log file");
-        let writer = BufWriter::new(file);
-
-        FileTransport {
-            file: Mutex::new(writer),
-            options,
-            proxy_lock: Mutex::new(()),
-        }
-    }
-
-    pub fn builder() -> FileTransportBuilder {
-        FileTransportBuilder::new()
-    }
-
-    /*unused
-    pub fn flush(&self) -> std::io::Result<()> {
-           let mut file = self.file.lock().unwrap();
-           file.flush()
-       }
-    */
-}
-
-impl FileTransport {
-    fn parse_log_entry(&self, line: &str) -> Option<LogInfo> {
-        let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
-        //println!("Parsed log entry: {:?}", parsed); // Debug print
-
-        let level = parsed["level"].as_str()?;
-        let message = parsed["message"].as_str()?;
-        let meta = parsed
-            .as_object()?
-            .iter()
-            //.map(|(k, v)| (k.clone(), v.clone()))
-            .filter_map(|(k, v)| {
-                if k != "level" && k != "message" {
-                    Some((k.clone(), v.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect::<HashMap<_, _>>(); // Collect all metadata
-
-        Some(LogInfo::from_parts(level, message, meta))
-    }
-
-    /// Extracts timestamp from a log entry's metadata.
-    /// Returns None if timestamp is missing or cannot be parsed.
-    fn extract_timestamp(entry: &LogInfo) -> Option<DateTime<Utc>> {
-        entry.meta.get("timestamp").and_then(|value| match value {
-            Value::String(ts_str) => parse(ts_str).ok().map(|dt| dt.with_timezone(&Utc)),
-            _ => None,
-        })
-    }
-
-    /// Checks if a log entry matches all query criteria.
-    /// Evaluates level, timestamp range, search term, and DSL filter.
-    fn matches_query(&self, query: &LogQuery, entry: &LogInfo) -> bool {
-        // Check level
-        if !query.levels.is_empty() && !query.levels.contains(&entry.level) {
-            return false;
-        }
-
-        // Check timestamp range
-        if let Some(from) = query.from {
-            if let Some(timestamp) = Self::extract_timestamp(entry) {
-                if timestamp < from {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-
-        if let Some(until) = query.until {
-            if let Some(timestamp) = Self::extract_timestamp(entry) {
-                if timestamp > until {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-
-        // Check search term in message
-        if let Some(ref regex) = query.search_term
-            && !regex.is_match(&entry.message)
-        {
-            return false;
-        }
-
-        // Check DSL filter
-        if let Some(ref filter) = query.filter
-            && !filter.evaluate(&entry.to_flat_value())
-        {
-            return false;
-        }
-
-        true
-    }
-
-    /// Sorts log entries by timestamp according to query order.
-    fn sort_results(&self, query: &LogQuery, entries: &mut [LogInfo]) {
-        match query.order {
-            Order::Ascending => {
-                entries.sort_by(|a, b| Self::extract_timestamp(a).cmp(&Self::extract_timestamp(b)))
-            }
-            Order::Descending => {
-                entries.sort_by(|a, b| Self::extract_timestamp(b).cmp(&Self::extract_timestamp(a)))
-            }
-        }
-    }
-}
-
-impl Transport<LogInfo> for FileTransport {
-    /*fn log(&self, message: &str, _level: &str) {
-        let mut file = self.file.lock().unwrap();
-
-        writeln!(file, "{}", message).unwrap();
-    } */
-
-    fn log(&self, info: LogInfo) {
-        let mut file = self.file.lock().unwrap();
-        if let Err(e) = writeln!(file, "{}", info) {
-            eprintln!("Failed to write to log file: {}", e);
-        }
-    }
-
-    fn log_batch(&self, logs: Vec<LogInfo>) {
-        if logs.is_empty() {
-            return;
-        }
-        thread_local! {
-            static BUF: RefCell<String> = const { RefCell::new(String::new()) };
-        }
-        BUF.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            buf.clear();
-            for info in logs {
-                let _ = writeln!(buf, "{}", info);
-            }
-            let mut file = self.file.lock().unwrap();
-            if let Err(e) = file.write_all(buf.as_bytes()) {
-                eprintln!("Failed to write to log file in batch: {}", e);
-            }
-        });
-    }
-
-    fn flush(&self) -> Result<(), String> {
-        let mut file = self.file.lock().unwrap();
-        //println!("Flushing file transport");
-
-        file.flush()
-            .map_err(|e| format!("Failed to flush file: {}", e))
-    }
-
-    fn query(&self, query: &LogQuery) -> Result<Vec<LogInfo>, String> {
-        let file = File::open(self.options.filename.as_ref().unwrap())
-            .map_err(|e| format!("Failed to open log file: {}", e))?;
-        let reader = BufReader::new(file);
-
-        let mut results = Vec::new();
-
-        // Determine the start and limit values
-        let start = query.start.unwrap_or(0);
-        let limit = query.limit.unwrap_or(usize::MAX);
-
-        for (index, line) in reader.lines().enumerate() {
-            let line = line.map_err(|e| format!("Failed to read line {}: {}", index, e))?;
-            if let Some(entry) = self.parse_log_entry(&line)
-                && self.matches_query(query, &entry)
-            {
-                // Skip lines until the start position
-                if index >= start {
-                    results.push(entry);
-                }
-
-                // Stop reading if the limit is reached
-                if results.len() >= limit && limit != 0 {
-                    break;
-                }
-            }
-        }
-
-        // Apply sorting to the results
-        self.sort_results(query, &mut results);
-
-        // Project fields if specified
-        let results = if !query.fields.is_empty() {
-            results
-                .into_iter()
-                .map(|entry| {
-                    // Normalize fields to lowercase for case-insensitive matching
-                    let normalized_fields: Vec<String> =
-                        query.fields.iter().map(|f| f.to_lowercase()).collect();
-
-                    LogInfo::from_parts(
-                        if normalized_fields.contains(&"level".to_string()) {
-                            entry.level
-                        } else {
-                            String::new()
-                        },
-                        if normalized_fields.contains(&"message".to_string()) {
-                            entry.message
-                        } else {
-                            String::new()
-                        },
-                        entry
-                            .meta
-                            .into_iter()
-                            .filter(|(k, _)| normalized_fields.contains(&k.to_lowercase()))
-                            .collect(),
-                    )
-                })
-                .collect()
-        } else {
-            results
-        };
-
-        //println!("results: {:?}", results);
-        Ok(results)
-    }
-}
-
-impl Drop for FileTransport {
-    fn drop(&mut self) {
-        // Attempt to flush any remaining logs before dropping
-        if let Ok(mut file) = self.file.lock()
-            && let Err(e) = file.flush()
-        {
-            eprintln!("Error flushing log file during drop: {}", e);
-        }
-    }
-}
-
-impl Proxy<LogInfo> for FileTransport {
-    fn proxy(&self, target: &dyn Proxy<LogInfo>) -> Result<usize, String> {
-        let _lock = self
-            .proxy_lock
-            .lock()
-            .map_err(|_| "Failed to acquire proxy lock")?;
-
-        let log_file_path = self
-            .options
-            .filename
-            .as_ref()
-            .ok_or("No file path provided")?;
-
-        // Generate backup path
-        let mut counter = 0;
-        let backup_path = loop {
-            let candidate = log_file_path.with_extension(format!("bak{}", counter));
-            if !candidate.exists() {
-                break candidate;
-            }
-            counter += 1;
-        };
-
-        // Lock file and flush pending writes
-        {
-            let mut file_guard = self
-                .file
-                .lock()
-                .map_err(|_| "Failed to acquire file lock")?;
-            file_guard
-                .flush()
-                .map_err(|e| format!("Failed to flush pending writes: {}", e))?;
-        } // Drop the lock to release the file handle
-
-        // Rename file
-        std::fs::rename(log_file_path, &backup_path)
-            .map_err(|e| format!("Failed to rename file: {}", e))?;
-
-        // Create new log file and update the BufWriter
-        let new_log_file = File::create(log_file_path)
-            .map_err(|e| format!("Failed to create new log file: {}", e))?;
-
-        // Replace the old BufWriter with a new one pointing to the new file
-        {
-            let mut file_guard = self
-                .file
-                .lock()
-                .map_err(|_| "Failed to acquire file lock")?;
-            *file_guard = BufWriter::new(new_log_file);
-        }
-
-        // Open the backup log file for streaming
-        let file =
-            File::open(&backup_path).map_err(|e| format!("Failed to open backup log: {}", e))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let mut log_count = 0;
-
-        // Read line by line and send immediately
-        while reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed to read log line: {}", e))?
-            > 0
-        {
-            if let Some(log) = self.parse_log_entry(&line) {
-                target.ingest(vec![log])?; // Directly send each log
-                log_count += 1;
-            }
-            line.clear(); // Clear buffer for next line
-        }
-
-        // Delete backup file after processing
-        std::fs::remove_file(&backup_path)
-            .map_err(|e| format!("Failed to delete backup file: {}", e))?;
-
-        Ok(log_count)
-    }
-
-    fn ingest(&self, logs: Vec<LogInfo>) -> Result<(), String> {
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|e| format!("Failed to acquire file lock for ingest: {}", e))?;
-
-        for log in logs {
-            let formatted_log = self
-                .options
-                .format
-                .as_ref()
-                .map(|format| format.transform(log.clone()))
-                .unwrap_or(Some(log))
-                .ok_or_else(|| "Transform failed".to_string())?;
-
-            writeln!(file, "{}", formatted_log)
-                .map_err(|e| format!("Failed to write log: {}", e))?;
-        }
-
-        // Flush after writing batch
-        file.flush()
-            .map_err(|e| format!("Failed to flush after ingest: {}", e))?;
-        Ok(())
-    }
+    pub filename: PathBuf,
 }
 
 pub struct FileTransportBuilder {
-    level: Option<String>,
-    format: Option<Arc<dyn Format<Input = LogInfo> + Send + Sync>>,
     filename: Option<PathBuf>,
 }
 
@@ -400,24 +33,7 @@ impl Default for FileTransportBuilder {
 
 impl FileTransportBuilder {
     pub fn new() -> Self {
-        Self {
-            level: None,
-            format: None,
-            filename: None,
-        }
-    }
-
-    pub fn level<T: Into<String>>(mut self, level: T) -> Self {
-        self.level = Some(level.into());
-        self
-    }
-
-    pub fn format<F>(mut self, format: F) -> Self
-    where
-        F: Format<Input = LogInfo> + Send + Sync + 'static,
-    {
-        self.format = Some(Arc::new(format));
-        self
+        Self { filename: None }
     }
 
     pub fn filename<T: Into<PathBuf>>(mut self, filename: T) -> Self {
@@ -426,72 +42,732 @@ impl FileTransportBuilder {
     }
 
     pub fn build(self) -> FileTransport {
-        let options = FileTransportOptions {
-            level: self.level,
-            format: self.format,
-            filename: self.filename,
-            // Set other fields as needed
-        };
-        FileTransport::new(options)
+        FileTransport::new(FileTransportOptions {
+            filename: self.filename.expect("filename is required"),
+        })
+        .expect("failed to open log file")
     }
+}
+
+/// File-backed transport.
+///
+/// The writer lives behind an `Arc<Mutex<...>>` so a [`FileRotateHandle`]
+/// extracted via [`FileTransport::rotate_handle`] can perform out-of-band
+/// rotation (rename + reopen) concurrently with the live writer.
+///
+/// The lock is uncontended on the hot path — the `WritableStream` task is
+/// the only writer in normal operation; rotation requests are rare. Held
+/// only during sync I/O (`writeln!`, `flush`, `rename`), never across an
+/// `await`.
+pub struct FileTransport {
+    inner: Arc<Mutex<FileInner>>,
+    path: PathBuf,
+}
+
+struct FileInner {
+    writer: BufWriter<File>,
+}
+
+impl FileTransport {
+    pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&options.filename)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(FileInner {
+                writer: BufWriter::new(file),
+            })),
+            path: options.filename,
+        })
+    }
+
+    pub fn builder() -> FileTransportBuilder {
+        FileTransportBuilder::new()
+    }
+
+    /// Extract a handle for out-of-band file rotation. Pull this off before
+    /// handing the transport to a Logger; the handle keeps working after the
+    /// transport is consumed by the `WritableStream`.
+    ///
+    /// See [`FileRotateHandle::rotate_and_drain`] for the destructive
+    /// proxy pattern (atomic rename → drain into another sink → delete).
+    pub fn rotate_handle(&self) -> FileRotateHandle {
+        FileRotateHandle {
+            inner: Arc::clone(&self.inner),
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl Transport for FileTransport {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        let mut inner = self.inner.lock();
+        writeln!(&mut inner.writer, "{}", entry)?;
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> TransportResult<()> {
+        self.inner.lock().writer.flush()?;
+        Ok(())
+    }
+
+    async fn close(self) -> TransportResult<()> {
+        let mut inner = self.inner.lock();
+        inner.writer.flush()?;
+        Ok(())
+    }
+}
+
+impl Queryable for FileTransport {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+        Box::new(FileQueryHandle {
+            path: self.path.clone(),
+        })
+    }
+}
+
+impl Ingestible for FileTransport {
+    fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(FileIngestHandle {
+            path: self.path.clone(),
+        })
+    }
+}
+
+/// Read-only handle the Logger keeps after the transport's writer half has
+/// been moved into a `WritableStream`. Holds the file path and opens a fresh
+/// `FileSource` per query.
+struct FileQueryHandle {
+    path: PathBuf,
+}
+
+impl DynQueryHandle for FileQueryHandle {
+    fn query(&self, options: &LogQuery) -> Option<Box<dyn DynQuerySource>> {
+        FileSource::open(&self.path, options.clone())
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn DynQuerySource>)
+    }
+}
+
+/// Handle for atomically rotating the live file out of the way and reading
+/// its contents.
+///
+/// The intended flow is the destructive-proxy pattern: rotate, drain the
+/// renamed file into another sink (HTTP, MongoDB, …) via its `ingest_handle`,
+/// then delete. See [`Self::rotate_and_drain`].
+pub struct FileRotateHandle {
+    inner: Arc<Mutex<FileInner>>,
+    path: PathBuf,
+}
+
+impl FileRotateHandle {
+    /// Atomically rename the active file out of the way and open the renamed
+    /// (now-frozen) file as a query source. The live writer
+    /// continues uninterrupted at the original path — its internal file
+    /// handle is swapped to a fresh file at the same path inside the same
+    /// critical section as the rename, so no entries straddle the boundary.
+    ///
+    /// Returns a [`FileDrain`] holding the renamed path and the source.
+    /// Drain the source (see `winston_transport::proxy::pipe_to_ingest`, or
+    /// `winston_streams::readable` for a `ReadableStream`), then call [`FileDrain::cleanup`] to delete the
+    /// renamed file. (Skip the cleanup to keep the rotated file on disk.)
+    ///
+    /// # Failure modes
+    ///
+    /// - The rename or the reopen could fail (disk full, permissions, …).
+    ///   In that case the live writer is unchanged — no data lost.
+    /// - The renamed file could conflict with an existing file. The renamed
+    ///   path includes a timestamp + counter to make this practically
+    ///   impossible.
+    pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
+        let renamed_path = {
+            let mut inner = self.inner.lock();
+            // Flush before rename so the renamed file gets everything that's
+            // been logged up to this point.
+            inner.writer.flush()?;
+            let renamed = unique_renamed_path(&self.path)?;
+            std::fs::rename(&self.path, &renamed)?;
+            // Reopen at the original path so the live writer keeps going.
+            // If this fails, the original path is now empty and the live
+            // writer's still-open handle refers to the renamed inode — roll
+            // the rename back so the path and the handle agree again.
+            let new_file = match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                Ok(f) => f,
+                Err(open_err) => {
+                    if let Err(rollback_err) = std::fs::rename(&renamed, &self.path) {
+                        return Err(std::io::Error::other(format!(
+                            "rotate_and_drain: reopen of {} failed ({open_err}) and \
+                                 rollback rename {} -> {} also failed ({rollback_err}); \
+                                 the live writer is now appending to {}, which is no longer \
+                                 at the configured path",
+                            self.path.display(),
+                            renamed.display(),
+                            self.path.display(),
+                            renamed.display(),
+                        )));
+                    }
+                    return Err(open_err);
+                }
+            };
+            inner.writer = BufWriter::new(new_file);
+            renamed
+        };
+
+        let source = FileSource::open(&renamed_path, LogQuery::new())?;
+        Ok(FileDrain {
+            path: renamed_path,
+            source: Box::new(source),
+        })
+    }
+
+    /// List drain files left behind by a [`Self::rotate_and_drain`] that
+    /// didn't finish — i.e. the process crashed after the rename but before
+    /// the caller drained and deleted the renamed file. These are frozen
+    /// snapshots (the live writer reopened a fresh file at the original
+    /// path), so they're safe to read.
+    ///
+    /// Startup-recovery pattern: after building the transport but before
+    /// handing it to a Logger, call this, re-ship each file via
+    /// [`FileSource::open`] + your target's `ingest_handle`, and delete it on
+    /// success — so a crash mid-`rotate_and_drain` doesn't strand data.
+    ///
+    /// Returned in arbitrary order. Caveat — multi-process: if two processes
+    /// proxy the same file, each could pick up the other's in-flight drain
+    /// and double-ship it. Don't run two destructive proxies on one file.
+    pub fn list_pending_drains(&self) -> std::io::Result<Vec<PathBuf>> {
+        let stem = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("log");
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let prefix = format!("{stem}.drain-");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && name.starts_with(&prefix)
+            {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Outcome of [`FileRotateHandle::rotate_and_drain`]. Holds the renamed
+/// (frozen) file path and an opened source over its contents. Typical usage:
+/// split into parts, drain the source, then `remove_file(&path)`.
+pub struct FileDrain {
+    path: PathBuf,
+    source: Box<dyn DynQuerySource>,
+}
+
+impl FileDrain {
+    /// Path of the renamed file on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Split into the renamed path and the source. Use this when you want to
+    /// drain the source and then delete the file yourself (the common case).
+    pub fn into_parts(self) -> (PathBuf, Box<dyn DynQuerySource>) {
+        (self.path, self.source)
+    }
+
+    /// Discard the (possibly unread) source and delete the renamed file in
+    /// one shot. Convenience for "I just want to drop the rotated logs."
+    pub fn discard(self) -> std::io::Result<()> {
+        drop(self.source);
+        std::fs::remove_file(&self.path)
+    }
+}
+
+/// Produce a never-before-seen path adjacent to `path`. Uses a microsecond
+/// timestamp + a small counter so concurrent calls don't collide.
+fn unique_renamed_path(path: &Path) -> std::io::Result<PathBuf> {
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let ts = chrono::Utc::now().format("%Y%m%d%H%M%S%f").to_string();
+    for counter in 0u32..1000 {
+        let candidate = parent.join(format!("{stem}.drain-{ts}-{counter}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find a unique renamed path after 1000 attempts",
+    ))
+}
+
+/// Out-of-band ingest target. Each call opens a fresh append-mode file
+/// handle, writes every entry as a line, flushes, and closes. Safe to run
+/// concurrently with the live writer because POSIX `O_APPEND`
+/// guarantees atomic appends per write call (within `PIPE_BUF`).
+struct FileIngestHandle {
+    path: PathBuf,
+}
+
+impl DynIngestHandle for FileIngestHandle {
+    fn ingest<'s>(
+        &'s self,
+        logs: Vec<LogInfo>,
+    ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
+        Box::pin(async move {
+            if logs.is_empty() {
+                return Ok(());
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(TransportError::other)?;
+            let mut writer = BufWriter::new(file);
+            for entry in logs {
+                // Ingested entries are structured `LogInfo`; write them as the
+                // JSON line `parse_log_entry` reads back, so File -> File proxy
+                // round-trips through the queryable on-disk format.
+                writeln!(&mut writer, "{}", entry.to_flat_value())
+                    .map_err(TransportError::other)?;
+            }
+            writer.flush().map_err(TransportError::other)?;
+            Ok(())
+        })
+    }
+}
+
+/// Reads the underlying file line-by-line, enqueuing entries that match the
+/// query one at a time. The consumer pulls one entry at a time, so
+/// reading never runs ahead of it.
+///
+/// Note on ordering: `LogQuery::order` is intentionally ignored. A streaming
+/// source emits in file order (which is ascending timestamp for typical
+/// append-only logs); honoring `Order::Descending` would require reading the
+/// whole file first, which defeats streaming. Consumers that need a specific
+/// order should collect the stream and sort.
+pub struct FileSource {
+    reader: Option<Box<dyn BufRead + Send>>,
+    query: LogQuery,
+    /// Matching entries seen so far — drives `query.start` (skip first N).
+    visited: usize,
+    /// Entries enqueued so far — drives `query.limit`.
+    emitted: usize,
+}
+
+impl FileSource {
+    /// Open `path` as a streaming source filtered by `query`. Used directly
+    /// by callers that need to read JSON-lines-formatted log files outside
+    /// the `FileTransport` lifecycle — e.g. shipping rotated files into a
+    /// remote target.
+    pub fn open(path: impl AsRef<Path>, query: LogQuery) -> std::io::Result<Self> {
+        let file = File::open(path.as_ref())?;
+        Ok(Self::from_reader(Box::new(BufReader::new(file)), query))
+    }
+
+    /// Build a source over an arbitrary line reader. Useful when the bytes
+    /// aren't a plain file — e.g. wrap a `flate2::read::GzDecoder` to read a
+    /// gzipped rotated log file:
+    ///
+    /// ```ignore
+    /// let r = BufReader::new(GzDecoder::new(File::open(path)?));
+    /// let source = FileSource::from_reader(Box::new(r), LogQuery::new());
+    /// ```
+    pub fn from_reader(reader: Box<dyn BufRead + Send>, query: LogQuery) -> Self {
+        Self {
+            reader: Some(reader),
+            query,
+            visited: 0,
+            emitted: 0,
+        }
+    }
+}
+
+impl QuerySource for FileSource {
+    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(None);
+        };
+
+        let limit = self.query.limit.unwrap_or(usize::MAX);
+        let start = self.query.start.unwrap_or(0);
+
+        // Read forward until we either yield exactly one matching entry, hit
+        // EOF, or hit the limit.
+        let mut line = String::new();
+        loop {
+            if self.emitted >= limit {
+                self.reader = None;
+                return Ok(None);
+            }
+
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    self.reader = None;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let Some(entry) = parse_log_entry(trimmed) else {
+                continue;
+            };
+            if !matches_query(&self.query, &entry) {
+                continue;
+            }
+
+            self.visited += 1;
+            if self.visited <= start {
+                continue;
+            }
+
+            let projected = if self.query.fields.is_empty() {
+                entry
+            } else {
+                project_fields(entry, &self.query.fields)
+            };
+
+            self.emitted += 1;
+            return Ok(Some(projected));
+        }
+    }
+}
+
+fn parse_log_entry(line: &str) -> Option<LogInfo> {
+    let parsed: Value = serde_json::from_str(line).ok()?;
+    let level = parsed["level"].as_str()?;
+    let message = parsed["message"].as_str()?;
+    let meta = parsed
+        .as_object()?
+        .iter()
+        .filter_map(|(k, v)| {
+            if k != "level" && k != "message" {
+                Some((k.clone(), v.clone()))
+            } else {
+                None
+            }
+        })
+        .collect::<HashMap<_, _>>();
+    Some(LogInfo::from_parts(level, message, meta))
+}
+
+fn extract_timestamp(entry: &LogInfo) -> Option<DateTime<Utc>> {
+    entry.meta.get("timestamp").and_then(|value| match value {
+        Value::String(ts) => parse(ts).ok().map(|dt| dt.with_timezone(&Utc)),
+        _ => None,
+    })
+}
+
+fn matches_query(query: &LogQuery, entry: &LogInfo) -> bool {
+    if !query.levels.is_empty() && !query.levels.contains(&entry.level) {
+        return false;
+    }
+    if let Some(from) = query.from {
+        match extract_timestamp(entry) {
+            Some(ts) if ts >= from => {}
+            _ => return false,
+        }
+    }
+    if let Some(until) = query.until {
+        match extract_timestamp(entry) {
+            Some(ts) if ts <= until => {}
+            _ => return false,
+        }
+    }
+    if let Some(ref regex) = query.search_term
+        && !regex.is_match(&entry.message)
+    {
+        return false;
+    }
+    if let Some(ref filter) = query.filter
+        && !filter.evaluate(&entry.to_flat_value())
+    {
+        return false;
+    }
+    true
+}
+
+fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
+    let normalized: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    LogInfo::from_parts(
+        if normalized.iter().any(|f| f == "level") {
+            entry.level
+        } else {
+            String::new()
+        },
+        if normalized.iter().any(|f| f == "message") {
+            entry.message
+        } else {
+            String::new()
+        },
+        entry
+            .meta
+            .into_iter()
+            .filter(|(k, _)| normalized.iter().any(|f| f == &k.to_lowercase()))
+            .collect::<logform::Meta>(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{json, timestamp};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Duration;
-    use winston_proxy_transport::ProxyTransport;
+    use logform::{FinalizeExt, json, timestamp};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use whatwg_streams::{CountQueuingStrategy, WritableStream};
+    use winston_streams::{TransportSink, readable};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_path(stem: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "winston_file_{stem}_{}_{n}.log",
+            std::process::id()
+        ))
+    }
+
+    fn json_log(level: &str, msg: &str) -> FormattedEntry {
+        let log = LogInfo::new(level, msg);
+        timestamp().finalize(json()).apply(log).unwrap()
+    }
+
+    fn thread_spawner<F>(fut: F) -> std::thread::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        std::thread::spawn(move || futures::executor::block_on(fut))
+    }
 
     #[test]
-    fn test_file_transport_proxy() -> Result<(), String> {
-        // Clean up any existing test files
-        let _ = std::fs::remove_file("test_source.log");
-        let _ = std::fs::remove_file("test_target.log");
+    fn writes_through_writable_stream() {
+        let path = unique_path("write");
+        let _ = std::fs::remove_file(&path);
 
-        let source_transport =
-            Arc::new(FileTransport::builder().filename("test_source.log").build());
-        let target_transport = Arc::new(
-            FileTransport::builder()
-                .filename("test_target.log")
-                .format(json())
-                .build(),
-        );
+        let transport = FileTransport::builder().filename(&path).build();
+        let stream = WritableStream::builder(TransportSink(transport))
+            .strategy(CountQueuingStrategy::new(8))
+            .spawn(thread_spawner);
 
-        let proxy_interval = Duration::from_secs(1);
-        let proxy_transport = ProxyTransport::new(
-            source_transport.clone(),
-            target_transport.clone(),
-            proxy_interval,
-        );
+        futures::executor::block_on(async {
+            let (_locked, writer) = stream.get_writer().expect("get_writer");
+            writer.write(json_log("info", "alpha")).await.unwrap();
+            writer.write(json_log("warn", "beta")).await.unwrap();
+            writer.close().await.unwrap();
+        });
 
-        let log = LogInfo::new("info", "Test message");
-        let log = timestamp().transform(log.clone()).unwrap();
-        let log = json().transform(log.clone()).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("alpha"));
+        assert!(contents.contains("beta"));
 
-        proxy_transport.log(log);
+        let _ = std::fs::remove_file(&path);
+    }
 
-        // Wait for the proxying to complete
-        thread::sleep(proxy_interval * 2);
+    /// Round-trip: write three entries, query them back via `Transport::query`
+    /// → `readable` → `ReadableStream`. Filter to `info` only.
+    #[test]
+    fn query_streams_results_with_level_filter() {
+        let path = unique_path("query");
+        let _ = std::fs::remove_file(&path);
 
-        let source_logs_after = source_transport.query(&LogQuery::new())?;
-        let target_logs_after = target_transport.query(&LogQuery::new())?;
+        // Write
+        {
+            let transport = FileTransport::builder().filename(&path).build();
+            let stream = WritableStream::builder(TransportSink(transport))
+                .strategy(CountQueuingStrategy::new(8))
+                .spawn(thread_spawner);
 
+            futures::executor::block_on(async {
+                let (_locked, writer) = stream.get_writer().expect("get_writer");
+                writer.write(json_log("info", "first")).await.unwrap();
+                writer.write(json_log("error", "second")).await.unwrap();
+                writer.write(json_log("info", "third")).await.unwrap();
+                writer.close().await.unwrap();
+            });
+        }
+
+        // Query — extract the handle from a fresh transport. (In normal use
+        // the Logger does this at registration time, before the transport is
+        // consumed by its WritableStream.)
+        let read_transport = FileTransport::builder().filename(&path).build();
+        let handle = read_transport.query_handle();
+        let mut q = LogQuery::new();
+        q.levels = vec!["info".to_string()];
+        let source = handle.query(&q).expect("query returned None");
+
+        let read_stream = readable(source, thread_spawner);
+
+        let collected: Vec<LogInfo> = futures::executor::block_on(async {
+            let (_locked, reader) = read_stream.get_reader().expect("get_reader");
+            let mut out = Vec::new();
+            while let Some(entry) = reader.read().await.expect("read") {
+                out.push(entry);
+            }
+            out
+        });
+
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].message, "first");
+        assert_eq!(collected[1].message, "third");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// End-to-end destructive proxy: write some entries, rotate, drain the
+    /// renamed file, delete it, then keep writing — the new entries land in
+    /// a fresh active file at the original path with no stale data carried
+    /// over.
+    #[test]
+    fn rotate_and_drain_freezes_and_reopens_atomically() {
+        let path = unique_path("rotate");
+        let _ = std::fs::remove_file(&path);
+
+        // Build the transport + grab the rotate handle BEFORE the
+        // WritableStream consumes it. (Same pattern as query/ingest handles.)
+        let transport = FileTransport::builder().filename(&path).build();
+        let rotate = transport.rotate_handle();
+
+        let stream = WritableStream::builder(TransportSink(transport))
+            .strategy(CountQueuingStrategy::new(8))
+            .spawn(thread_spawner);
+        let (_locked, writer) = stream.get_writer().expect("get_writer");
+
+        // Phase 1: write two entries, then rotate.
+        futures::executor::block_on(async {
+            writer
+                .write(json_log("info", "before-rotate-1"))
+                .await
+                .unwrap();
+            writer
+                .write(json_log("info", "before-rotate-2"))
+                .await
+                .unwrap();
+        });
+
+        let drain = rotate.rotate_and_drain().expect("rotate_and_drain");
+        let (renamed_path, drain_source) = drain.into_parts();
+        let drain_stream = readable(drain_source, thread_spawner);
+
+        let drained: Vec<LogInfo> = futures::executor::block_on(async {
+            let (_locked_r, reader) = drain_stream.get_reader().expect("get_reader");
+            let mut out = Vec::new();
+            while let Some(entry) = reader.read().await.expect("read") {
+                out.push(entry);
+            }
+            out
+        });
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].message, "before-rotate-1");
+        assert_eq!(drained[1].message, "before-rotate-2");
+
+        // Delete the renamed file once we're done with its contents.
+        assert!(renamed_path.exists(), "renamed file should exist on disk");
+        std::fs::remove_file(&renamed_path).expect("remove renamed file");
+        assert!(!renamed_path.exists(), "renamed file should be deleted");
+
+        // Phase 2: live writer keeps going at the original path.
+        futures::executor::block_on(async {
+            writer
+                .write(json_log("warn", "after-rotate"))
+                .await
+                .unwrap();
+            writer.close().await.unwrap();
+        });
+
+        let after = std::fs::read_to_string(&path).unwrap();
         assert!(
-            source_logs_after.is_empty(),
-            "Source log file should be empty after proxying"
+            after.contains("after-rotate"),
+            "active file should contain post-rotate entries: {after:?}"
         );
-        assert_eq!(
-            target_logs_after.len(),
-            1,
-            "Target log file should contain the proxied log"
+        assert!(
+            !after.contains("before-rotate"),
+            "active file should NOT contain pre-rotate entries (those were drained)"
         );
 
-        // Clean up after test
-        let _ = std::fs::remove_file("test_source.log");
-        let _ = std::fs::remove_file("test_target.log");
-        Ok(())
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Verifies `list_pending_drains`: after a `rotate_and_drain` whose
+    /// `FileDrain` we deliberately *don't* clean up (simulating a crash),
+    /// the renamed file is discoverable for startup recovery; once we delete
+    /// it the list is empty again.
+    #[test]
+    fn list_pending_drains_finds_orphaned_drain_files() {
+        let path = unique_path("orphan");
+        let _ = std::fs::remove_file(&path);
+
+        let transport = FileTransport::builder().filename(&path).build();
+        let rotate = transport.rotate_handle();
+        let stream = WritableStream::builder(TransportSink(transport))
+            .strategy(CountQueuingStrategy::new(8))
+            .spawn(thread_spawner);
+        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        futures::executor::block_on(async {
+            writer.write(json_log("info", "stranded")).await.unwrap();
+        });
+
+        // Rotate, but drop the FileDrain without draining/deleting it —
+        // this is the "crashed mid-ship" state.
+        let drain = rotate.rotate_and_drain().expect("rotate");
+        let orphan_path = drain.path().to_path_buf();
+        drop(drain);
+        assert!(orphan_path.exists());
+
+        // Startup recovery would call this:
+        let pending = rotate.list_pending_drains().expect("list_pending_drains");
+        assert_eq!(pending, vec![orphan_path.clone()]);
+
+        // After cleanup, nothing pending.
+        std::fs::remove_file(&orphan_path).unwrap();
+        assert!(
+            rotate
+                .list_pending_drains()
+                .expect("list_pending_drains")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Verifies `ingest_handle`: extract a handle, ingest a batch, confirm
+    /// the entries land in the file. Mirrors the legacy `Proxy::ingest`
+    /// use case (out-of-band batch acceptance).
+    #[test]
+    fn ingest_handle_appends_batch_to_file() {
+        let path = unique_path("ingest");
+        let _ = std::fs::remove_file(&path);
+
+        let transport = FileTransport::builder().filename(&path).build();
+        let handle = transport.ingest_handle();
+
+        futures::executor::block_on(async {
+            handle
+                .ingest(vec![
+                    json_log("info", "first").info,
+                    json_log("warn", "second").info,
+                ])
+                .await
+                .expect("ingest");
+        });
+        drop(transport);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("first"));
+        assert!(contents.contains("second"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

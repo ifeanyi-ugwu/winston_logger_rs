@@ -1,5 +1,9 @@
 [workspace]
 resolver = "3"
+# Mid-migration: legacy `Transport<L>`/`AsyncTransport<L>` are being replaced
+# with `Transport: WritableSink<LogInfo>`. Crates that haven't been migrated
+# yet are temporarily excluded from the workspace; they re-join one per
+# follow-up commit as they're ported.
 members = [
     "logform",
     "logmark",
@@ -8,13 +12,16 @@ members = [
     "winston_file",
     "winston_http",
     "winston_mongodb",
-    "winston_proxy_transport",
-    "winston_transport",
+    "winston_streams",
     "winston_tracing",
+    "winston_transport",
 ]
 
 [workspace.dependencies]
 logform = { path = "logform", version = "0.8.0-dev" }
-winston = { path = "winston", version = "0.8.3-dev" }
-winston_transport = { path = "winston_transport", version = "0.7.2-dev" }
-winston_proxy_transport = { path = "winston_proxy_transport", version = "0.4.1" }
+winston = { path = "winston", version = "0.9.0-dev" }
+winston_streams = { path = "winston_streams", version = "0.1.0-dev" }
+winston_transport = { path = "winston_transport", version = "0.8.0-dev" }
+whatwg_streams = { version = "0.1.0-alpha.11", features = ["send"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
+futures = "0.3"

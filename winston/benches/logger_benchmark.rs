@@ -1,22 +1,24 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use logform::LogInfo;
+use logform::{FinalizeExt, FormattedEntry, LogInfo};
 use std::sync::Arc;
-use winston::Logger;
+use winston::{
+    default_spawner, pooled_spawner, single_threaded_spawner, Logger, LoggerOptions, SpawnFn,
+};
+use winston_transport::Transport;
+use winston_transport::TransportResult;
 
 fn benchmark_logging(c: &mut Criterion) {
     // 1. Measure just the logger overhead (no real I/O)
     let mut group = c.benchmark_group("logger_overhead");
 
-    // Mock transport that does nothing (measures pure logger speed)
+    // Sink that discards every entry (measures pure logger speed).
     #[derive(Clone)]
     struct NoOpTransport;
-    impl winston_transport::Transport<LogInfo> for NoOpTransport {
-        fn log(&self, _info: LogInfo) {}
-        fn flush(&self) -> Result<(), String> {
+    impl Transport for NoOpTransport {
+        const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
+        async fn log(&mut self, _entry: FormattedEntry) -> TransportResult<()> {
             Ok(())
-        }
-        fn query(&self, _: &winston_transport::LogQuery) -> Result<Vec<LogInfo>, String> {
-            Ok(vec![])
         }
     }
 
@@ -32,6 +34,86 @@ fn benchmark_logging(c: &mut Criterion) {
         });
     });
 
+    group.finish();
+
+    // 1b. Fan-out render scaling: K transports all inheriting the default
+    // json() global format, so each renders the entry per slot. Shows whether
+    // caller throughput degrades with transport count — i.e. whether the
+    // per-inherit-slot render is a real cost that Layer 2's render-dedup
+    // (render once, share across inherit-slots) would remove.
+    let mut group = c.benchmark_group("fanout_render");
+    for k in [1usize, 2, 4, 8] {
+        group.throughput(Throughput::Elements(1000));
+        group.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
+            let mut builder = Logger::builder();
+            for _ in 0..k {
+                builder = builder.transport(NoOpTransport);
+            }
+            let logger = builder.build();
+            b.iter(|| {
+                for _ in 0..1000 {
+                    logger.log(black_box(LogInfo::new("info", "benchmark message")));
+                }
+                logger.flush().unwrap();
+            });
+        });
+    }
+    group.finish();
+
+    // 1c. Same fan-out, but passthrough (no render) — isolates the per-slot
+    // render (json above) from the K-way fan-out coordination overhead. If this
+    // scales the same as `fanout_render`, render is not the cost and Layer 2's
+    // render-dedup would not help.
+    let mut group = c.benchmark_group("fanout_passthrough");
+    for k in [1usize, 2, 4, 8] {
+        group.throughput(Throughput::Elements(1000));
+        group.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
+            let mut builder = Logger::builder().format(logform::passthrough().into_pipeline());
+            for _ in 0..k {
+                builder = builder.transport(NoOpTransport);
+            }
+            let logger = builder.build();
+            b.iter(|| {
+                for _ in 0..1000 {
+                    logger.log(black_box(LogInfo::new("info", "benchmark message")));
+                }
+                logger.flush().unwrap();
+            });
+        });
+    }
+    group.finish();
+
+    // 1d. Fan-out scaling under two spawners: `default` (one OS thread per
+    // task → 2 threads per transport) vs `single_threaded` (all tasks share one
+    // executor thread). Passthrough (no render), so this isolates the K-way
+    // fan-out coordination. If `default` blows up super-linearly while `single`
+    // stays ~linear, the cost is thread oversubscription, not the fan-out
+    // itself — and the lever is a pooled spawner, not the core.
+    let mut group = c.benchmark_group("fanout_spawner");
+    type MakeSpawner = Box<dyn Fn() -> SpawnFn>;
+    let spawners: Vec<(&str, MakeSpawner)> = vec![
+        ("default", Box::new(default_spawner)),
+        ("single", Box::new(single_threaded_spawner)),
+        ("pooled", Box::new(|| pooled_spawner(4))),
+    ];
+    for (name, make) in &spawners {
+        for k in [1usize, 2, 4, 8, 16] {
+            group.throughput(Throughput::Elements(1000));
+            group.bench_with_input(BenchmarkId::new(*name, k), &k, |b, &k| {
+                let mut opts = LoggerOptions::new().format(logform::passthrough().into_pipeline());
+                for _ in 0..k {
+                    opts = opts.transport(NoOpTransport);
+                }
+                let logger = Logger::new_with_spawner(Some(opts), make());
+                b.iter(|| {
+                    for _ in 0..1000 {
+                        logger.log(black_box(LogInfo::new("info", "benchmark message")));
+                    }
+                    logger.flush().unwrap();
+                });
+            });
+        }
+    }
     group.finish();
 
     // 2. Multi-threaded contention test

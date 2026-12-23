@@ -32,10 +32,10 @@ impl LabelFormat {
     }
 }
 
-impl Format for LabelFormat {
-    type Input = LogInfo;
+impl Format<LogInfo> for LabelFormat {
+    type Out = LogInfo;
 
-    fn transform(&self, mut info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
         if self.message {
             info.message = format!("[{}] {}", self.label, info.message);
         } else {

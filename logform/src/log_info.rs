@@ -1,8 +1,9 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::meta::{Meta, MetaKey};
 use serde_json::Value;
-use std::{collections::HashMap, fmt, str::FromStr};
+use std::{fmt, str::FromStr};
 
 #[cfg(feature = "serde")]
 use std::io::Result as IoResult;
@@ -13,12 +14,7 @@ use std::io::Result as IoResult;
 pub struct LogInfo {
     pub level: String,
     pub message: String,
-    pub meta: HashMap<String, Value>,
-    /// The terminal output string produced by a finalizer format.
-    /// Transports read this field (via Display) instead of `message`.
-    /// Set only by finalizers; transforms never touch it.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub formatted: Option<String>,
+    pub meta: Meta,
 }
 
 impl LogInfo {
@@ -26,12 +22,11 @@ impl LogInfo {
         Self {
             level: level.into(),
             message: message.into(),
-            meta: HashMap::new(),
-            formatted: None,
+            meta: Meta::new(),
         }
     }
 
-    pub fn from_parts<L, M>(level: L, message: M, meta: HashMap<String, Value>) -> Self
+    pub fn from_parts<L, M>(level: L, message: M, meta: impl Into<Meta>) -> Self
     where
         L: Into<String>,
         M: Into<String>,
@@ -39,22 +34,21 @@ impl LogInfo {
         Self {
             level: level.into(),
             message: message.into(),
-            meta,
-            formatted: None,
+            meta: meta.into(),
         }
     }
 
     pub fn with_meta<K, V>(mut self, key: K, value: V) -> Self
     where
-        K: Into<String>,
+        K: Into<MetaKey>,
         V: Into<Value>,
     {
-        self.meta.insert(key.into(), value.into());
+        self.meta.insert(key, value.into());
         self
     }
 
-    pub fn without_meta<K: Into<String>>(mut self, key: K) -> Self {
-        self.meta.remove(&key.into());
+    pub fn without_meta<K: AsRef<str>>(mut self, key: K) -> Self {
+        self.meta.remove(key.as_ref());
         self
     }
 
@@ -87,7 +81,7 @@ impl LogInfo {
                 .ok_or("Missing or invalid 'message' field")?
                 .to_string();
 
-            let mut meta = HashMap::new();
+            let mut meta = Meta::new();
             if let Some(meta_value) = map.get("meta") {
                 if let Value::Object(meta_map) = meta_value.clone() {
                     for (key, value) in meta_map {
@@ -100,7 +94,6 @@ impl LogInfo {
                 level,
                 message,
                 meta,
-                formatted: None,
             })
         } else {
             Err("Input value is not a JSON object".to_string())
@@ -108,11 +101,14 @@ impl LogInfo {
     }
 
     pub fn to_value(&self) -> Value {
-        serde_json::json!({
-            "level": self.level,
-            "message": self.message,
-            "meta": self.meta,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("level".to_string(), Value::String(self.level.clone()));
+        obj.insert("message".to_string(), Value::String(self.message.clone()));
+        obj.insert(
+            "meta".to_string(),
+            Value::Object(self.meta.to_json_object()),
+        );
+        Value::Object(obj)
     }
 
     /// Returns a flattened JSON representation where metadata fields are at the root level.
@@ -125,7 +121,7 @@ impl LogInfo {
 
         // Merge all metadata fields at root level
         for (key, value) in &self.meta {
-            flat.insert(key.clone(), value.clone());
+            flat.insert(key.to_string(), value.clone());
         }
 
         Value::Object(flat)
@@ -151,10 +147,8 @@ macro_rules! log_info {
 
 impl fmt::Display for LogInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(s) = &self.formatted {
-            return write!(f, "{}", s);
-        }
-        // No finalizer ran — emit level + message + meta so nothing is silently dropped
+        // The structured rendering: level + message + meta. A rendered terminal
+        // string lives on `FormattedEntry`, not here.
         if self.meta.is_empty() {
             write!(f, "{} {}", self.level, self.message)
         } else {
@@ -163,7 +157,7 @@ impl fmt::Display for LogInfo {
                 "{} {} {}",
                 self.level,
                 self.message,
-                serde_json::to_string(&self.meta).unwrap_or_default()
+                Value::Object(self.meta.to_json_object())
             )
         }
     }
@@ -197,7 +191,7 @@ impl FromStr for LogInfo {
             let meta_str = &rest[meta_start..];
 
             // Parse metadata (simple key: value parsing)
-            let mut meta = HashMap::new();
+            let mut meta = Meta::new();
             if let Some(meta_end) = meta_str.rfind('}') {
                 let meta_content = &meta_str[1..meta_end];
                 for pair in meta_content.split(',') {
@@ -219,15 +213,13 @@ impl FromStr for LogInfo {
                 level,
                 message,
                 meta,
-                formatted: None,
             })
         } else {
             // No metadata
             Ok(LogInfo {
                 level,
                 message: rest.to_string(),
-                meta: HashMap::new(),
-                formatted: None,
+                meta: Meta::new(),
             })
         }
     }
@@ -301,17 +293,6 @@ mod display_tests {
         let parsed: serde_json::Value = serde_json::from_str(json_part).unwrap();
         assert_eq!(parsed["retry"], json!(3));
         assert_eq!(parsed["host"], json!("example.com"));
-    }
-
-    #[test]
-    fn test_display_with_formatted() {
-        let log = LogInfo {
-            level: "info".to_string(),
-            message: "original".to_string(),
-            meta: Default::default(),
-            formatted: Some("custom output".to_string()),
-        };
-        assert_eq!(format!("{}", log), "custom output");
     }
 
     #[test]

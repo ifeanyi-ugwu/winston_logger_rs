@@ -1,7 +1,7 @@
 mod common;
 
 use common::MockTransport;
-use logform::LogInfo;
+use logform::{FinalizeExt, LogInfo};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use winston::Logger;
@@ -191,8 +191,8 @@ fn test_concurrent_query() {
     let transport = MockTransport::new();
     let logger = Arc::new(
         Logger::builder()
-            .format(logform::timestamp())
-            .transport(transport)
+            .format(logform::timestamp().into_pipeline())
+            .queryable_transport(transport)
             .build(),
     );
 
@@ -210,7 +210,7 @@ fn test_concurrent_query() {
             let logger = Arc::clone(&logger);
             thread::spawn(move || {
                 let query = winston::LogQuery::new();
-                logger.query(&query).unwrap()
+                common::query_blocking(&logger, &query).unwrap()
             })
         })
         .collect();

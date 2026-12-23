@@ -1,10 +1,14 @@
-pub mod batch_transport;
 mod log_query;
+pub mod proxy;
 pub mod query_dsl;
-pub mod threaded_transport;
+mod retry;
 mod transport;
-pub mod transport_adapters;
 
 pub use log_query::{LogQuery, Order};
-pub use logform::{Format, LogInfo};
-pub use transport::Transport;
+pub use logform::{Format, FormattedEntry, LogInfo, Meta};
+pub use proxy::{content_id, DrainReceipt, FanOutStats};
+pub use retry::Retry;
+pub use transport::{
+    DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, Medium, QuerySource, Queryable,
+    Transport, TransportEntry, TransportError, TransportResult,
+};

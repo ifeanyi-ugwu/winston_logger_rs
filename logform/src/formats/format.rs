@@ -1,12 +1,19 @@
-pub trait Format {
-    type Input;
+/// A transform from `In` to [`Out`](Format::Out). A step that keeps the type
+/// (`timestamp`, `label`) has `Out = In`; a step that renders changes it
+/// (`json` takes a `LogInfo` and yields a `FormattedEntry`). `None` drops the
+/// entry.
+pub trait Format<In> {
+    type Out;
 
-    fn transform(&self, input: Self::Input) -> Option<Self::Input>;
+    fn transform(&self, input: In) -> Option<Self::Out>;
 
+    /// Run `self`, then `next` on its output. The output type of `self` must be
+    /// the input type of `next`, so `timestamp().chain(json())` type-checks and
+    /// `json().chain(timestamp())` does not.
     fn chain<F>(self, next: F) -> ChainedFormat<Self, F>
     where
         Self: Sized,
-        F: Format<Input = Self::Input>,
+        F: Format<Self::Out>,
     {
         ChainedFormat { first: self, next }
     }
@@ -17,14 +24,14 @@ pub struct ChainedFormat<F1, F2> {
     next: F2,
 }
 
-impl<T, F1, F2> Format for ChainedFormat<F1, F2>
+impl<In, F1, F2> Format<In> for ChainedFormat<F1, F2>
 where
-    F1: Format<Input = T>,
-    F2: Format<Input = T>,
+    F1: Format<In>,
+    F2: Format<F1::Out>,
 {
-    type Input = T;
+    type Out = F2::Out;
 
-    fn transform(&self, input: T) -> Option<T> {
+    fn transform(&self, input: In) -> Option<F2::Out> {
         self.first
             .transform(input)
             .and_then(|res| self.next.transform(res))
@@ -37,29 +44,29 @@ mod tests {
 
     // Example format implementations
     struct UpperCase;
-    impl Format for UpperCase {
-        type Input = String;
+    impl Format<String> for UpperCase {
+        type Out = String;
 
-        fn transform(&self, input: String) -> Option<Self::Input> {
+        fn transform(&self, input: String) -> Option<String> {
             Some(input.to_uppercase())
         }
     }
 
     struct ReverseFormat;
-    impl Format for ReverseFormat {
-        type Input = String;
+    impl Format<String> for ReverseFormat {
+        type Out = String;
 
-        fn transform(&self, input: String) -> Option<Self::Input> {
+        fn transform(&self, input: String) -> Option<String> {
             Some(input.chars().rev().collect())
         }
     }
 
     #[derive(Clone)]
     struct AddSuffix(String);
-    impl Format for AddSuffix {
-        type Input = String;
+    impl Format<String> for AddSuffix {
+        type Out = String;
 
-        fn transform(&self, input: String) -> Option<Self::Input> {
+        fn transform(&self, input: String) -> Option<String> {
             Some(format!("{}{}", input, self.0))
         }
     }
@@ -75,5 +82,42 @@ mod tests {
         let result = format.transform("hello".to_string());
 
         assert_eq!(result, Some("OLLEH-end".to_string()));
+    }
+
+    struct Len;
+    impl Format<String> for Len {
+        type Out = usize;
+
+        fn transform(&self, input: String) -> Option<usize> {
+            Some(input.len())
+        }
+    }
+
+    struct Double;
+    impl Format<usize> for Double {
+        type Out = usize;
+
+        fn transform(&self, input: usize) -> Option<usize> {
+            Some(input * 2)
+        }
+    }
+
+    #[test]
+    fn chain_composes_across_a_type_change() {
+        let format = UpperCase.chain(Len).chain(Double);
+        assert_eq!(format.transform("abc".to_string()), Some(6));
+    }
+
+    #[test]
+    fn a_dropped_value_stops_the_chain() {
+        struct DropAll;
+        impl Format<String> for DropAll {
+            type Out = String;
+
+            fn transform(&self, _: String) -> Option<String> {
+                None
+            }
+        }
+        assert_eq!(DropAll.chain(Len).transform("x".to_string()), None);
     }
 }

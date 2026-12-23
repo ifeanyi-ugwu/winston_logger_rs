@@ -1,106 +1,77 @@
 # winston_transport
 
-A flexible, extensible logging transport library for Rust, designed to provide various transport implementations with support for batching, asynchronous threading, and adapter interoperability.
+![Crates.io](https://img.shields.io/crates/v/winston_transport)
+![docs.rs](https://img.shields.io/docsrs/winston_transport)
 
-## Overview
+The traits a [winston](../winston) log destination implements, plus the pieces that
+build on them: query types, a retry wrapper and the helpers that copy entries from
+one transport to another. It has no dependency on the logger or on a streams library.
 
-`winston_transport` offers a modular system for logging transports, enabling efficient and customizable log handling. It provides core abstractions and multiple transport implementations, including batch processing and threaded asynchronous logging. Additionally, it includes adapters to seamlessly convert between the `Transport` trait and standard Rust `Write` trait, facilitating integration with existing IO systems.
+## Install
 
-## Features
+```toml
+[dependencies]
+winston_transport = "0.8"
+```
 
-- Core `Transport` trait defining the logging interface.
-- `BatchedTransport` for efficient batch processing of log messages.
-- `ThreadedTransport` for non-blocking, asynchronous logging on background threads.
-- Adapters to convert between `Transport` and `Write` traits (both owned and borrowed).
-- Support for querying logs via `LogQuery`.
-- Configurable batching parameters such as batch size and flush timing.
+## Implement a transport
 
-## Usage
-
-### Creating a Custom Transport
-
-To create a custom transport, implement the `Transport` trait:
+A transport writes one entry at a time. The logger owns queueing and threading: it
+runs one worker per transport and calls `log`, then `flush` on request and `close` at
+teardown.
 
 ```rust
-use winston_transport::Transport;
-use logform::LogInfo;
+use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};
 
-struct MyTransport;
+struct Stderr;
 
-impl Transport for MyTransport {
-    fn log(&self, info: LogInfo) {
-        // Implement your logging logic here
-        println!("{}: {}", info.level, info.message);
+impl Transport for Stderr {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        eprintln!("{entry}");
+        Ok(())
     }
 }
 ```
 
-### Basic Transport Usage
+- `MEDIUM` is required. `Local` blocks the caller when the queue is full; `Remote`
+  drops the newest entry.
+- `log` takes a `FormattedEntry` by default. Implement `Transport<LogInfo>` for a
+  structured store that does not want a rendered line.
+- An `Err` from `log`, `flush` or `close` is reported and counted. The transport
+  keeps receiving entries.
+- There is no `start`. Open a connection on the first `log` and retry on the next.
+- Set `BATCHED = true` and override `log_batch` when the store has a bulk write.
 
-```rust
-use winston_transport::{Transport, threaded_transport::ThreadedTransport};
-use logform::LogInfo;
+## Capabilities
 
-fn main() {
-    let my_transport = MyTransport;
-    let threaded = ThreadedTransport::new(my_transport);
+| Trait | Adds |
+|---|---|
+| `Queryable` | `query_handle()`, a read handle the logger keeps after the transport moves into its worker |
+| `Ingestible` | `ingest_handle()`, a write handle for batches produced elsewhere |
 
-    threaded.log(LogInfo::new("INFO", "This is a log message"));
-    threaded.flush().expect("Failed to flush logs");
-}
-```
+Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
+`Queryable`, so a write-only transport cannot be registered as queryable.
 
-### Using BatchedTransport
+## Retry
 
-```rust
-use winston_transport::{batch_transport::{BatchedTransport, BatchConfig}, Transport};
-use logform::LogInfo;
-use std::time::Duration;
+`Retry::new(transport, limit)` re-runs a failed `log`, `flush` or `log_batch` with
+doubling delays until it succeeds or `limit` passes, then returns the last error.
+Retries sleep the transport's worker thread, so pair it with a `Remote` transport.
 
-fn main() {
-    let base_transport = MyTransport;
-    let config = BatchConfig {
-        max_batch_size: 50,
-        max_batch_time: Duration::from_millis(200),
-        flush_on_drop: true,
-    };
+## Copying between transports
 
-    let batched = BatchedTransport::with_config(base_transport, config);
+`proxy::pipe_to_ingest` drains a query source into an ingest handle in batches and
+returns a `DrainReceipt` on full success. `proxy::fan_out_to_ingests` broadcasts one
+source to several targets. `content_id` derives a stable key so an idempotent target
+can absorb a re-ship. The delivery model is at-least-once; see the
+[`proxy`](src/proxy.rs) module docs.
 
-    batched.log(LogInfo::new("INFO", "Batched log message"));
-    batched.flush().expect("Flush failed");
-}
-```
+## Streams
 
-### Using Transport Adapters
-
-Convert a `Transport` into a `Write`:
-
-```rust
-use winston_transport::transport_adapters::IntoTransportWriter;
-use std::io::Write;
-
-fn example<T: winston_transport::Transport + Sized>(transport: T) {
-    let mut writer = transport.into_writer();
-    writeln!(writer, "Log message via writer").unwrap();
-}
-```
-
-Convert a `Write` into a `Transport`:
-
-```rust
-use winston_transport::transport_adapters::IntoWriterTransport;
-use std::io::stdout;
-
-fn example() {
-    let stdout = stdout();
-    let transport = stdout.into_transport();
-    transport.log(logform::LogInfo::new("INFO", "Log via transport"));
-}
-```
+Adapters to WHATWG streams live in [`winston_streams`](../winston_streams).
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-}
-}
+MIT

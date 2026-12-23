@@ -1,0 +1,80 @@
+use logform::LogInfo;
+use std::io;
+use std::sync::{Arc, Mutex};
+use winston::{Logger, LoggerTransport, WriteSink};
+
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[test]
+fn direct_route_writes_before_log_returns() {
+    let out = Shared::default();
+    let logger = Logger::builder()
+        .transport(LoggerTransport::from_sink(WriteSink::new(out.clone())))
+        .build();
+
+    logger.log(LogInfo::new("info", "right away"));
+
+    assert!(out.text().contains("right away"), "{:?}", out.text());
+}
+
+#[test]
+fn direct_route_honours_level_and_counts_dispatches() {
+    let out = Shared::default();
+    let transport = LoggerTransport::from_sink(WriteSink::new(out.clone())).with_level("warn");
+    let logger = Logger::builder().build();
+    let handle = logger.add_transport(transport);
+
+    logger.log(LogInfo::new("info", "skipped"));
+    logger.log(LogInfo::new("error", "kept"));
+
+    assert_eq!(out.text().lines().count(), 1);
+    assert_eq!(logger.transport_stats(handle).unwrap().dispatched_total, 1);
+}
+
+#[test]
+fn direct_route_counts_failed_writes() {
+    struct Broken;
+    impl io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("closed pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let logger = Logger::builder().build();
+    let handle = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Broken)));
+
+    logger.log(LogInfo::new("info", "lost"));
+
+    assert_eq!(logger.transport_stats(handle).unwrap().failed_total, 1);
+}
+
+#[test]
+fn closing_the_logger_closes_a_direct_route_without_hanging() {
+    let out = Shared::default();
+    let logger = Logger::builder()
+        .transport(LoggerTransport::from_sink(WriteSink::new(out.clone())))
+        .build();
+    logger.log(LogInfo::new("info", "x"));
+    logger.close();
+    logger.log(LogInfo::new("info", "after"));
+    assert_eq!(out.text().lines().count(), 1);
+}

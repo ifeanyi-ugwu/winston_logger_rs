@@ -69,10 +69,10 @@ impl Padder {
     }
 }
 
-impl Format for Padder {
-    type Input = LogInfo;
+impl Format<LogInfo> for Padder {
+    type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         self.transform(info)
     }
 }
