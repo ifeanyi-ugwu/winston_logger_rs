@@ -9,10 +9,10 @@ not produce a composite score, and it does not measure disk durability, network
 transports or terminal speed. `winston/benches` keeps the winston-internal
 microbenchmarks.
 
-Built so far: the adapters, the probe, the workload and `logmark verify`. The
-timing, statistics, scenarios and reporting below are not. `logmark` with no
-arguments runs the older harness, whose results are not comparable across
-loggers.
+Built: `logmark verify`, and `logmark run` with the `file`, `file-mt` and `null`
+scenarios, delivered throughput, caller time, the statistics, the terminal report
+and the saved JSON. Latency, disabled calls, allocations, `compare`, `--against`,
+`report` and the remaining scenarios are not.
 
 ## Equal work
 
@@ -50,9 +50,10 @@ drop fails. It checks that:
 - decoded fields equal the source event, and debug calls write nothing;
 - the run made one write per record.
 
-Every timed file run gets the same content checks, outside the clock. The null
-target checks counts, after a 2,000-record content check through an in-memory
-probe. A failed check prints `FAILED: <reason>` in place of a result.
+`logmark run` verifies each logger before timing it, and one that fails is not
+timed. Every timed file run gets the same content checks, outside the clock. A
+`null` run checks the record count. A failed run prints `FAILED: <reason>` in
+place of a result.
 
 ## Metrics
 
@@ -82,8 +83,11 @@ happened during it (coordinated omission).
 - A difference is reported only if that interval excludes 1.0 and the median
   ratio differs by at least 5%.
 - winston runs twice under two labels as an A/A control. A larger gap between
-  them replaces the 5% threshold for that run.
+  them, in any scenario, replaces the 5% threshold for that run.
+- Fewer than 6 rounds have no 95% interval, and nothing is compared.
 - Results are grouped in tiers, not numbered ranks.
+- The report names any round that ran more than 20% from the typical speed
+  across loggers, and records the load average before the run.
 
 ## Scenarios
 
@@ -140,18 +144,18 @@ winston's author wrote the harness. Each row shows tier, delivered records/s,
 range, caller ns/record, writes/record, bytes/record and encoder. A winston
 summary always prints, losses first.
 
-- `results/<date>-<cpu>-<sha>.json` is committed and holds every round, under a
-  `schema` version and an environment block (CPU, core layout, OS, power source,
-  rustc, profile, git SHA, dirty flag, timer resolution, crate versions).
-- `RESULTS.md` is generated from one JSON file.
+- A run saves `results/<time>.json`, ignored by git. It holds every round, under
+  a `schema` version and an environment block (CPU, core layout, OS, power source,
+  rustc, debug flag, git SHA, dirty flag, timer resolution, crate versions).
+- `RESULTS.md` is generated from one published JSON file.
 - `report --publish` refuses a dirty tree, a quick run, a debug build, or any
   failed or missing cell.
 
 ## CLI and layout
 
 ```
-logmark run [--quick] [--only a,b] [--scenario s,..] [--rounds N] [--seed N]
-            [--save FILE] [--against BIN]
+logmark run [--quick] [--only a,b] [--scenario s,..] [--rounds N] [--records N]
+            [--seed N] [--save FILE] [--against BIN]
 logmark verify
 logmark compare OLD NEW
 logmark report FILE [--publish]
@@ -163,13 +167,14 @@ interleaves an older logmark binary with the current one, so drift hits both.
 
 ```
 src/
-  main.rs  runner.rs  child.rs  workload.rs  probe.rs
-  verify.rs  stats.rs  report.rs  schema.rs  env.rs
-  adapters/{mod,log_facade,slog,tracing,winston}.rs
+  main.rs  runner.rs  cell.rs  workload.rs  probe.rs
+  verify.rs  stats.rs  report.rs  schema.rs  env_info.rs
+  adapters/{mod,log_facade,slog_drains,tracing_fmt,winston_logger}.rs
 ```
 
-The child writes its result to a file, never to stdout. jemalloc and `slog-term`
-are removed. CI runs `verify` only.
+The child writes its result to a file, never to stdout. Loggers allocate through
+the system allocator. CI runs `verify` and a short `run` that checks the pipeline,
+not the numbers.
 
 ## Stages
 

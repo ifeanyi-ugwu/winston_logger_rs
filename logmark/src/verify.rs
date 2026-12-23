@@ -48,26 +48,41 @@ fn verify_all(args: &[String]) -> i32 {
         return 2;
     }
 
-    let exe = env::current_exe().expect("path of the running binary");
     let mut failed = false;
     for name in names {
-        for producers in PRODUCERS {
-            // A process per cell, because most loggers install a global.
-            let output = Command::new(&exe)
-                .args([CELL_COMMAND, name, &producers.to_string()])
-                .output()
-                .expect("spawn a verification process");
-            let report = String::from_utf8_lossy(&output.stderr);
-            let report = report.trim();
-            if output.status.success() {
-                println!("ok      {name:<17} {producers} producer(s)  {report}");
-            } else {
-                failed = true;
-                println!("FAILED  {name:<17} {producers} producer(s)  {report}");
+        for (producers, result) in verify_logger(name) {
+            match result {
+                Ok(summary) => println!("ok      {name:<17} {producers} producer(s)  {summary}"),
+                Err(reason) => {
+                    failed = true;
+                    println!("FAILED  {name:<17} {producers} producer(s)  {reason}");
+                }
             }
         }
     }
     i32::from(failed)
+}
+
+/// Verifies `name` with each producer count, a process each because most
+/// loggers install a global.
+pub fn verify_logger(name: &str) -> Vec<(u64, Result<String, String>)> {
+    let exe = env::current_exe().expect("path of the running binary");
+    PRODUCERS
+        .into_iter()
+        .map(|producers| {
+            let output = Command::new(&exe)
+                .args([CELL_COMMAND, name, &producers.to_string()])
+                .output()
+                .expect("spawn a verification process");
+            let report = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let result = if output.status.success() {
+                Ok(report)
+            } else {
+                Err(report)
+            };
+            (producers, result)
+        })
+        .collect()
 }
 
 // Reports on stderr, so nothing a logger might print on stdout is mistaken for
@@ -103,7 +118,7 @@ fn cell_command(args: &[String]) -> i32 {
 
 fn cell<A: Adapter>(path: &Path, producers: u64) -> Result<String, String> {
     let pool = Pool::new();
-    let probe = ProbeWriter::create(path, Some(STALL)).map_err(|e| e.to_string())?;
+    let probe = ProbeWriter::file(path, Some(STALL)).map_err(|e| e.to_string())?;
     let logger = A::install(Setup {
         output: probe.clone(),
         queue_capacity: QUEUE_CAPACITY,
@@ -155,7 +170,7 @@ fn cell<A: Adapter>(path: &Path, producers: u64) -> Result<String, String> {
 
 /// `path` holds one JSON line for each of the first `records` events of `pool`,
 /// in any order, and nothing else.
-fn check(path: &Path, pool: &Pool, records: u64) -> Result<(), String> {
+pub fn check(path: &Path, pool: &Pool, records: u64) -> Result<(), String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut seen = vec![false; records as usize];
     let mut lines = 0_u64;
