@@ -90,7 +90,8 @@ fn benchmark_logging(c: &mut Criterion) {
     // stays ~linear, the cost is thread oversubscription, not the fan-out
     // itself — and the lever is a pooled spawner, not the core.
     let mut group = c.benchmark_group("fanout_spawner");
-    let spawners: Vec<(&str, Box<dyn Fn() -> SpawnFn>)> = vec![
+    type MakeSpawner = Box<dyn Fn() -> SpawnFn>;
+    let spawners: Vec<(&str, MakeSpawner)> = vec![
         ("default", Box::new(default_spawner)),
         ("single", Box::new(single_threaded_spawner)),
         ("pooled", Box::new(|| pooled_spawner(4))),

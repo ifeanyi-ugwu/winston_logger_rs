@@ -631,6 +631,10 @@ async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mong
     Ok(())
 }
 
+/// The spawner type [`tokio_spawner`] returns, accepted by `Logger::new_with_spawner`.
+pub type TokioSpawner =
+    Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
+
 /// Returns a `SpawnFn` that schedules tasks onto the *current* tokio runtime.
 ///
 /// Construct your `Logger` with this when registering a `MongoDBTransport`:
@@ -641,8 +645,7 @@ async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mong
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
-pub fn tokio_spawner(
-) -> Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync> {
+pub fn tokio_spawner() -> TokioSpawner {
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |fut| {
         handle.spawn(fut);
@@ -767,7 +770,7 @@ mod tests {
         let (_locked, writer) = stream.get_writer().expect("get_writer");
         for i in 0..3 {
             writer
-                .write(fe("info", &format!("query_streams_results {i}")))
+                .write(fe("info", format!("query_streams_results {i}")))
                 .await
                 .expect("write");
         }

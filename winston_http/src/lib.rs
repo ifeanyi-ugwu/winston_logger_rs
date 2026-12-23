@@ -118,7 +118,7 @@ impl Transport for HttpTransport {
             if batch_size > 1 {
                 self.buffer.push(info);
                 if self.buffer.len() >= batch_size {
-                    let to_send: Vec<LogInfo> = self.buffer.drain(..).collect();
+                    let to_send: Vec<LogInfo> = std::mem::take(&mut self.buffer);
                     self.send_logs(&to_send).await?;
                 }
                 return Ok(());
@@ -130,7 +130,7 @@ impl Transport for HttpTransport {
 
     async fn flush(&mut self) -> TransportResult<()> {
         if !self.buffer.is_empty() {
-            let to_send: Vec<LogInfo> = self.buffer.drain(..).collect();
+            let to_send: Vec<LogInfo> = std::mem::take(&mut self.buffer);
             self.send_logs(&to_send).await?;
         }
         Ok(())
@@ -246,6 +246,10 @@ impl HttpTransportBuilder {
     }
 }
 
+/// The spawner type [`tokio_spawner`] returns, accepted by `Logger::new_with_spawner`.
+pub type TokioSpawner =
+    Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
+
 /// Returns a `SpawnFn` that schedules tasks onto the *current* tokio runtime.
 ///
 /// Construct your `Logger` with this when registering an `HttpTransport`:
@@ -256,8 +260,7 @@ impl HttpTransportBuilder {
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
-pub fn tokio_spawner(
-) -> Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync> {
+pub fn tokio_spawner() -> TokioSpawner {
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |fut| {
         handle.spawn(fut);

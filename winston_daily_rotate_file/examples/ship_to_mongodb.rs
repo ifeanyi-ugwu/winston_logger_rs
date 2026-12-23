@@ -66,7 +66,7 @@ async fn main() {
     // line — that's what makes the rotated files round-trip through
     // `FileSource` when they're shipped.
     for i in 0..20 {
-        logger.log(LogInfo::new("info", &format!("event {i}")));
+        logger.log(LogInfo::new("info", format!("event {i}")));
     }
     logger.flush().expect("flush");
 

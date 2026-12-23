@@ -180,15 +180,10 @@ impl std::fmt::Debug for LoggerOptions {
 /// a sliding window of the most recent N entries. Pick this when freshness
 /// matters more than completeness *and* the most recent entries are the
 /// useful ones (metrics, dashboards, last-known-state telemetry).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OverflowPolicy {
+    #[default]
     Block,
     DropNewest,
     DropOldest,
-}
-
-impl Default for OverflowPolicy {
-    fn default() -> Self {
-        OverflowPolicy::Block
-    }
 }

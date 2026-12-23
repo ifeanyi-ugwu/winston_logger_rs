@@ -87,7 +87,7 @@ impl TransportStatsInner {
         }
         let op = op.as_str();
         // First failure, then every 1000th, so a dead sink does not flood stderr.
-        if n == 1 || n % 1000 == 0 {
+        if n == 1 || n.is_multiple_of(1000) {
             eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
         }
     }

@@ -97,7 +97,10 @@ mod tests {
         let log_info = LogInfo::new("error", "Test message");
         let transformed = cli_format.finalize(&log_info).unwrap();
 
-        assert_eq!(transformed, format!("\x1b[31merror\x1b[0m: Test message"));
+        assert_eq!(
+            transformed,
+            "\x1b[31merror\x1b[0m: Test message".to_string()
+        );
     }
 
     #[test]
@@ -127,14 +130,14 @@ mod tests {
         let transformed = cli_format.finalize(&log_info).unwrap();
         assert_eq!(
             transformed,
-            format!("\x1b[1;31merror\x1b[0m:\x1b[1;31m*Test message\x1b[0m")
+            "\x1b[1;31merror\x1b[0m:\x1b[1;31m*Test message\x1b[0m".to_string()
         );
 
         let log_info = LogInfo::new("info", "Another test message");
         let transformed = cli_format.finalize(&log_info).unwrap();
         assert_eq!(
             transformed,
-            format!("\x1b[34minfo\x1b[0m:\x1b[34m**Another test message\x1b[0m")
+            "\x1b[34minfo\x1b[0m:\x1b[34m**Another test message\x1b[0m".to_string()
         );
     }
 }

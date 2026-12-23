@@ -202,19 +202,16 @@ impl FileRotateHandle {
                 Ok(f) => f,
                 Err(open_err) => {
                     if let Err(rollback_err) = std::fs::rename(&renamed, &self.path) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!(
-                                "rotate_and_drain: reopen of {} failed ({open_err}) and \
+                        return Err(std::io::Error::other(format!(
+                            "rotate_and_drain: reopen of {} failed ({open_err}) and \
                                  rollback rename {} -> {} also failed ({rollback_err}); \
                                  the live writer is now appending to {}, which is no longer \
                                  at the configured path",
-                                self.path.display(),
-                                renamed.display(),
-                                self.path.display(),
-                                renamed.display(),
-                            ),
-                        ));
+                            self.path.display(),
+                            renamed.display(),
+                            self.path.display(),
+                            renamed.display(),
+                        )));
                     }
                     return Err(open_err);
                 }
@@ -259,10 +256,10 @@ impl FileRotateHandle {
             if !p.is_file() {
                 continue;
             }
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.starts_with(&prefix) {
-                    out.push(p);
-                }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && name.starts_with(&prefix)
+            {
+                out.push(p);
             }
         }
         Ok(out)

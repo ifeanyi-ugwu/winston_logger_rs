@@ -51,6 +51,9 @@ where
 const MAX_BATCH: usize = 64;
 
 /// Message from the offer path to a queue's worker.
+// An entry is the common message and moves through the mailbox by value; boxing
+// it would allocate on every log call to shrink the rare barrier variants.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SlotMessage {
     /// A fully-rendered entry.
     Entry(FormattedEntry),

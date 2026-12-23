@@ -905,8 +905,10 @@ mod tests {
 
     /// A sink that captures the whole `FormattedEntry` (info + rendered), so a
     /// test can assert on `rendered`, which `TestTransport` discards.
+    type Captured = (LogInfo, Option<String>);
+
     struct CapturingSink {
-        entries: Arc<Mutex<Vec<(LogInfo, Option<String>)>>>,
+        entries: Arc<Mutex<Vec<Captured>>>,
     }
     impl Transport for CapturingSink {
         const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;

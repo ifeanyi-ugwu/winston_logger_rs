@@ -34,10 +34,8 @@ pub fn init(logger: Logger) {
 /// something closes it. Bind the guard in `main` and let it drop on return:
 ///
 /// ```rust
-/// fn main() {
-///     let _guard = winston::init_guarded(winston::Logger::new(None));
-///     // ...
-/// }
+/// let _guard = winston::init_guarded(winston::Logger::new(None));
+/// // ... runs until the guard drops at the end of `main`.
 /// ```
 ///
 /// The guard does not run on `std::process::exit` or an abort, so call

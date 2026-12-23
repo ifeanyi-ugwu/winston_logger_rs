@@ -135,7 +135,7 @@ impl<T> MailboxSender<T> {
         let mut q = self.inner.queue.lock();
         let mut evicted = None;
         if q.len() >= self.inner.capacity {
-            match q.iter().position(|m| droppable(m)) {
+            match q.iter().position(droppable) {
                 Some(idx) => evicted = q.remove(idx),
                 None => return ForcePush::Rejected(msg),
             }
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn try_push_succeeds_until_full() {
-        let (mut tx, _rx) = channel::<u32>(2);
+        let (tx, _rx) = channel::<u32>(2);
         assert!(tx.try_push(1).is_ok());
         assert!(tx.try_push(2).is_ok());
         assert!(matches!(tx.try_push(3), Err(TryPushError::Full(3))));
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn force_push_evicts_oldest() {
-        let (mut tx, mut rx) = channel::<u32>(2);
+        let (tx, mut rx) = channel::<u32>(2);
         tx.try_push(1).unwrap();
         tx.try_push(2).unwrap();
         assert_eq!(
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn force_push_when_not_full_drops_nothing() {
-        let (mut tx, _rx) = channel::<u32>(4);
+        let (tx, _rx) = channel::<u32>(4);
         assert_eq!(
             tx.force_push_dropping_oldest(1, |_| true),
             ForcePush::Pushed
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn receiver_returns_none_after_sender_dropped() {
-        let (mut tx, mut rx) = channel::<u32>(2);
+        let (tx, mut rx) = channel::<u32>(2);
         tx.try_push(7).unwrap();
         drop(tx);
         block_on(async {
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn push_blocking_waits_for_room_then_pushes() {
-        let (mut tx, mut rx) = channel::<u32>(1);
+        let (tx, mut rx) = channel::<u32>(1);
         tx.try_push(1).unwrap();
 
         // Producer thread parks in push_blocking; main thread pops, which
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn push_blocking_returns_err_when_receiver_dropped_while_waiting() {
-        let (mut tx, rx) = channel::<u32>(1);
+        let (tx, rx) = channel::<u32>(1);
         tx.try_push(1).unwrap();
 
         let producer = std::thread::spawn(move || tx.push_blocking(2));
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn try_push_returns_closed_after_receiver_dropped() {
-        let (mut tx, rx) = channel::<u32>(2);
+        let (tx, rx) = channel::<u32>(2);
         drop(rx);
         assert!(matches!(tx.try_push(1), Err(TryPushError::Closed(1))));
     }

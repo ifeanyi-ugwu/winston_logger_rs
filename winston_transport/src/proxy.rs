@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn pipe_to_ingest_drains_and_batches() {
         let entries: Vec<LogInfo> = (0..7)
-            .map(|i| LogInfo::new("info", &format!("entry {i}")))
+            .map(|i| LogInfo::new("info", format!("entry {i}")))
             .collect();
         let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn fan_out_to_ingests_broadcasts_to_all_targets() {
         let entries: Vec<LogInfo> = (0..5)
-            .map(|i| LogInfo::new("info", &format!("e{i}")))
+            .map(|i| LogInfo::new("info", format!("e{i}")))
             .collect();
         let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn fan_out_isolates_target_failures() {
         let entries: Vec<LogInfo> = (0..4)
-            .map(|i| LogInfo::new("info", &format!("e{i}")))
+            .map(|i| LogInfo::new("info", format!("e{i}")))
             .collect();
         let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
@@ -600,7 +600,7 @@ mod tests {
     fn four_entries() -> Box<dyn DynQuerySource> {
         Box::new(VecSource(
             (0..4)
-                .map(|i| LogInfo::new("info", &format!("e{i}")))
+                .map(|i| LogInfo::new("info", format!("e{i}")))
                 .collect::<Vec<_>>()
                 .into_iter(),
         ))
