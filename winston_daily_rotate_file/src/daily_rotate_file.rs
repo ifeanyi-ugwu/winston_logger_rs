@@ -606,7 +606,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
-    use winston_transport::TransportSink;
+    use winston_streams::TransportSink;
 
     fn fe(level: &str, msg: impl Into<String>) -> FormattedEntry {
         FormattedEntry::new(LogInfo::new(level, msg), None)
@@ -815,7 +815,7 @@ mod tests {
     /// the entries land in the active file. (`X → DailyRotate` proxy target.)
     #[test]
     fn ingest_handle_appends_to_active_file() {
-        use winston_transport::Transport as _;
+        use winston_transport::Ingestible as _;
 
         let temp_dir = setup_temp_dir();
         let log_path = temp_dir.path().join("ingest.log");

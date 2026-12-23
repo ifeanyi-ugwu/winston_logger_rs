@@ -16,10 +16,8 @@
 
 use std::{
     fs::File,
-    future::Future,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    pin::Pin,
 };
 
 use flate2::read::GzDecoder;
@@ -30,9 +28,7 @@ use crate::DailyRotateRotationHandle;
 
 /// One pass: list rotated files, drain each into `target`, delete on success.
 ///
-/// `spawn_fn` is the task spawner used to drive each file's `ReadableStream`
-/// (same shape as the one you pass to a Logger). `batch_size` controls the
-/// per-`ingest` call size.
+/// `batch_size` controls the per-`ingest` call size.
 ///
 /// On a per-file failure, the file is left in place — no delete. The function
 /// continues with the remaining files. Counts of successes and failures are
@@ -51,10 +47,9 @@ use crate::DailyRotateRotationHandle;
 /// use std::time::Duration;
 /// use winston_daily_rotate_file::archive::ship_rotated_files;
 ///
-/// // `rotation`: DailyRotateRotationHandle, `target`: &dyn DynIngestHandle,
-/// // `spawn_fn`: your task spawner (e.g. winston::default_spawner()).
+/// // `rotation`: DailyRotateRotationHandle, `target`: &dyn DynIngestHandle.
 /// loop {
-///     match ship_rotated_files(&rotation, target, 100, spawn_fn.clone()).await {
+///     match ship_rotated_files(&rotation, target, 100).await {
 ///         Ok(stats) => {
 ///             if stats.ship_failures > 0 || stats.delete_failures > 0 {
 ///                 eprintln!(
@@ -72,20 +67,16 @@ use crate::DailyRotateRotationHandle;
 ///     // ...or std::thread::sleep, or whatever timer your runtime uses.
 /// }
 /// ```
-pub async fn ship_rotated_files<F>(
+pub async fn ship_rotated_files(
     rotation: &DailyRotateRotationHandle,
     target: &dyn DynIngestHandle,
     batch_size: usize,
-    spawn_fn: F,
-) -> std::io::Result<ShipStats>
-where
-    F: Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync + Clone + 'static,
-{
+) -> std::io::Result<ShipStats> {
     let files = rotation.list_rotated_files()?;
     let mut stats = ShipStats::default();
 
     for path in files {
-        match ship_one(&path, target, batch_size, spawn_fn.clone()).await {
+        match ship_one(&path, target, batch_size).await {
             Ok(n) => {
                 stats.entries_shipped += n;
                 match std::fs::remove_file(&path) {
@@ -109,15 +100,11 @@ where
     Ok(stats)
 }
 
-async fn ship_one<F>(
+async fn ship_one(
     path: &Path,
     target: &dyn DynIngestHandle,
     batch_size: usize,
-    spawn_fn: F,
-) -> Result<usize, ShipError>
-where
-    F: Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync + 'static,
-{
+) -> Result<usize, ShipError> {
     // `zipped_archive` rotated files arrive here as `.gz` — decompress on the
     // fly so they ship (and then get deleted) just like plain files. Anything
     // else is read as a plain JSON-lines file.
@@ -130,7 +117,7 @@ where
     };
     let source: Box<dyn DynQuerySource> =
         Box::new(FileSource::from_reader(reader, LogQuery::new()));
-    let receipt = pipe_to_ingest(source, target, batch_size, move |fut| spawn_fn(fut))
+    let receipt = pipe_to_ingest(source, target, batch_size)
         .await
         .map_err(|e| ShipError::Pipe(e.to_string()))?;
     Ok(receipt.entries_shipped())
@@ -181,11 +168,13 @@ pub fn list_rotated_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{json, timestamp, FinalizeExt, Format, FormattedEntry, LogInfo};
+    use logform::{json, timestamp, FinalizeExt, FormattedEntry, LogInfo};
     use std::sync::{Arc, Mutex};
+    use std::{future::Future, pin::Pin};
     use tempfile::TempDir;
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
-    use winston_transport::{DynIngestHandle, TransportResult, TransportSink};
+    use winston_streams::TransportSink;
+    use winston_transport::{DynIngestHandle, TransportResult};
 
     use crate::DailyRotateFile;
 
@@ -211,10 +200,6 @@ mod tests {
             .finalize(json())
             .apply(LogInfo::new(level, msg))
             .unwrap()
-    }
-
-    fn thread_spawner(fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
-        std::thread::spawn(move || futures::executor::block_on(fut));
     }
 
     /// Drives the transport through a real WritableStream, runs the closure
@@ -280,10 +265,7 @@ mod tests {
         let target = CaptureIngest(Arc::clone(&captured));
 
         let stats = futures::executor::block_on(ship_rotated_files(
-            &rotation,
-            &target,
-            /*batch_size*/ 10,
-            thread_spawner,
+            &rotation, &target, /*batch_size*/ 10,
         ))
         .expect("ship_rotated_files");
 
@@ -355,9 +337,8 @@ mod tests {
 
         let captured = Arc::new(Mutex::new(Vec::<LogInfo>::new()));
         let target = CaptureIngest(Arc::clone(&captured));
-        let stats =
-            futures::executor::block_on(ship_rotated_files(&rotation, &target, 10, thread_spawner))
-                .expect("ship_rotated_files");
+        let stats = futures::executor::block_on(ship_rotated_files(&rotation, &target, 10))
+            .expect("ship_rotated_files");
 
         assert_eq!(stats.ship_failures, 0, "no ship failures expected");
         assert!(
@@ -395,7 +376,7 @@ mod tests {
     #[test]
     fn ship_dailyrotate_into_real_file_transport_end_to_end() {
         use winston_file::FileTransport;
-        use winston_transport::{Ingestible as _, Transport as _};
+        use winston_transport::Ingestible as _;
 
         let temp_dir = TempDir::new().expect("temp dir");
         let src_path = temp_dir.path().join("src.log");
@@ -432,7 +413,6 @@ mod tests {
             &rotation,
             &*dst_ingest,
             /*batch_size*/ 16,
-            thread_spawner,
         ))
         .expect("ship pass 1");
         assert_eq!(stats.ship_failures, 0);
@@ -479,13 +459,8 @@ mod tests {
         );
 
         // Pass 2: nothing left to ship.
-        let stats2 = futures::executor::block_on(ship_rotated_files(
-            &rotation,
-            &*dst_ingest,
-            16,
-            thread_spawner,
-        ))
-        .expect("ship pass 2");
+        let stats2 = futures::executor::block_on(ship_rotated_files(&rotation, &*dst_ingest, 16))
+            .expect("ship pass 2");
         assert_eq!(stats2.files_shipped, 0);
         assert_eq!(stats2.entries_shipped, 0);
     }

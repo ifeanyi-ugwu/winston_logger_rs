@@ -17,8 +17,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use whatwg_streams::{CountQueuingStrategy, ReadableStream};
-use winston_transport::{BoxedQuerySource, DynQueryHandle, LogQuery, Transport, TransportError};
+use winston_transport::{DynQueryHandle, LogQuery, Transport, TransportError};
 
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -98,8 +97,7 @@ pub(crate) struct Core {
 
     is_closed: AtomicBool,
 
-    /// Held so `query` can spawn the per-call `ReadableStream` it drains. Same
-    /// spawner the per-transport workers run on.
+    /// Spawner the per-transport workers run on, kept for routes added later.
     spawn_fn: pipeline::SpawnFn,
 
     /// Per-transport counters, shared with each route (same `Arc`).
@@ -253,19 +251,11 @@ impl Core {
         if let Some(entries) = handle.query_sync(options) {
             return Ok(entries);
         }
-        // Slow path: real I/O sources (file, network) use ReadableStream.
-        let Some(source) = handle.query(options) else {
+        let Some(mut source) = handle.query(options) else {
             return Ok(Vec::new());
         };
-        let spawn_for_stream = Arc::clone(&self.spawn_fn);
-        let stream = ReadableStream::builder(BoxedQuerySource(source))
-            .strategy(CountQueuingStrategy::new(64))
-            .spawn(move |fut| spawn_for_stream(fut));
-        let (_locked, reader) = stream
-            .get_reader()
-            .map_err(|_| TransportError::from("failed to acquire a reader"))?;
         let mut entries = Vec::new();
-        while let Some(entry) = reader.read().await? {
+        while let Some(entry) = source.next_dyn().await? {
             entries.push(entry);
         }
         Ok(entries)

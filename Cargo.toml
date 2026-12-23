@@ -12,6 +12,7 @@ members = [
     "winston_file",
     "winston_http",
     "winston_mongodb",
+    "winston_streams",
     "winston_tracing",
     "winston_transport",
 ]
@@ -19,6 +20,7 @@ members = [
 [workspace.dependencies]
 logform = { path = "logform", version = "0.8.0-dev" }
 winston = { path = "winston", version = "0.8.3-dev" }
+winston_streams = { path = "winston_streams", version = "0.1.0-dev" }
 winston_transport = { path = "winston_transport", version = "0.7.2-dev" }
 whatwg_streams = { version = "0.1.0-alpha.11", features = ["send"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }

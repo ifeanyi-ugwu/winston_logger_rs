@@ -667,7 +667,7 @@ mod tests {
         testcontainers::{runners::AsyncRunner, ContainerAsync},
     };
     use whatwg_streams::{CountQueuingStrategy, ReadableStream, WritableStream};
-    use winston_transport::{BoxedQuerySource, TransportSink};
+    use winston_streams::{BoxedQuerySource, TransportSink};
 
     fn fe(level: &str, msg: impl Into<String>) -> FormattedEntry {
         FormattedEntry::new(LogInfo::new(level, msg), None)
@@ -926,11 +926,9 @@ mod tests {
             }
         }
         let capture = CaptureIngest(Arc::clone(&drained));
-        let receipt = winston_transport::proxy::pipe_to_ingest(source, &capture, 8, |fut| {
-            tokio::spawn(fut);
-        })
-        .await
-        .expect("pipe_to_ingest");
+        let receipt = winston_transport::proxy::pipe_to_ingest(source, &capture, 8)
+            .await
+            .expect("pipe_to_ingest");
         assert_eq!(receipt.entries_shipped(), 3);
         assert_eq!(drained.lock().unwrap().len(), 3);
 

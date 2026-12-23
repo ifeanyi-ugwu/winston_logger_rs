@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 to 5 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Proposed. Migration steps 1 to 6 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
@@ -198,15 +198,21 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 
 ### Streams
 
-The core has no streams dependency. A `winston_streams` crate provides:
+No crate except `winston_streams` depends on `whatwg_streams` at run time. Crates that
+test through a `WritableStream` use it as a dev-dependency. `winston_streams` provides:
 
-- `Transport` to `WritableStream`, and `WritableSink` to `Transport`
-- `LogReader` to `ReadableStream`
-- `Format` to `TransformStream`
+- `TransportSink`: drives a `Transport` through a `WritableStream`.
+- `BoxedQuerySource` and `readable`: expose a query source as a `ReadableStream`.
 
-Proxying is built on it with `pipe_through` and `pipe_to`. `pipe_to` returns `()` while
-`DrainReceipt` needs a count, so the bridge wraps the destination in a counting sink.
-No streams-backed `Sink` is built in this workspace.
+The inverse adapters (`WritableSink` to `Transport`) and `Format` to `TransformStream`
+are not built, because nothing in the workspace needs them.
+
+`Logger::query` pulls each source directly. The proxy drains (`pipe_to_ingest`,
+`fan_out_to_ingests`, `ship_rotated_files`) are plain async loops that read one entry,
+batch and ingest, so they take no spawner. They no longer read ahead of the target. The
+receipt types (`DrainReceipt`, `FanOutStats`) and `content_id` stay in `winston_transport`.
+`FileRotateHandle::rotate_and_drain` returns a `FileDrain` holding a query source, and
+`winston_streams::readable` turns it into a stream.
 
 ## Consequences
 

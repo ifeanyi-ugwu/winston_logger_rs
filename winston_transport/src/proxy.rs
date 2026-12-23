@@ -31,7 +31,7 @@
 //! |---|---|---|
 //! | `DailyRotateFile` | rotated files via `rotation_handle().list_rotated_files()` | ✅ rotated files have predictable names; re-discovered every pass |
 //! | `MongoDBTransport` | `query_handle().query_consuming(opts)` → `(source, token)` | ✅ docs stay in the collection until `token.delete_consumed(receipt)` |
-//! | `FileTransport` | `rotate_handle().rotate_and_drain(spawn)` → `FileDrain` | ⚠️ a crash after the rename orphans the `*.drain-*` file — recover with `rotate_handle().list_pending_drains()` at startup |
+//! | `FileTransport` | `rotate_handle().rotate_and_drain()` → `FileDrain` | ⚠️ a crash after the rename orphans the `*.drain-*` file — recover with `rotate_handle().list_pending_drains()` at startup |
 //! | `HttpTransport`, stdout/stderr | — | n/a (no local store to read from) |
 //!
 //! **Targets** (the write side):
@@ -91,15 +91,12 @@
 //!    upserts no-op the docs that made it, insert the rest ⇒ converges. No
 //!    loss, no net duplicates — given rules 2 and 3 above.
 
-use std::{future::Future, pin::Pin};
-
 use futures::future::join_all;
 use logform::LogInfo;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use whatwg_streams::{CountQueuingStrategy, ReadableStream};
 
-use crate::{BoxedQuerySource, DynIngestHandle, DynQuerySource, TransportError, TransportResult};
+use crate::{DynIngestHandle, DynQuerySource, TransportResult};
 
 /// A stable content-derived identifier for a log entry — the dedup key that
 /// turns at-least-once delivery into effectively exactly-once *for an
@@ -175,6 +172,12 @@ pub struct DrainReceipt {
 }
 
 impl DrainReceipt {
+    /// Records a completed drain. Called by drain functions after the target
+    /// acknowledged every entry; do not construct one to bypass that check.
+    pub fn new(entries_shipped: usize) -> Self {
+        Self { entries_shipped }
+    }
+
     /// How many entries the drain shipped.
     pub fn entries_shipped(&self) -> usize {
         self.entries_shipped
@@ -182,11 +185,6 @@ impl DrainReceipt {
 }
 
 /// Drain `source` into `target` in batches of `batch_size`.
-///
-/// `spawn_fn` is the same kind of spawner you hand to a Logger: it must accept
-/// a `Pin<Box<dyn Future<Output = ()> + Send + 'static>>` and arrange for it
-/// to run to completion. The returned `WritableStream` task drives the
-/// underlying source's `pull`.
 ///
 /// Returns a [`DrainReceipt`] on full success — pass it to a source-side
 /// commit op (e.g. `MongoDBConsumeToken::delete_consumed`) to authorize
@@ -210,34 +208,21 @@ impl DrainReceipt {
 ///     source,
 ///     target,
 ///     /*batch_size*/ 100,
-///     |fut| { std::thread::spawn(move || futures::executor::block_on(fut)); },
 /// ).await.expect("ship failed");
 /// println!("shipped {} entries", receipt.entries_shipped());
 /// // ...now `token.delete_consumed(receipt)` is allowed.
 /// # }
 /// ```
-pub async fn pipe_to_ingest<F, R>(
-    source: Box<dyn DynQuerySource>,
+pub async fn pipe_to_ingest(
+    mut source: Box<dyn DynQuerySource>,
     target: &dyn DynIngestHandle,
     batch_size: usize,
-    spawn_fn: F,
-) -> TransportResult<DrainReceipt>
-where
-    F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,
-{
-    let stream = ReadableStream::builder(BoxedQuerySource(source))
-        .strategy(CountQueuingStrategy::new(64))
-        .spawn(spawn_fn);
-
-    let (_locked, reader) = stream
-        .get_reader()
-        .map_err(|_| TransportError::from("pipe_to_ingest: failed to acquire reader"))?;
-
+) -> TransportResult<DrainReceipt> {
     let cap = batch_size.max(1);
     let mut total = 0usize;
     let mut batch: Vec<LogInfo> = Vec::with_capacity(cap);
 
-    while let Some(entry) = reader.read().await? {
+    while let Some(entry) = source.next_dyn().await? {
         batch.push(entry);
         if batch.len() >= cap {
             let n = batch.len();
@@ -281,33 +266,20 @@ where
 ///     source,
 ///     &[&*http_ingest, &*mongo_ingest, &*archive_file_ingest],
 ///     /*batch_size*/ 100,
-///     |fut| { std::thread::spawn(move || futures::executor::block_on(fut)); },
 /// ).await?;
 /// // Only delete the source if every target took the full payload.
 /// if stats.per_target_failed.iter().all(|f| *f == 0) {
 ///     std::fs::remove_file(path)?;
 /// }
 /// ```
-pub async fn fan_out_to_ingests<F, R>(
-    source: Box<dyn DynQuerySource>,
+pub async fn fan_out_to_ingests(
+    mut source: Box<dyn DynQuerySource>,
     targets: &[&dyn DynIngestHandle],
     batch_size: usize,
-    spawn_fn: F,
-) -> TransportResult<FanOutStats>
-where
-    F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,
-{
+) -> TransportResult<FanOutStats> {
     if targets.is_empty() {
         return Ok(FanOutStats::default());
     }
-
-    let stream = ReadableStream::builder(BoxedQuerySource(source))
-        .strategy(CountQueuingStrategy::new(64))
-        .spawn(spawn_fn);
-
-    let (_locked, reader) = stream
-        .get_reader()
-        .map_err(|_| TransportError::from("fan_out_to_ingests: failed to acquire reader"))?;
 
     let mut stats = FanOutStats {
         per_target_shipped: vec![0; targets.len()],
@@ -316,7 +288,7 @@ where
     let cap = batch_size.max(1);
     let mut batch: Vec<LogInfo> = Vec::with_capacity(cap);
 
-    while let Some(entry) = reader.read().await? {
+    while let Some(entry) = source.next_dyn().await? {
         batch.push(entry);
         if batch.len() >= cap {
             send_batch_to_all(&mut batch, targets, &mut stats).await;
@@ -392,7 +364,8 @@ impl FanOutStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::QuerySource;
+    use crate::{QuerySource, TransportError};
+    use std::{future::Future, pin::Pin};
     use std::sync::{Arc, Mutex};
 
     /// Vec-backed source: yields one entry per `next` until exhausted.
@@ -420,10 +393,6 @@ mod tests {
                 Ok(())
             })
         }
-    }
-
-    fn thread_spawner(fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
-        std::thread::spawn(move || futures::executor::block_on(fut));
     }
 
     #[test]
@@ -454,9 +423,8 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let target = CaptureIngest(Arc::clone(&captured));
 
-        let receipt =
-            futures::executor::block_on(pipe_to_ingest(source, &target, 3, thread_spawner))
-                .expect("pipe_to_ingest");
+        let receipt = futures::executor::block_on(pipe_to_ingest(source, &target, 3))
+            .expect("pipe_to_ingest");
 
         assert_eq!(receipt.entries_shipped(), 7);
         let got = captured.lock().unwrap();
@@ -483,7 +451,6 @@ mod tests {
             source,
             &[&t1, &t2, &t3],
             /*batch_size*/ 2,
-            thread_spawner,
         ))
         .expect("fan_out_to_ingests");
 
@@ -508,13 +475,9 @@ mod tests {
         let source: Box<dyn DynQuerySource> =
             Box::new(VecSource(vec![LogInfo::new("info", "x")].into_iter()));
 
-        let stats = futures::executor::block_on(fan_out_to_ingests(
-            source,
-            &[],
-            /*batch_size*/ 1,
-            thread_spawner,
-        ))
-        .expect("fan_out_to_ingests");
+        let stats =
+            futures::executor::block_on(fan_out_to_ingests(source, &[], /*batch_size*/ 1))
+                .expect("fan_out_to_ingests");
 
         assert!(stats.per_target_shipped.is_empty());
         assert!(stats.per_target_failed.is_empty());
@@ -551,7 +514,6 @@ mod tests {
             source,
             &[&good, &bad],
             /*batch_size*/ 2,
-            thread_spawner,
         ))
         .expect("fan_out_to_ingests");
 
@@ -656,16 +618,14 @@ mod tests {
             four_entries(),
             &target,
             /*batch_size*/ 2,
-            thread_spawner,
         ));
         assert!(r1.is_err(), "the failing batch must surface as Err");
         assert_eq!(target.plain_len(), 2, "only the first batch made it");
 
         // Run 2: re-ship the whole source. Batch [e0,e1] ships AGAIN, then
         // [e2,e3]. Now e0,e1 are at the target twice.
-        let r2 =
-            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner))
-                .expect("retry should succeed (the target only fails once)");
+        let r2 = futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2))
+            .expect("retry should succeed (the target only fails once)");
         assert_eq!(r2.entries_shipped(), 4);
         assert_eq!(
             target.plain_len(),
@@ -681,14 +641,12 @@ mod tests {
     fn at_least_once_idempotent_target_converges_on_retry() {
         let target = FailingTarget::new(/*fail_on_call*/ 2, /*idempotent*/ true);
 
-        let r1 =
-            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner));
+        let r1 = futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2));
         assert!(r1.is_err());
         assert_eq!(target.deduped_len(), 2);
 
-        let r2 =
-            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner))
-                .expect("retry should succeed");
+        let r2 = futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2))
+            .expect("retry should succeed");
         assert_eq!(r2.entries_shipped(), 4);
         assert_eq!(
             target.deduped_len(),

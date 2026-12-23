@@ -20,7 +20,6 @@
 //! Without `MONGODB_URI` set, the example prints a note and exits 0.
 
 use std::env;
-use std::pin::Pin;
 use std::time::Duration;
 
 use logform::{json, LogInfo};
@@ -78,12 +77,7 @@ async fn main() {
     });
     let mongo_ingest: Box<dyn DynIngestHandle> = mongo.idempotent_ingest_handle();
 
-    // The spawner `ship_rotated_files` uses to drive each file's read stream.
-    let spawn = |fut: Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>| {
-        tokio::spawn(fut);
-    };
-
-    let stats1 = ship_rotated_files(&rotation, &*mongo_ingest, 50, spawn)
+    let stats1 = ship_rotated_files(&rotation, &*mongo_ingest, 50)
         .await
         .expect("ship pass 1");
     println!(
@@ -91,7 +85,7 @@ async fn main() {
         stats1.entries_shipped, stats1.files_shipped, stats1.ship_failures, stats1.delete_failures,
     );
 
-    let stats2 = ship_rotated_files(&rotation, &*mongo_ingest, 50, spawn)
+    let stats2 = ship_rotated_files(&rotation, &*mongo_ingest, 50)
         .await
         .expect("ship pass 2");
     println!(

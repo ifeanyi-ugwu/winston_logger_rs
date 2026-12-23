@@ -12,10 +12,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use whatwg_streams::{CountQueuingStrategy, DefaultStream, ReadableStream, Unlocked};
 use winston_transport::{
-    BoxedQuerySource, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery,
-    Medium, QuerySource, Queryable, Transport, TransportError, TransportResult,
+    DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium, QuerySource,
+    Queryable, Transport, TransportError, TransportResult,
 };
 
 pub struct FileTransportOptions {
@@ -161,16 +160,14 @@ pub struct FileRotateHandle {
 
 impl FileRotateHandle {
     /// Atomically rename the active file out of the way and open the renamed
-    /// (now-frozen) file as a `ReadableStream<LogInfo>`. The live writer
+    /// (now-frozen) file as a query source. The live writer
     /// continues uninterrupted at the original path — its internal file
     /// handle is swapped to a fresh file at the same path inside the same
     /// critical section as the rename, so no entries straddle the boundary.
     ///
-    /// `spawn_fn` is the task spawner used to drive the returned stream's
-    /// internal task — same shape as the one you pass to a Logger.
-    ///
-    /// Returns a [`FileDrain`] holding the renamed path and the stream.
-    /// Consume the stream, then call [`FileDrain::cleanup`] to delete the
+    /// Returns a [`FileDrain`] holding the renamed path and the source.
+    /// Drain the source (see `winston_transport::proxy::pipe_to_ingest`, or
+    /// `winston_streams::readable` for a `ReadableStream`), then call [`FileDrain::cleanup`] to delete the
     /// renamed file. (Skip the cleanup to keep the rotated file on disk.)
     ///
     /// # Failure modes
@@ -180,10 +177,7 @@ impl FileRotateHandle {
     /// - The renamed file could conflict with an existing file. The renamed
     ///   path includes a timestamp + counter to make this practically
     ///   impossible.
-    pub fn rotate_and_drain<F, R>(&self, spawn_fn: F) -> std::io::Result<FileDrain>
-    where
-        F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,
-    {
+    pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
         let renamed_path = {
             let mut inner = self.inner.lock();
             // Flush before rename so the renamed file gets everything that's
@@ -225,14 +219,9 @@ impl FileRotateHandle {
         };
 
         let source = FileSource::open(&renamed_path, LogQuery::new())?;
-        let source: Box<dyn DynQuerySource> = Box::new(source);
-        let stream = ReadableStream::builder(BoxedQuerySource(source))
-            .strategy(CountQueuingStrategy::new(64))
-            .spawn(spawn_fn);
-
         Ok(FileDrain {
             path: renamed_path,
-            stream,
+            source: Box::new(source),
         })
     }
 
@@ -276,11 +265,11 @@ impl FileRotateHandle {
 }
 
 /// Outcome of [`FileRotateHandle::rotate_and_drain`]. Holds the renamed
-/// (frozen) file path and an opened stream over its contents. Typical usage:
-/// split into parts, drain the stream, then `remove_file(&path)`.
+/// (frozen) file path and an opened source over its contents. Typical usage:
+/// split into parts, drain the source, then `remove_file(&path)`.
 pub struct FileDrain {
     path: PathBuf,
-    stream: ReadableStream<LogInfo, BoxedQuerySource, DefaultStream, Unlocked>,
+    source: Box<dyn DynQuerySource>,
 }
 
 impl FileDrain {
@@ -289,21 +278,16 @@ impl FileDrain {
         &self.path
     }
 
-    /// Split into the renamed path and the stream. Use this when you want to
-    /// drain the stream and then delete the file yourself (the common case).
-    pub fn into_parts(
-        self,
-    ) -> (
-        PathBuf,
-        ReadableStream<LogInfo, BoxedQuerySource, DefaultStream, Unlocked>,
-    ) {
-        (self.path, self.stream)
+    /// Split into the renamed path and the source. Use this when you want to
+    /// drain the source and then delete the file yourself (the common case).
+    pub fn into_parts(self) -> (PathBuf, Box<dyn DynQuerySource>) {
+        (self.path, self.source)
     }
 
-    /// Discard the (possibly unread) stream and delete the renamed file in
+    /// Discard the (possibly unread) source and delete the renamed file in
     /// one shot. Convenience for "I just want to drop the rotated logs."
     pub fn discard(self) -> std::io::Result<()> {
-        drop(self.stream);
+        drop(self.source);
         std::fs::remove_file(&self.path)
     }
 }
@@ -363,8 +347,8 @@ impl DynIngestHandle for FileIngestHandle {
 }
 
 /// Reads the underlying file line-by-line, enqueuing entries that match the
-/// query one at a time. Backpressure is handled by the `ReadableStream` the
-/// Logger wraps this in.
+/// query one at a time. The consumer pulls one entry at a time, so
+/// reading never runs ahead of it.
 ///
 /// Note on ordering: `LogQuery::order` is intentionally ignored. A streaming
 /// source emits in file order (which is ascending timestamp for typical
@@ -541,8 +525,8 @@ mod tests {
     use super::*;
     use logform::{FinalizeExt, json, timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use whatwg_streams::{CountQueuingStrategy, ReadableStream, WritableStream};
-    use winston_transport::{BoxedQuerySource, TransportSink};
+    use whatwg_streams::{CountQueuingStrategy, WritableStream};
+    use winston_streams::{TransportSink, readable};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -591,7 +575,7 @@ mod tests {
     }
 
     /// Round-trip: write three entries, query them back via `Transport::query`
-    /// → `BoxedQuerySource` → `ReadableStream`. Filter to `info` only.
+    /// → `readable` → `ReadableStream`. Filter to `info` only.
     #[test]
     fn query_streams_results_with_level_filter() {
         let path = unique_path("query");
@@ -622,9 +606,7 @@ mod tests {
         q.levels = vec!["info".to_string()];
         let source = handle.query(&q).expect("query returned None");
 
-        let read_stream = ReadableStream::builder(BoxedQuerySource(source))
-            .strategy(CountQueuingStrategy::new(8))
-            .spawn(thread_spawner);
+        let read_stream = readable(source, thread_spawner);
 
         let collected: Vec<LogInfo> = futures::executor::block_on(async {
             let (_locked, reader) = read_stream.get_reader().expect("get_reader");
@@ -673,10 +655,9 @@ mod tests {
                 .unwrap();
         });
 
-        let drain = rotate
-            .rotate_and_drain(thread_spawner)
-            .expect("rotate_and_drain");
-        let (renamed_path, drain_stream) = drain.into_parts();
+        let drain = rotate.rotate_and_drain().expect("rotate_and_drain");
+        let (renamed_path, drain_source) = drain.into_parts();
+        let drain_stream = readable(drain_source, thread_spawner);
 
         let drained: Vec<LogInfo> = futures::executor::block_on(async {
             let (_locked_r, reader) = drain_stream.get_reader().expect("get_reader");
@@ -738,7 +719,7 @@ mod tests {
 
         // Rotate, but drop the FileDrain without draining/deleting it —
         // this is the "crashed mid-ship" state.
-        let drain = rotate.rotate_and_drain(thread_spawner).expect("rotate");
+        let drain = rotate.rotate_and_drain().expect("rotate");
         let orphan_path = drain.path().to_path_buf();
         drop(drain);
         assert!(orphan_path.exists());

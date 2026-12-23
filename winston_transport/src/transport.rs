@@ -1,10 +1,6 @@
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
 use logform::{FormattedEntry, LogInfo};
-use whatwg_streams::{
-    ReadableSource, ReadableStreamDefaultController, StreamError, StreamResult, WritableSink,
-    WritableStreamDefaultController,
-};
 
 use crate::log_query::LogQuery;
 
@@ -82,18 +78,6 @@ impl From<String> for TransportError {
 impl From<std::io::Error> for TransportError {
     fn from(e: std::io::Error) -> Self {
         TransportError::other(e)
-    }
-}
-
-impl From<StreamError> for TransportError {
-    fn from(e: StreamError) -> Self {
-        TransportError::other(e)
-    }
-}
-
-impl From<TransportError> for StreamError {
-    fn from(e: TransportError) -> Self {
-        StreamError::other(e)
     }
 }
 
@@ -221,25 +205,6 @@ pub trait Ingestible {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
 
-/// Adapts any [`Transport`] into a `WritableSink<FormattedEntry>`, for driving a
-/// transport through a `WritableStream` directly. The Logger does not use it.
-/// Stream errors are terminal, so a failed `log` ends the stream.
-pub struct TransportSink<T>(pub T);
-
-impl<T: Transport> WritableSink<FormattedEntry> for TransportSink<T> {
-    async fn write(
-        &mut self,
-        entry: FormattedEntry,
-        _controller: &mut WritableStreamDefaultController,
-    ) -> StreamResult<()> {
-        self.0.log(entry).await.map_err(StreamError::from)
-    }
-
-    async fn close(self) -> StreamResult<()> {
-        self.0.close().await.map_err(StreamError::from)
-    }
-}
-
 /// A handle the Logger keeps after the transport itself is consumed by the
 /// `WritableStream`. Each call to [`DynQueryHandle::query`] opens a fresh
 /// streaming source over the underlying store.
@@ -274,9 +239,8 @@ pub trait DynIngestHandle: Send + Sync + 'static {
 /// A [`DynQueryHandle::query`] returns one of these to stream past entries out
 /// of the transport's store. Each [`next`](QuerySource::next) yields the next
 /// matching entry, or `Ok(None)` once the results are exhausted. A source never
-/// touches the streaming machinery: the Logger wraps it in a
-/// [`BoxedQuerySource`] and drives that through a `ReadableStream`, which pulls
-/// on demand and applies backpressure via its queuing strategy.
+/// touches a streaming library: the Logger pulls it directly, and `winston_streams`
+/// adapts it to a `ReadableStream`.
 ///
 /// Synchronous sources return a ready future; sources doing real I/O (a file
 /// read, a DB cursor step) `await` it inside `next`.
@@ -304,29 +268,5 @@ where
         &mut self,
     ) -> Pin<Box<dyn Future<Output = TransportResult<Option<LogInfo>>> + Send + '_>> {
         Box::pin(<Q as QuerySource>::next(self))
-    }
-}
-
-/// Adapts a `Box<dyn DynQuerySource>` into the `ReadableSource<LogInfo>` a
-/// `ReadableStream` drives. The query consumer wraps a source in this before
-/// building its stream; source authors never construct or see it. This is the
-/// single place the stream-source protocol lives on the read side — the mirror
-/// of [`TransportSink`] on the write side.
-pub struct BoxedQuerySource(pub Box<dyn DynQuerySource>);
-
-impl ReadableSource<LogInfo> for BoxedQuerySource {
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<LogInfo>,
-    ) -> StreamResult<()> {
-        match self.0.next_dyn().await.map_err(StreamError::from)? {
-            Some(entry) => {
-                let _ = controller.enqueue(entry);
-            }
-            None => {
-                let _ = controller.close();
-            }
-        }
-        Ok(())
     }
 }

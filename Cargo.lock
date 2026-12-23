@@ -4264,7 +4264,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tokio",
- "whatwg_streams",
  "winston_file",
  "winston_transport",
 ]
@@ -4284,6 +4283,7 @@ dependencies = [
  "winston",
  "winston_file",
  "winston_mongodb",
+ "winston_streams",
  "winston_transport",
 ]
 
@@ -4298,6 +4298,7 @@ dependencies = [
  "parking_lot",
  "serde_json",
  "whatwg_streams",
+ "winston_streams",
  "winston_transport",
 ]
 
@@ -4310,6 +4311,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "whatwg_streams",
+ "winston_streams",
  "winston_transport",
 ]
 
@@ -4328,6 +4330,17 @@ dependencies = [
  "tokio",
  "whatwg_streams",
  "winston",
+ "winston_streams",
+ "winston_transport",
+]
+
+[[package]]
+name = "winston_streams"
+version = "0.1.0-dev"
+dependencies = [
+ "futures",
+ "logform",
+ "whatwg_streams",
  "winston_transport",
 ]
 
@@ -4359,7 +4372,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "whatwg_streams",
 ]
 
 [[package]]

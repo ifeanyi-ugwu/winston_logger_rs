@@ -278,7 +278,7 @@ mod tests {
         thread,
     };
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
-    use winston_transport::TransportSink;
+    use winston_streams::TransportSink;
 
     /// Mock HTTP server that records POSTed JSON bodies and (optionally) the
     /// request headers from each POST. Polls accept with a 5s deadline so it

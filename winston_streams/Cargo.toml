@@ -1,0 +1,16 @@
+[package]
+name = "winston_streams"
+version = "0.1.0-dev"
+edition = "2021"
+description = "WHATWG streams adapters for winston transports"
+license = "MIT"
+repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
+keywords = ["winston", "streams", "logging"]
+
+[dependencies]
+logform.workspace = true
+whatwg_streams.workspace = true
+winston_transport.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
