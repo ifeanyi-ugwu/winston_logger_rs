@@ -410,7 +410,11 @@ impl DynIngestHandle for DailyRotateIngestHandle {
             }
             let path = match self.active_path.read() {
                 Ok(guard) => guard.clone(),
-                Err(_) => return Err(TransportError::from("daily-rotate active path lock poisoned")),
+                Err(_) => {
+                    return Err(TransportError::from(
+                        "daily-rotate active path lock poisoned",
+                    ))
+                }
             };
             let file = OpenOptions::new()
                 .create(true)
@@ -707,10 +711,7 @@ mod tests {
         drive(transport, |writer| async move {
             let log_message = "This is a test log message that should exceed the max file size.";
             for _ in 0..10 {
-                writer
-                    .write(fe("info", log_message))
-                    .await
-                    .expect("write");
+                writer.write(fe("info", log_message)).await.expect("write");
             }
             writer.close().await.expect("close");
         });
@@ -838,8 +839,14 @@ mod tests {
         drop(transport);
 
         let contents = std::fs::read_to_string(&active).unwrap();
-        assert!(contents.contains("ingested-1"), "missing first: {contents:?}");
-        assert!(contents.contains("ingested-2"), "missing second: {contents:?}");
+        assert!(
+            contents.contains("ingested-1"),
+            "missing first: {contents:?}"
+        );
+        assert!(
+            contents.contains("ingested-2"),
+            "missing second: {contents:?}"
+        );
     }
 
     /// Verifies that `rotation_handle().list_rotated_files()` returns every
@@ -863,20 +870,11 @@ mod tests {
 
         // Force three rotations by writing across one-second boundaries.
         drive(transport, |writer| async move {
-            writer
-                .write(fe("info", "first"))
-                .await
-                .expect("write");
+            writer.write(fe("info", "first")).await.expect("write");
             std::thread::sleep(std::time::Duration::from_secs(1));
-            writer
-                .write(fe("info", "second"))
-                .await
-                .expect("write");
+            writer.write(fe("info", "second")).await.expect("write");
             std::thread::sleep(std::time::Duration::from_secs(1));
-            writer
-                .write(fe("info", "third"))
-                .await
-                .expect("write");
+            writer.write(fe("info", "third")).await.expect("write");
             writer.close().await.expect("close");
         });
 
@@ -893,9 +891,7 @@ mod tests {
 
         // The handle should list two of those three — everything except the
         // last-active.
-        let rotated = rotation
-            .list_rotated_files()
-            .expect("list_rotated_files");
+        let rotated = rotation.list_rotated_files().expect("list_rotated_files");
         assert_eq!(
             rotated.len(),
             2,

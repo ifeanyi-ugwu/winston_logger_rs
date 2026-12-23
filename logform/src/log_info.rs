@@ -94,7 +94,7 @@ impl LogInfo {
                 level,
                 message,
                 meta,
-                })
+            })
         } else {
             Err("Input value is not a JSON object".to_string())
         }
@@ -104,7 +104,10 @@ impl LogInfo {
         let mut obj = serde_json::Map::new();
         obj.insert("level".to_string(), Value::String(self.level.clone()));
         obj.insert("message".to_string(), Value::String(self.message.clone()));
-        obj.insert("meta".to_string(), Value::Object(self.meta.to_json_object()));
+        obj.insert(
+            "meta".to_string(),
+            Value::Object(self.meta.to_json_object()),
+        );
         Value::Object(obj)
     }
 
@@ -210,14 +213,14 @@ impl FromStr for LogInfo {
                 level,
                 message,
                 meta,
-                })
+            })
         } else {
             // No metadata
             Ok(LogInfo {
                 level,
                 message: rest.to_string(),
                 meta: Meta::new(),
-                })
+            })
         }
     }
 }
@@ -291,7 +294,6 @@ mod display_tests {
         assert_eq!(parsed["retry"], json!(3));
         assert_eq!(parsed["host"], json!("example.com"));
     }
-
 
     #[test]
     fn test_from_str_simple() {

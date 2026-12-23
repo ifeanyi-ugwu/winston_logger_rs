@@ -60,7 +60,6 @@ impl CliFormat {
         self.colorizer = self.colorizer.with_color(level, color);
         self
     }
-
 }
 
 impl Finalizer for CliFormat {

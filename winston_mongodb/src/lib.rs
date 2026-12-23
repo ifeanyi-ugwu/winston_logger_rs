@@ -123,7 +123,9 @@ impl Transport for MongoDBTransport {
             .map_err(TransportError::other)?;
         let db = client.database(&self.options.database);
         let collection: Collection<LogDocument> = db.collection(&self.options.collection);
-        create_indexes(&collection).await.map_err(TransportError::other)?;
+        create_indexes(&collection)
+            .await
+            .map_err(TransportError::other)?;
         self.collection = Some(collection);
         Ok(())
     }
@@ -242,8 +244,7 @@ impl DynIngestHandle for MongoDBIngestHandle {
                     Err(e) => Err(TransportError::other(e)),
                 }
             } else {
-                let collection: Collection<LogDocument> =
-                    db.collection(&self.options.collection);
+                let collection: Collection<LogDocument> = db.collection(&self.options.collection);
                 let docs: Vec<LogDocument> = logs
                     .into_iter()
                     .map(|info| LogDocument {
@@ -312,8 +313,7 @@ impl MongoDBQueryHandle {
         &self,
         options: &LogQuery,
     ) -> (Box<dyn DynQuerySource>, MongoDBConsumeToken) {
-        let consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>> = Arc::new(Mutex::new(Vec::new()));
         let source = MongoDBConsumingSource {
             options: self.options.clone(),
             query: options.clone(),
@@ -509,7 +509,6 @@ impl QuerySource for MongoDBSource {
     }
 }
 
-
 fn build_filter(query: &LogQuery) -> Document {
     let mut filter_parts = Vec::new();
 
@@ -581,7 +580,9 @@ fn apply_field_projection(log_info: &mut LogInfo, fields: &[String]) {
     if !normalized.contains(&"message".to_string()) {
         log_info.message.clear();
     }
-    log_info.meta.retain(|k, _| normalized.iter().any(|f| f.as_str() == k));
+    log_info
+        .meta
+        .retain(|k, _| normalized.iter().any(|f| f.as_str() == k));
 }
 
 fn document_to_loginfo(doc: LogDocument) -> LogInfo {
@@ -611,7 +612,6 @@ async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mong
     Ok(())
 }
 
-
 /// Returns a `SpawnFn` that schedules tasks onto the *current* tokio runtime.
 ///
 /// Construct your `Logger` with this when registering a `MongoDBTransport`:
@@ -622,14 +622,13 @@ async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mong
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
-pub fn tokio_spawner() -> Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>
-{
+pub fn tokio_spawner(
+) -> Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync> {
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |fut| {
         handle.spawn(fut);
     })
 }
-
 
 // Gated behind `container-tests`: these spin up a real MongoDB via
 // testcontainers, so a normal `cargo test` neither compiles the testcontainers
@@ -705,7 +704,9 @@ mod tests {
             .expect("write");
         writer.close().await.expect("close");
 
-        let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .unwrap();
         let coll: Collection<LogDocument> = client
             .database(&options.database)
             .collection(&options.collection);
@@ -727,7 +728,9 @@ mod tests {
         };
 
         {
-            let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+            let client = Client::with_uri_str(&options.connection_string)
+                .await
+                .unwrap();
             let coll: Collection<LogDocument> = client
                 .database(&options.database)
                 .collection(&options.collection);
@@ -775,7 +778,9 @@ mod tests {
         }
         assert_eq!(collected.len(), 3);
 
-        let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .unwrap();
         let coll: Collection<LogDocument> = client
             .database(&options.database)
             .collection(&options.collection);
@@ -797,7 +802,9 @@ mod tests {
             collection: "logs_ingest".to_string(),
         };
 
-        let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .unwrap();
         let coll: Collection<LogDocument> = client
             .database(&options.database)
             .collection(&options.collection);
@@ -853,7 +860,9 @@ mod tests {
             collection: "logs_consume".to_string(),
         };
 
-        let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .unwrap();
         let coll: Collection<LogDocument> = client
             .database(&options.database)
             .collection(&options.collection);
@@ -901,14 +910,9 @@ mod tests {
             }
         }
         let capture = CaptureIngest(Arc::clone(&drained));
-        let receipt = winston_transport::proxy::pipe_to_ingest(
-            source,
-            &capture,
-            8,
-            |fut| {
-                tokio::spawn(fut);
-            },
-        )
+        let receipt = winston_transport::proxy::pipe_to_ingest(source, &capture, 8, |fut| {
+            tokio::spawn(fut);
+        })
         .await
         .expect("pipe_to_ingest");
         assert_eq!(receipt.entries_shipped(), 3);
@@ -959,7 +963,9 @@ mod tests {
             collection: "logs_idem".to_string(),
         };
 
-        let client = Client::with_uri_str(&options.connection_string).await.unwrap();
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .unwrap();
         let coll: Collection<bson::Document> = client
             .database(&options.database)
             .collection(&options.collection);
@@ -991,7 +997,10 @@ mod tests {
         while cursor.try_next().await.unwrap().is_some() {
             count += 1;
         }
-        assert_eq!(count, 3, "re-sends must not duplicate; expected 3, got {count}");
+        assert_eq!(
+            count, 3,
+            "re-sends must not duplicate; expected 3, got {count}"
+        );
 
         coll.delete_many(doc! { "message": { "$regex": "^idem_test" } })
             .await

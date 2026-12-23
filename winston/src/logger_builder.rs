@@ -64,9 +64,7 @@ impl LoggerBuilder {
     }
 
     pub fn build(self) -> Logger {
-        let spawn_fn = self
-            .spawn_fn
-            .unwrap_or_else(pipeline::default_spawner);
+        let spawn_fn = self.spawn_fn.unwrap_or_else(pipeline::default_spawner);
         Logger::new_with_spawner(Some(self.options), spawn_fn)
     }
 }

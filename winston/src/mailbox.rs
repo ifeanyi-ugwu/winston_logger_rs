@@ -280,7 +280,10 @@ mod tests {
         let (mut tx, mut rx) = channel::<u32>(2);
         tx.try_push(1).unwrap();
         tx.try_push(2).unwrap();
-        assert_eq!(tx.force_push_dropping_oldest(3, |_| true), ForcePush::Evicted(1));
+        assert_eq!(
+            tx.force_push_dropping_oldest(3, |_| true),
+            ForcePush::Evicted(1)
+        );
         let drained: Vec<u32> = block_on(async {
             let mut v = Vec::new();
             v.push(rx.next().await.unwrap());
@@ -293,8 +296,14 @@ mod tests {
     #[test]
     fn force_push_when_not_full_drops_nothing() {
         let (mut tx, _rx) = channel::<u32>(4);
-        assert_eq!(tx.force_push_dropping_oldest(1, |_| true), ForcePush::Pushed);
-        assert_eq!(tx.force_push_dropping_oldest(2, |_| true), ForcePush::Pushed);
+        assert_eq!(
+            tx.force_push_dropping_oldest(1, |_| true),
+            ForcePush::Pushed
+        );
+        assert_eq!(
+            tx.force_push_dropping_oldest(2, |_| true),
+            ForcePush::Pushed
+        );
     }
 
     #[test]
@@ -304,10 +313,12 @@ mod tests {
         tx.try_push(0).unwrap();
         tx.try_push(7).unwrap();
         let droppable = |m: &u32| *m != 0;
-        assert_eq!(tx.force_push_dropping_oldest(8, droppable), ForcePush::Evicted(7));
-        let drained: Vec<u32> = block_on(async {
-            vec![rx.next().await.unwrap(), rx.next().await.unwrap()]
-        });
+        assert_eq!(
+            tx.force_push_dropping_oldest(8, droppable),
+            ForcePush::Evicted(7)
+        );
+        let drained: Vec<u32> =
+            block_on(async { vec![rx.next().await.unwrap(), rx.next().await.unwrap()] });
         assert_eq!(drained, vec![0, 8]);
     }
 

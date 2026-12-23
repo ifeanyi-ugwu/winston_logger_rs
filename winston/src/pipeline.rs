@@ -77,8 +77,7 @@ impl TransportStatsInner {
 /// (which inserts on admit, removes on tear-down). Cheap reads via
 /// `Arc::clone` on the inner — counter loads happen against the cloned
 /// `TransportStatsInner` without holding the map lock.
-pub(crate) type TransportStatsMap =
-    Arc<RwLock<HashMap<TransportHandle, Arc<TransportStatsInner>>>>;
+pub(crate) type TransportStatsMap = Arc<RwLock<HashMap<TransportHandle, Arc<TransportStatsInner>>>>;
 
 /// Edge-triggered notification of per-transport backpressure transitions.
 ///
@@ -99,8 +98,7 @@ pub enum BackpressureEvent {
 /// Multi-subscriber broadcast list for `BackpressureEvent`. The fanout
 /// prunes disconnected senders on each emit, so dropping the receiver is
 /// the only "unsubscribe" needed.
-pub(crate) type EventSenders =
-    Arc<Mutex<Vec<fmpsc::UnboundedSender<BackpressureEvent>>>>;
+pub(crate) type EventSenders = Arc<Mutex<Vec<fmpsc::UnboundedSender<BackpressureEvent>>>>;
 
 pub(crate) fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
     let mut s = senders.lock().unwrap();
@@ -195,8 +193,6 @@ pub fn pooled_spawner(n: usize) -> SpawnFn {
         let _ = senders[idx].unbounded_send(fut);
     })
 }
-
-
 
 /// A transport registered with the Logger: its routing configuration and the
 /// queue that feeds it.
@@ -372,8 +368,7 @@ impl Routing {
         buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
         event_senders: EventSenders,
     ) -> Self {
-        let route_levels: Vec<Option<&str>> =
-            routes.iter().map(|r| r.level.as_deref()).collect();
+        let route_levels: Vec<Option<&str>> = routes.iter().map(|r| r.level.as_deref()).collect();
         let min_severity = levels
             .as_ref()
             .and_then(|l| min_severity(l, global_level.as_deref(), &route_levels));

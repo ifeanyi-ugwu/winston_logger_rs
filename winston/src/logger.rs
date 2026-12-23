@@ -389,13 +389,9 @@ impl Core {
                 Some(new_transports) => {
                     let mut routes = Vec::new();
                     for (h, t) in new_transports {
-                        if let Some(route) = build_route(
-                            &self.spawn_fn,
-                            &self.stats_map,
-                            &self.event_senders,
-                            h,
-                            t,
-                        ) {
+                        if let Some(route) =
+                            build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
+                        {
                             routes.push(route);
                         }
                     }
@@ -752,13 +748,12 @@ impl<'kvs> log::kv::Visitor<'kvs> for KeyValueCollector {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{FinalizeExt, FormattedEntry};
     use crate::logger_options::LoggerOptions;
     use futures::StreamExt;
+    use logform::{FinalizeExt, FormattedEntry};
     use std::sync::{Arc, Mutex};
     use winston_transport::{DynQueryHandle, DynQuerySource, QuerySource, TransportResult};
 
@@ -945,8 +940,14 @@ mod tests {
 
         let logs = transport.get_logs();
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].meta.get("g").and_then(|v| v.as_str()), Some("global"));
-        assert_eq!(logs[0].meta.get("t").and_then(|v| v.as_str()), Some("transport"));
+        assert_eq!(
+            logs[0].meta.get("g").and_then(|v| v.as_str()),
+            Some("global")
+        );
+        assert_eq!(
+            logs[0].meta.get("t").and_then(|v| v.as_str()),
+            Some("transport")
+        );
     }
 
     #[test]
@@ -993,7 +994,10 @@ mod tests {
         assert_eq!(entries.len(), 1);
         let (info, rendered) = &entries[0];
         assert_eq!(info.meta.get("g").and_then(|v| v.as_str()), Some("global"));
-        assert_eq!(info.meta.get("t").and_then(|v| v.as_str()), Some("transport"));
+        assert_eq!(
+            info.meta.get("t").and_then(|v| v.as_str()),
+            Some("transport")
+        );
         assert!(
             rendered.is_none(),
             "structured-sink rule: the global finalizer must be dropped"
@@ -1211,7 +1215,11 @@ mod tests {
         logger.flush().unwrap();
 
         let logs = transport.get_logs();
-        assert_eq!(logs.len(), 2, "transport should still be live and received warn");
+        assert_eq!(
+            logs.len(),
+            2,
+            "transport should still be live and received warn"
+        );
         assert_eq!(logs[1].level, "warn");
     }
 
@@ -1258,7 +1266,9 @@ mod tests {
 
     #[test]
     fn test_buffer_processed_when_transport_added() {
-        let logger = Logger::builder().format(logform::passthrough().into_pipeline()).build();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .build();
 
         logger.log(LogInfo::new("info", "Buffered"));
         logger.flush().unwrap();
@@ -1417,11 +1427,10 @@ mod tests {
         logger.log(LogInfo::new("info", "second"));
         logger.flush().unwrap();
 
-        let results =
-            futures::executor::block_on(logger.query(&LogQuery::new()))
-                .into_iter()
-                .flat_map(|r| r.result.unwrap())
-                .collect::<Vec<_>>();
+        let results = futures::executor::block_on(logger.query(&LogQuery::new()))
+            .into_iter()
+            .flat_map(|r| r.result.unwrap())
+            .collect::<Vec<_>>();
         // Each transport saw both entries; query drains both sources.
         assert_eq!(results.len(), 4);
     }
@@ -1501,7 +1510,9 @@ mod tests {
         let worker_logger = Arc::clone(&logger_for_producer);
         let producer = std::thread::spawn(move || {
             for i in 0..256 {
-                worker_logger.as_ref().log(LogInfo::new("info", format!("msg {}", i)));
+                worker_logger
+                    .as_ref()
+                    .log(LogInfo::new("info", format!("msg {}", i)));
             }
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1565,10 +1576,7 @@ mod tests {
         let b_lt = LoggerTransport::new(fast.clone())
             .with_queue_capacity(64)
             .with_overflow_policy(OverflowPolicy::DropNewest);
-        let logger = Logger::builder()
-            .transport(a_lt)
-            .transport(b_lt)
-            .build();
+        let logger = Logger::builder().transport(a_lt).transport(b_lt).build();
         let _permit_guard = PermitGuard(a_permit_tx.clone());
 
         // Fire log calls from a worker thread; B gets inspected from main
@@ -1577,7 +1585,9 @@ mod tests {
         let worker_logger = Arc::clone(&logger_for_producer);
         let producer = std::thread::spawn(move || {
             for i in 0..8 {
-                worker_logger.as_ref().log(LogInfo::new("info", format!("msg-{}", i)));
+                worker_logger
+                    .as_ref()
+                    .log(LogInfo::new("info", format!("msg-{}", i)));
             }
         });
 
@@ -1628,8 +1638,11 @@ mod tests {
         // flush() is sync (its own block_on) — call it outside the block_on.
         logger.flush().unwrap();
 
-        let msgs: Vec<String> =
-            transport.get_logs().into_iter().map(|l| l.message).collect();
+        let msgs: Vec<String> = transport
+            .get_logs()
+            .into_iter()
+            .map(|l| l.message)
+            .collect();
         assert_eq!(msgs, vec!["a", "b", "c"]);
     }
 
@@ -1853,9 +1866,7 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
 
-        let stats = logger
-            .transport_stats(lt_handle)
-            .expect("stats present");
+        let stats = logger.transport_stats(lt_handle).expect("stats present");
         // DropOldest counts every eviction as a drop; with cap=2 + 32
         // entries, expect many drops as the head is repeatedly evicted.
         assert!(

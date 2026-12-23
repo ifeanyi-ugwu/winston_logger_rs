@@ -21,10 +21,7 @@ fn map_level(level: &Level) -> &'static str {
 }
 
 fn insert_location(meta: &mut Meta, m: &tracing::Metadata<'_>) {
-    meta.insert(
-        "target",
-        serde_json::Value::String(m.target().to_string()),
-    );
+    meta.insert("target", serde_json::Value::String(m.target().to_string()));
     if let Some(file) = m.file() {
         meta.insert("file", serde_json::Value::String(file.to_string()));
     }
@@ -81,44 +78,33 @@ impl tracing::field::Visit for FieldVisitor<'_> {
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.0.insert(
-            field.name(),
-            serde_json::Value::Number(value.into()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::Number(value.into()));
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(
-            field.name(),
-            serde_json::Value::Number(value.into()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::Number(value.into()));
     }
 
     fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
         // serde_json::Number doesn't support i128; store as string to avoid silent truncation.
-        self.0.insert(
-            field.name(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
-        self.0.insert(
-            field.name(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.0
-            .insert(field.name(), serde_json::Value::Bool(value));
+        self.0.insert(field.name(), serde_json::Value::Bool(value));
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.insert(
-            field.name(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.0
+            .insert(field.name(), serde_json::Value::String(value.to_string()));
     }
 
     fn record_error(
@@ -149,8 +135,7 @@ impl tracing::field::Visit for FieldVisitor<'_> {
         if s == "Empty" {
             return;
         }
-        self.0
-            .insert(field.name(), serde_json::Value::String(s));
+        self.0.insert(field.name(), serde_json::Value::String(s));
     }
 }
 
@@ -298,10 +283,7 @@ where
         let span = ctx.span(id).expect("span not found, this is a bug");
         let mut fields = Meta::new();
         // Seed with the span name so child events know which span they fired in.
-        fields.insert(
-            "span",
-            serde_json::Value::String(span.name().to_string()),
-        );
+        fields.insert("span", serde_json::Value::String(span.name().to_string()));
         attrs.record(&mut FieldVisitor(&mut fields));
         span.extensions_mut().insert(SpanFields(fields));
     }
@@ -489,10 +471,7 @@ where
 
         let mut fields = Meta::new();
         // Seed with the span name so child events know which span they fired in.
-        fields.insert(
-            "span",
-            serde_json::Value::String(span_name.clone()),
-        );
+        fields.insert("span", serde_json::Value::String(span_name.clone()));
         attrs.record(&mut FieldVisitor(&mut fields));
 
         {
@@ -525,8 +504,7 @@ where
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.logger
-            .is_level_enabled(map_level(metadata.level()))
+        self.logger.is_level_enabled(map_level(metadata.level()))
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -590,8 +568,8 @@ mod tests {
     use logform::{FinalizeExt, Format};
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::prelude::*;
-    use winston_transport::TransportResult;
     use winston::default_spawner;
+    use winston_transport::TransportResult;
 
     /// Test transport: pushes each entry into a shared `Vec`. Cloning shares
     /// the underlying `Arc<Mutex<Vec<LogInfo>>>` so the test thread retains a
@@ -626,7 +604,11 @@ mod tests {
     fn direct_event_fields_become_meta() {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder(default_spawner()).transport(transport).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(transport)
+                    .build(),
+            )
             .set_default();
 
         tracing::info!(user_id = 42u64, "login");
@@ -643,7 +625,11 @@ mod tests {
     fn direct_span_fields_propagate() {
         let (transport, captured) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder(default_spawner()).transport(transport).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(transport)
+                    .build(),
+            )
             .set_default();
 
         let span = tracing::info_span!("request", request_id = "abc");
@@ -716,7 +702,12 @@ mod tests {
         let (t1, c1) = capture();
         let (t2, c2) = capture();
         let _guard = tracing_subscriber::registry()
-            .with(DirectLayer::builder(default_spawner()).transport(t1).transport(t2).build())
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .transport(t1)
+                    .transport(t2)
+                    .build(),
+            )
             .set_default();
 
         tracing::info!("broadcast");
@@ -753,7 +744,9 @@ mod tests {
     #[test]
     fn direct_flush_waits_for_delivery() {
         let (transport, captured) = capture();
-        let layer = DirectLayer::builder(default_spawner()).transport(transport).build();
+        let layer = DirectLayer::builder(default_spawner())
+            .transport(transport)
+            .build();
         let _guard = tracing_subscriber::registry()
             .with(layer.clone())
             .set_default();
@@ -801,7 +794,11 @@ mod tests {
         let (transport, captured) = capture();
         {
             let _guard = tracing_subscriber::registry()
-                .with(DirectLayer::builder(default_spawner()).transport(transport).build())
+                .with(
+                    DirectLayer::builder(default_spawner())
+                        .transport(transport)
+                        .build(),
+                )
                 .set_default();
             for _ in 0..50 {
                 tracing::info!("queued");

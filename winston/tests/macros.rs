@@ -177,7 +177,11 @@ fn test_log_macro_with_global_and_metadata() {
     let transport = MockTransport::new();
 
     if !winston::is_initialized() {
-        winston::init(Logger::builder().format(logform::passthrough().into_pipeline()).build());
+        winston::init(
+            Logger::builder()
+                .format(logform::passthrough().into_pipeline())
+                .build(),
+        );
     } else {
         // Reconfigure to ensure passthrough format is present
         winston::configure(Some(
@@ -203,7 +207,11 @@ fn test_log_macro_with_global_and_meta_macro() {
     let transport = MockTransport::new();
 
     if !winston::is_initialized() {
-        winston::init(Logger::builder().format(logform::passthrough().into_pipeline()).build());
+        winston::init(
+            Logger::builder()
+                .format(logform::passthrough().into_pipeline())
+                .build(),
+        );
     } else {
         // Reconfigure to ensure passthrough format is present
         winston::configure(Some(

@@ -483,20 +483,19 @@ fn bench_tracing_async(target: OutputTarget) -> BenchmarkResult {
 }
 
 fn bench_winston(target: OutputTarget) -> BenchmarkResult {
-    let builder = winston::Logger::builder()
-        .format(
-            winston::format::timestamp().finalize(winston::format::printf(|info| {
-                format!(
-                    r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
-                    info.meta
-                        .get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    info.level.to_ascii_uppercase(),
-                    info.message
-                )
-            })),
-        );
+    let builder = winston::Logger::builder().format(winston::format::timestamp().finalize(
+        winston::format::printf(|info| {
+            format!(
+                r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
+                info.meta
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                info.level.to_ascii_uppercase(),
+                info.message
+            )
+        }),
+    ));
 
     // Per-transport queue capacity — was caller-side channel_capacity in
     // the pre-direct-dispatch model. Sized large so the bench measures
@@ -723,20 +722,19 @@ fn bench_tracing_async_concurrent(target: OutputTarget) -> (f64, u64) {
 }
 
 fn bench_winston_concurrent(target: OutputTarget) -> (f64, u64) {
-    let builder = winston::Logger::builder()
-        .format(
-            winston::format::timestamp().finalize(winston::format::printf(|info| {
-                format!(
-                    r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
-                    info.meta
-                        .get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    info.level.to_ascii_uppercase(),
-                    info.message
-                )
-            })),
-        );
+    let builder = winston::Logger::builder().format(winston::format::timestamp().finalize(
+        winston::format::printf(|info| {
+            format!(
+                r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
+                info.meta
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                info.level.to_ascii_uppercase(),
+                info.message
+            )
+        }),
+    ));
     // Concurrent bench: more producers, bigger queue. Was 200_000 on the
     // pre-direct-dispatch caller channel.
     let queue_capacity = 200_000;
@@ -836,20 +834,19 @@ fn bench_tracing_async_saturate(target: OutputTarget) -> (f64, u64) {
 }
 
 fn bench_winston_saturate(target: OutputTarget) -> (f64, u64) {
-    let builder = winston::Logger::builder()
-        .format(
-            winston::format::timestamp().finalize(winston::format::printf(|info| {
-                format!(
-                    r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
-                    info.meta
-                        .get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    info.level.to_ascii_uppercase(),
-                    info.message
-                )
-            })),
-        );
+    let builder = winston::Logger::builder().format(winston::format::timestamp().finalize(
+        winston::format::printf(|info| {
+            format!(
+                r#"{{"timestamp":"{}","level":"{}","target":"logmark","message":"{}"}}"#,
+                info.meta
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                info.level.to_ascii_uppercase(),
+                info.message
+            )
+        }),
+    ));
     // Saturation bench: deliberately match the SATURATION_CHANNEL_SIZE
     // the other loggers use, so per-engine queues are sized equivalently
     // and the bench compares dispatch behaviour under matched buffers.

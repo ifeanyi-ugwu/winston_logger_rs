@@ -33,8 +33,7 @@ mod tests {
             "level": "info",
             "message": "User logged in"
         });
-        let actual_value: Value =
-            serde_json::from_str(&result).unwrap();
+        let actual_value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(actual_value, expected_value);
     }
 
@@ -49,8 +48,7 @@ mod tests {
             "message": "Special chars: \" \n \t ",
             "weird\nkey": "strange\tvalue"
         });
-        let actual_value: Value =
-            serde_json::from_str(&result).unwrap();
+        let actual_value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(actual_value, expected_value);
     }
 
@@ -75,8 +73,7 @@ mod tests {
         let expected_value = Value::Object(expected);
 
         // Compare as parsed values to avoid HashMap key ordering issues
-        let actual_value: Value =
-            serde_json::from_str(&result).unwrap();
+        let actual_value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(actual_value, expected_value);
     }
 
@@ -89,8 +86,7 @@ mod tests {
             "level": "",
             "message": ""
         });
-        let actual_value: Value =
-            serde_json::from_str(&result).unwrap();
+        let actual_value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(actual_value, expected_value);
     }
     use serde_json::json;
@@ -113,8 +109,7 @@ mod tests {
             "session_id": "abcde12345"
         });
 
-        let actual_value: Value =
-            serde_json::from_str(&result).unwrap();
+        let actual_value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(actual_value, expected_value);
     }
 }

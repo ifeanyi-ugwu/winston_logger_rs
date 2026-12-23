@@ -1,11 +1,11 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use logform::{FinalizeExt, FormattedEntry, LogInfo};
 use std::sync::Arc;
-use winston_transport::TransportResult;
 use winston::{
     default_spawner, pooled_spawner, single_threaded_spawner, Logger, LoggerOptions, SpawnFn,
 };
 use winston_transport::Transport;
+use winston_transport::TransportResult;
 
 fn benchmark_logging(c: &mut Criterion) {
     // 1. Measure just the logger overhead (no real I/O)
@@ -66,8 +66,7 @@ fn benchmark_logging(c: &mut Criterion) {
     for k in [1usize, 2, 4, 8] {
         group.throughput(Throughput::Elements(1000));
         group.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
-            let mut builder =
-                Logger::builder().format(logform::passthrough().into_pipeline());
+            let mut builder = Logger::builder().format(logform::passthrough().into_pipeline());
             for _ in 0..k {
                 builder = builder.transport(NoOpTransport);
             }
@@ -98,8 +97,7 @@ fn benchmark_logging(c: &mut Criterion) {
         for k in [1usize, 2, 4, 8, 16] {
             group.throughput(Throughput::Elements(1000));
             group.bench_with_input(BenchmarkId::new(*name, k), &k, |b, &k| {
-                let mut opts =
-                    LoggerOptions::new().format(logform::passthrough().into_pipeline());
+                let mut opts = LoggerOptions::new().format(logform::passthrough().into_pipeline());
                 for _ in 0..k {
                     opts = opts.transport(NoOpTransport);
                 }

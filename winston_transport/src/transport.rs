@@ -131,10 +131,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Leaving the returned future unresolved applies backpressure — the stream
     /// won't pull the next entry until it resolves. Returning `Err` surfaces to
     /// the stream as a write error.
-    fn log(
-        &mut self,
-        entry: FormattedEntry,
-    ) -> impl Future<Output = TransportResult<()>> + Send;
+    fn log(&mut self, entry: FormattedEntry) -> impl Future<Output = TransportResult<()>> + Send;
 
     /// Make every entry accepted so far durable. Called when the Logger flushes,
     /// after all earlier `log` calls have returned. A buffering sink drains its

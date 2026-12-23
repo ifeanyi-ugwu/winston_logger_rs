@@ -369,8 +369,7 @@ impl FanOutStats {
     /// `true` iff there was at least one target and none of them failed any
     /// batch.
     pub fn all_targets_clean(&self) -> bool {
-        !self.per_target_shipped.is_empty()
-            && self.per_target_failed.iter().all(|&n| n == 0)
+        !self.per_target_shipped.is_empty() && self.per_target_failed.iter().all(|&n| n == 0)
     }
 
     /// Consume the stats and produce a [`DrainReceipt`] *iff* every target
@@ -393,8 +392,8 @@ impl FanOutStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use crate::QuerySource;
+    use std::sync::{Arc, Mutex};
 
     /// Vec-backed source: yields one entry per `next` until exhausted.
     struct VecSource(std::vec::IntoIter<LogInfo>);
@@ -450,19 +449,14 @@ mod tests {
         let entries: Vec<LogInfo> = (0..7)
             .map(|i| LogInfo::new("info", &format!("entry {i}")))
             .collect();
-        let source: Box<dyn DynQuerySource> =
-            Box::new(VecSource(entries.into_iter()));
+        let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let target = CaptureIngest(Arc::clone(&captured));
 
-        let receipt = futures::executor::block_on(pipe_to_ingest(
-            source,
-            &target,
-            3,
-            thread_spawner,
-        ))
-        .expect("pipe_to_ingest");
+        let receipt =
+            futures::executor::block_on(pipe_to_ingest(source, &target, 3, thread_spawner))
+                .expect("pipe_to_ingest");
 
         assert_eq!(receipt.entries_shipped(), 7);
         let got = captured.lock().unwrap();
@@ -476,8 +470,7 @@ mod tests {
         let entries: Vec<LogInfo> = (0..5)
             .map(|i| LogInfo::new("info", &format!("e{i}")))
             .collect();
-        let source: Box<dyn DynQuerySource> =
-            Box::new(VecSource(entries.into_iter()));
+        let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
         let c1 = Arc::new(Mutex::new(Vec::new()));
         let c2 = Arc::new(Mutex::new(Vec::new()));
@@ -548,8 +541,7 @@ mod tests {
         let entries: Vec<LogInfo> = (0..4)
             .map(|i| LogInfo::new("info", &format!("e{i}")))
             .collect();
-        let source: Box<dyn DynQuerySource> =
-            Box::new(VecSource(entries.into_iter()));
+        let source: Box<dyn DynQuerySource> = Box::new(VecSource(entries.into_iter()));
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let good = CaptureIngest(Arc::clone(&captured));
@@ -671,13 +663,9 @@ mod tests {
 
         // Run 2: re-ship the whole source. Batch [e0,e1] ships AGAIN, then
         // [e2,e3]. Now e0,e1 are at the target twice.
-        let r2 = futures::executor::block_on(pipe_to_ingest(
-            four_entries(),
-            &target,
-            2,
-            thread_spawner,
-        ))
-        .expect("retry should succeed (the target only fails once)");
+        let r2 =
+            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner))
+                .expect("retry should succeed (the target only fails once)");
         assert_eq!(r2.entries_shipped(), 4);
         assert_eq!(
             target.plain_len(),
@@ -693,22 +681,14 @@ mod tests {
     fn at_least_once_idempotent_target_converges_on_retry() {
         let target = FailingTarget::new(/*fail_on_call*/ 2, /*idempotent*/ true);
 
-        let r1 = futures::executor::block_on(pipe_to_ingest(
-            four_entries(),
-            &target,
-            2,
-            thread_spawner,
-        ));
+        let r1 =
+            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner));
         assert!(r1.is_err());
         assert_eq!(target.deduped_len(), 2);
 
-        let r2 = futures::executor::block_on(pipe_to_ingest(
-            four_entries(),
-            &target,
-            2,
-            thread_spawner,
-        ))
-        .expect("retry should succeed");
+        let r2 =
+            futures::executor::block_on(pipe_to_ingest(four_entries(), &target, 2, thread_spawner))
+                .expect("retry should succeed");
         assert_eq!(r2.entries_shipped(), 4);
         assert_eq!(
             target.deduped_len(),

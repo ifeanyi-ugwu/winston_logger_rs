@@ -13,7 +13,9 @@ use crate::{
     logger::TransportHandle,
     logger_options::OverflowPolicy,
     mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
-    pipeline::{emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportStats, TransportStatsInner},
+    pipeline::{
+        emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportStats, TransportStatsInner,
+    },
     sink::{Offer, Pending, Sink},
 };
 
@@ -37,9 +39,7 @@ pub(crate) fn make_worker_builder<T>(transport: T) -> TransportWorkerBuilder
 where
     T: Transport,
 {
-    Box::new(move |mailbox_rx, done, stats| {
-        Box::pin(worker(transport, mailbox_rx, done, stats))
-    })
+    Box::new(move |mailbox_rx, done, stats| Box::pin(worker(transport, mailbox_rx, done, stats)))
 }
 
 /// Message from the offer path to a queue's worker.
@@ -237,7 +237,12 @@ impl Sink<FormattedEntry> for Queued {
             let (tx, rx) = oneshot::channel();
             // `push_blocking` rather than `try_push`, so the barrier always
             // lands, even when the mailbox is full.
-            if self.inner.mailbox_tx.push_blocking(SlotMessage::Flush(tx)).is_ok() {
+            if self
+                .inner
+                .mailbox_tx
+                .push_blocking(SlotMessage::Flush(tx))
+                .is_ok()
+            {
                 let _ = rx.await;
             }
         })
@@ -265,7 +270,10 @@ impl Pending for PendingPush {
     fn block(self: Box<Self>) {
         let PendingPush { queued, msg } = *self;
         if queued.mailbox_tx.push_blocking(msg).is_ok() {
-            queued.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+            queued
+                .stats
+                .dispatched_total
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -279,7 +287,10 @@ impl Pending for PendingPush {
             let sent = queued.mailbox_tx.send(msg).await;
             guard.disarm();
             if sent.is_ok() {
-                queued.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+                queued
+                    .stats
+                    .dispatched_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
         })
     }

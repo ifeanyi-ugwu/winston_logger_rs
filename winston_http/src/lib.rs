@@ -19,9 +19,7 @@ use logform::{FormattedEntry, LogInfo};
 use reqwest::Client;
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
-use winston_transport::{
-    content_id, DynIngestHandle, Transport, TransportError, TransportResult,
-};
+use winston_transport::{content_id, DynIngestHandle, Transport, TransportError, TransportResult};
 
 /// Flatten `entry` to JSON and stamp an `_id` field with its [`content_id`].
 /// The endpoint can dedup on `_id` to make a re-POST (after a crash-retry on
@@ -242,7 +240,6 @@ impl HttpTransportBuilder {
     }
 }
 
-
 /// Returns a `SpawnFn` that schedules tasks onto the *current* tokio runtime.
 ///
 /// Construct your `Logger` with this when registering an `HttpTransport`:
@@ -264,9 +261,9 @@ pub fn tokio_spawner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use logform::timestamp;
     #[allow(unused_imports)]
     use logform::Format;
-    use logform::timestamp;
     use serde_json::Value;
     use std::sync::Mutex;
     use std::{
@@ -355,7 +352,8 @@ mod tests {
                                 }
                             }
 
-                            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let response =
+                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                             let _ = stream.write_all(response.as_bytes());
                             let _ = stream.flush();
                         });
@@ -395,7 +393,10 @@ mod tests {
         let log = timestamp()
             .transform(LogInfo::new("info", "Test single log"))
             .unwrap();
-        writer.write(FormattedEntry::new(log, None)).await.expect("write");
+        writer
+            .write(FormattedEntry::new(log, None))
+            .await
+            .expect("write");
         writer.close().await.expect("close");
 
         // Give server thread a moment to record the request.
@@ -430,14 +431,23 @@ mod tests {
             .transform(LogInfo::new("error", "Test log 2 in batch"))
             .unwrap();
         // First two trigger a batch send (size=2).
-        writer.write(FormattedEntry::new(log1, None)).await.expect("write");
-        writer.write(FormattedEntry::new(log2, None)).await.expect("write");
+        writer
+            .write(FormattedEntry::new(log1, None))
+            .await
+            .expect("write");
+        writer
+            .write(FormattedEntry::new(log2, None))
+            .await
+            .expect("write");
 
         // Third stays buffered until close() drains it.
         let log3 = timestamp()
             .transform(LogInfo::new("info", "Test log for flush"))
             .unwrap();
-        writer.write(FormattedEntry::new(log3, None)).await.expect("write");
+        writer
+            .write(FormattedEntry::new(log3, None))
+            .await
+            .expect("write");
         writer.close().await.expect("close");
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -450,18 +460,12 @@ mod tests {
             .and_then(|v| v.as_array())
             .expect("first payload should be a 2-element array");
         assert_eq!(batch.len(), 2);
-        assert_eq!(
-            batch[0].get("level").and_then(Value::as_str),
-            Some("warn")
-        );
-        assert_eq!(
-            batch[1].get("level").and_then(Value::as_str),
-            Some("error")
-        );
+        assert_eq!(batch[0].get("level").and_then(Value::as_str), Some("warn"));
+        assert_eq!(batch[1].get("level").and_then(Value::as_str), Some("error"));
 
-        let flushed = received
-            .iter()
-            .find(|entry| entry.get("message").and_then(Value::as_str) == Some("Test log for flush"));
+        let flushed = received.iter().find(|entry| {
+            entry.get("message").and_then(Value::as_str) == Some("Test log for flush")
+        });
         assert!(flushed.is_some(), "flush-on-close drained log not found");
     }
 
@@ -475,8 +479,14 @@ mod tests {
         let log = timestamp()
             .transform(LogInfo::new("info", "buffered"))
             .unwrap();
-        transport.log(FormattedEntry::new(log, None)).await.expect("log");
-        assert!(received_data.lock().unwrap().is_empty(), "sent before the batch filled");
+        transport
+            .log(FormattedEntry::new(log, None))
+            .await
+            .expect("log");
+        assert!(
+            received_data.lock().unwrap().is_empty(),
+            "sent before the batch filled"
+        );
 
         transport.flush().await.expect("flush");
 
@@ -504,7 +514,10 @@ mod tests {
         let log = timestamp()
             .transform(LogInfo::new("info", "Test with custom headers"))
             .unwrap();
-        writer.write(FormattedEntry::new(log, None)).await.expect("write");
+        writer
+            .write(FormattedEntry::new(log, None))
+            .await
+            .expect("write");
         writer.close().await.expect("close");
 
         tokio::time::sleep(Duration::from_millis(100)).await;

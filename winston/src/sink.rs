@@ -301,7 +301,11 @@ mod tests {
 
         let offer = fanout.offer(7);
 
-        assert_eq!(*open.seen.lock().unwrap(), vec![7], "open child waited behind the full one");
+        assert_eq!(
+            *open.seen.lock().unwrap(),
+            vec![7],
+            "open child waited behind the full one"
+        );
         assert!(full.seen.lock().unwrap().is_empty());
         assert!(matches!(offer, Offer::Pending(_)));
         offer.block();
@@ -329,7 +333,10 @@ mod tests {
             Some(Arc::new(Drop_.into_pipeline())),
             WriteSink::new(Vec::<u8>::new()),
         );
-        assert!(matches!(sink.offer(LogInfo::new("info", "x")), Offer::Filtered));
+        assert!(matches!(
+            sink.offer(LogInfo::new("info", "x")),
+            Offer::Filtered
+        ));
     }
 
     /// `Vec<u8>` behind a shared handle, so the test can read what was written.
@@ -350,10 +357,16 @@ mod tests {
         let out = Shared::default();
         let sink = Formatted::new(None, WriteSink::new(out.clone()));
 
-        assert!(matches!(sink.offer(LogInfo::new("info", "hello")), Offer::Accepted));
+        assert!(matches!(
+            sink.offer(LogInfo::new("info", "hello")),
+            Offer::Accepted
+        ));
 
         let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-        assert!(written.contains("hello"), "line not written synchronously: {written:?}");
+        assert!(
+            written.contains("hello"),
+            "line not written synchronously: {written:?}"
+        );
         assert!(written.ends_with('\n'));
     }
 

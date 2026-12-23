@@ -47,7 +47,9 @@ fn test_transport_flush_failure() {
 
 #[test]
 fn test_logging_without_transports_then_adding() {
-    let logger = Logger::builder().format(logform::passthrough().into_pipeline()).build();
+    let logger = Logger::builder()
+        .format(logform::passthrough().into_pipeline())
+        .build();
 
     // Log without transports - should buffer
     logger.log(LogInfo::new("info", "Buffered message 1"));

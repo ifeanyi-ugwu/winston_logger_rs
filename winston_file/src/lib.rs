@@ -18,7 +18,6 @@ use winston_transport::{
     Transport, TransportError, TransportResult,
 };
 
-
 pub struct FileTransportOptions {
     pub filename: PathBuf,
 }
@@ -50,7 +49,6 @@ impl FileTransportBuilder {
         .expect("failed to open log file")
     }
 }
-
 
 /// File-backed transport.
 ///
@@ -176,10 +174,7 @@ impl FileRotateHandle {
     /// - The renamed file could conflict with an existing file. The renamed
     ///   path includes a timestamp + counter to make this practically
     ///   impossible.
-    pub fn rotate_and_drain<F, R>(
-        &self,
-        spawn_fn: F,
-    ) -> std::io::Result<FileDrain>
+    pub fn rotate_and_drain<F, R>(&self, spawn_fn: F) -> std::io::Result<FileDrain>
     where
         F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,
     {
@@ -310,10 +305,7 @@ impl FileDrain {
 /// Produce a never-before-seen path adjacent to `path`. Uses a microsecond
 /// timestamp + a small counter so concurrent calls don't collide.
 fn unique_renamed_path(path: &Path) -> std::io::Result<PathBuf> {
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("log");
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let ts = chrono::Utc::now().format("%Y%m%d%H%M%S%f").to_string();
     for counter in 0u32..1000 {
@@ -355,14 +347,14 @@ impl DynIngestHandle for FileIngestHandle {
                 // Ingested entries are structured `LogInfo`; write them as the
                 // JSON line `parse_log_entry` reads back, so File -> File proxy
                 // round-trips through the queryable on-disk format.
-                writeln!(&mut writer, "{}", entry.to_flat_value()).map_err(TransportError::other)?;
+                writeln!(&mut writer, "{}", entry.to_flat_value())
+                    .map_err(TransportError::other)?;
             }
             writer.flush().map_err(TransportError::other)?;
             Ok(())
         })
     }
 }
-
 
 /// Reads the underlying file line-by-line, enqueuing entries that match the
 /// query one at a time. Backpressure is handled by the `ReadableStream` the
@@ -463,7 +455,6 @@ impl QuerySource for FileSource {
     }
 }
 
-
 fn parse_log_entry(line: &str) -> Option<LogInfo> {
     let parsed: Value = serde_json::from_str(line).ok()?;
     let level = parsed["level"].as_str()?;
@@ -539,11 +530,10 @@ fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
     )
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{json, timestamp, FinalizeExt, Format};
+    use logform::{FinalizeExt, Format, json, timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use whatwg_streams::{CountQueuingStrategy, ReadableStream, WritableStream};
     use winston_transport::{BoxedQuerySource, TransportSink};
@@ -669,8 +659,14 @@ mod tests {
 
         // Phase 1: write two entries, then rotate.
         futures::executor::block_on(async {
-            writer.write(json_log("info", "before-rotate-1")).await.unwrap();
-            writer.write(json_log("info", "before-rotate-2")).await.unwrap();
+            writer
+                .write(json_log("info", "before-rotate-1"))
+                .await
+                .unwrap();
+            writer
+                .write(json_log("info", "before-rotate-2"))
+                .await
+                .unwrap();
         });
 
         let drain = rotate
@@ -697,7 +693,10 @@ mod tests {
 
         // Phase 2: live writer keeps going at the original path.
         futures::executor::block_on(async {
-            writer.write(json_log("warn", "after-rotate")).await.unwrap();
+            writer
+                .write(json_log("warn", "after-rotate"))
+                .await
+                .unwrap();
             writer.close().await.unwrap();
         });
 
@@ -746,10 +745,12 @@ mod tests {
 
         // After cleanup, nothing pending.
         std::fs::remove_file(&orphan_path).unwrap();
-        assert!(rotate
-            .list_pending_drains()
-            .expect("list_pending_drains")
-            .is_empty());
+        assert!(
+            rotate
+                .list_pending_drains()
+                .expect("list_pending_drains")
+                .is_empty()
+        );
 
         let _ = std::fs::remove_file(&path);
     }

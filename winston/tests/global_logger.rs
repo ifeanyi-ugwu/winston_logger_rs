@@ -135,7 +135,11 @@ fn test_global_flush() {
 #[serial]
 fn test_global_query() {
     if !winston::is_initialized() {
-        winston::init(Logger::builder().format(logform::timestamp().into_pipeline()).build());
+        winston::init(
+            Logger::builder()
+                .format(logform::timestamp().into_pipeline())
+                .build(),
+        );
     } else {
         // Reconfigure to ensure timestamp format is present
         winston::configure(Some(

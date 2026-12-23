@@ -123,7 +123,6 @@ impl LoggerOptions {
         self.levels = Some(LoggerLevels::new(levels));
         self
     }
-
 }
 
 impl Default for LoggerOptions {

@@ -24,9 +24,7 @@ use std::{
 
 use flate2::read::GzDecoder;
 use winston_file::FileSource;
-use winston_transport::{
-    proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery,
-};
+use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery};
 
 use crate::DailyRotateRotationHandle;
 
@@ -124,12 +122,12 @@ where
     // fly so they ship (and then get deleted) just like plain files. Anything
     // else is read as a plain JSON-lines file.
     let file = File::open(path).map_err(ShipError::Open)?;
-    let reader: Box<dyn BufRead + Send> =
-        if path.extension().and_then(|e| e.to_str()) == Some("gz") {
-            Box::new(BufReader::new(GzDecoder::new(file)))
-        } else {
-            Box::new(BufReader::new(file))
-        };
+    let reader: Box<dyn BufRead + Send> = if path.extension().and_then(|e| e.to_str()) == Some("gz")
+    {
+        Box::new(BufReader::new(GzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
     let source: Box<dyn DynQuerySource> =
         Box::new(FileSource::from_reader(reader, LogQuery::new()));
     let receipt = pipe_to_ingest(source, target, batch_size, move |fut| spawn_fn(fut))
@@ -174,7 +172,9 @@ impl std::fmt::Display for ShipError {
 /// Convenience reference to the rotated-files PathBuf list, in case a caller
 /// wants to inspect what would be shipped without actually doing it.
 #[doc(hidden)]
-pub fn list_rotated_for_test(rotation: &DailyRotateRotationHandle) -> std::io::Result<Vec<PathBuf>> {
+pub fn list_rotated_for_test(
+    rotation: &DailyRotateRotationHandle,
+) -> std::io::Result<Vec<PathBuf>> {
     rotation.list_rotated_files()
 }
 
@@ -258,11 +258,20 @@ mod tests {
 
         // Force two rotations by writing across one-second boundaries.
         drive(transport, |writer| async move {
-            writer.write(json_log("info", "first")).await.expect("write 1");
+            writer
+                .write(json_log("info", "first"))
+                .await
+                .expect("write 1");
             std::thread::sleep(std::time::Duration::from_secs(1));
-            writer.write(json_log("info", "second")).await.expect("write 2");
+            writer
+                .write(json_log("info", "second"))
+                .await
+                .expect("write 2");
             std::thread::sleep(std::time::Duration::from_secs(1));
-            writer.write(json_log("info", "third")).await.expect("write 3");
+            writer
+                .write(json_log("info", "third"))
+                .await
+                .expect("write 3");
             writer.close().await.expect("close");
         });
 
@@ -346,13 +355,9 @@ mod tests {
 
         let captured = Arc::new(Mutex::new(Vec::<LogInfo>::new()));
         let target = CaptureIngest(Arc::clone(&captured));
-        let stats = futures::executor::block_on(ship_rotated_files(
-            &rotation,
-            &target,
-            10,
-            thread_spawner,
-        ))
-        .expect("ship_rotated_files");
+        let stats =
+            futures::executor::block_on(ship_rotated_files(&rotation, &target, 10, thread_spawner))
+                .expect("ship_rotated_files");
 
         assert_eq!(stats.ship_failures, 0, "no ship failures expected");
         assert!(
@@ -363,7 +368,10 @@ mod tests {
 
         // Every .gz file we saw before is now gone.
         for p in &gz_before {
-            assert!(!p.exists(), "gz file should be deleted after shipping: {p:?}");
+            assert!(
+                !p.exists(),
+                "gz file should be deleted after shipping: {p:?}"
+            );
         }
 
         // Captured entries are real LogInfos (decompressed + parsed), not garbage.
@@ -418,7 +426,9 @@ mod tests {
         // Target: a real FileTransport at a different path. Its ingest_handle
         // appends each entry as a line.
         let dst = FileTransport::builder().filename(&dst_path).build();
-        let dst_ingest = dst.ingest_handle().expect("FileTransport has ingest_handle");
+        let dst_ingest = dst
+            .ingest_handle()
+            .expect("FileTransport has ingest_handle");
 
         let stats = futures::executor::block_on(ship_rotated_files(
             &rotation,
@@ -440,9 +450,7 @@ mod tests {
         let shipped_msgs: Vec<String> = dst_contents
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .filter_map(|v| {
-                v.get("message").and_then(|m| m.as_str().map(str::to_owned))
-            })
+            .filter_map(|v| v.get("message").and_then(|m| m.as_str().map(str::to_owned)))
             .collect();
         assert_eq!(
             shipped_msgs.len(),

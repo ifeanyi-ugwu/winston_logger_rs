@@ -88,10 +88,7 @@ async fn main() {
         .expect("ship pass 1");
     println!(
         "pass 1: shipped {} entries across {} files ({} ship-fail, {} delete-fail)",
-        stats1.entries_shipped,
-        stats1.files_shipped,
-        stats1.ship_failures,
-        stats1.delete_failures,
+        stats1.entries_shipped, stats1.files_shipped, stats1.ship_failures, stats1.delete_failures,
     );
 
     let stats2 = ship_rotated_files(&rotation, &*mongo_ingest, 50, spawn)
@@ -109,7 +106,10 @@ async fn main() {
         LogInfo::new("warn", "idempotency-demo b"),
     ];
     for _ in 0..3 {
-        mongo_ingest.ingest(dup_batch.clone()).await.expect("ingest");
+        mongo_ingest
+            .ingest(dup_batch.clone())
+            .await
+            .expect("ingest");
     }
     println!("re-ingested a 2-entry batch 3× via idempotent_ingest_handle — collection has 2 copies, not 6 (verify in Mongo)");
 

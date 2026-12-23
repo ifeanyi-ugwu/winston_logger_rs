@@ -37,7 +37,10 @@ impl Meta {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v)
+        self.0
+            .iter()
+            .find(|(k, _)| k.as_ref() == key)
+            .map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
@@ -100,8 +103,10 @@ fn ref_entry((k, v): &(MetaKey, Value)) -> (&str, &Value) {
     (k.as_ref(), v)
 }
 
-pub type MetaIter<'a> =
-    std::iter::Map<std::slice::Iter<'a, (MetaKey, Value)>, fn(&'a (MetaKey, Value)) -> (&'a str, &'a Value)>;
+pub type MetaIter<'a> = std::iter::Map<
+    std::slice::Iter<'a, (MetaKey, Value)>,
+    fn(&'a (MetaKey, Value)) -> (&'a str, &'a Value),
+>;
 
 impl<'a> IntoIterator for &'a Meta {
     type Item = (&'a str, &'a Value);

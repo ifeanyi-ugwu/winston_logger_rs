@@ -36,8 +36,7 @@ impl LoggerTransport {
     {
         // Extract the read-side handle *before* the transport gets sealed
         // into the writer builder closure (which moves it).
-        let query_handle: Option<Arc<dyn DynQueryHandle>> =
-            transport.query_handle().map(Arc::from);
+        let query_handle: Option<Arc<dyn DynQueryHandle>> = transport.query_handle().map(Arc::from);
 
         Self {
             builder: Arc::new(Mutex::new(Some(make_worker_builder(transport)))),
