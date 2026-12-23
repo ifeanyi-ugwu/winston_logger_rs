@@ -28,9 +28,12 @@ impl fmt::Display for FormattedEntry {
     }
 }
 
-/// Terminal stage of a format: renders a [`LogInfo`] to the string a string
-/// sink writes. Distinct from [`Format`] (a transform, `LogInfo -> LogInfo`)
-/// because a finalizer's output type is a `String`, not another `LogInfo`.
+/// Convenience for the common terminal step: render a [`LogInfo`] to the string
+/// a string sink writes. Every `Finalizer` is a
+/// `Format<LogInfo, Out = FormattedEntry>` that attaches the rendered string,
+/// so it chains after transforms and passes wherever a terminal format is
+/// accepted. Implement `Format` directly for a terminal step that needs the
+/// entry by value or drops entries.
 ///
 /// A structured sink has no finalizer and never pays to render. The built-in
 /// finalizers are [`json`](crate::json), [`simple`](crate::simple),
@@ -40,20 +43,33 @@ pub trait Finalizer: Send + Sync {
     fn finalize(&self, info: &LogInfo) -> Option<String>;
 }
 
+impl<F: Finalizer> Format<LogInfo> for F {
+    type Out = FormattedEntry;
+
+    fn transform(&self, info: LogInfo) -> Option<FormattedEntry> {
+        let rendered = self.finalize(&info);
+        Some(FormattedEntry { info, rendered })
+    }
+}
+
+/// A terminal format held by a [`FormatPipeline`].
+type Terminal = Arc<dyn Format<LogInfo, Out = FormattedEntry> + Send + Sync>;
+type Transforms = Arc<dyn Format<LogInfo, Out = LogInfo> + Send + Sync>;
+
 /// A complete format: an optional transform chain followed by an optional
 /// finalizer. Construct one with [`FinalizeExt::finalize`] (chain + finalizer),
 /// [`FinalizeExt::into_pipeline`] (transform-only), or by passing a bare
 /// finalizer through [`IntoFormatPipeline`].
 pub struct FormatPipeline {
-    transforms: Option<Arc<dyn Format<Input = LogInfo> + Send + Sync>>,
-    finalizer: Option<Arc<dyn Finalizer>>,
+    transforms: Option<Transforms>,
+    terminal: Option<Terminal>,
 }
 
 impl FormatPipeline {
-    fn from_finalizer(finalizer: Arc<dyn Finalizer>) -> Self {
+    fn from_terminal(terminal: Terminal) -> Self {
         Self {
             transforms: None,
-            finalizer: Some(finalizer),
+            terminal: Some(terminal),
         }
     }
 
@@ -62,7 +78,7 @@ impl FormatPipeline {
     /// only when a transform drops the entry. With no finalizer, `rendered` is
     /// `None` and no string is produced — a structured sink pays nothing.
     pub fn apply(&self, info: LogInfo) -> Option<FormattedEntry> {
-        Some(self.finalize(self.transform(info)?))
+        self.finalize(self.transform(info)?)
     }
 
     /// Run only the transform stage, leaving rendering for a later
@@ -82,20 +98,27 @@ impl FormatPipeline {
     }
 
     /// Run only the finalize stage against an already-transformed entry,
-    /// producing the [`FormattedEntry`] a sink writes. Pairs with
+    /// producing the [`FormattedEntry`] a sink writes, or `None` if the terminal
+    /// format drops the entry. Pairs with
     /// [`transform`](Self::transform); the transform chain is **not** re-run
     /// here. With no finalizer the `rendered` string is `None`.
-    pub fn finalize(&self, info: LogInfo) -> FormattedEntry {
-        let rendered = self.finalizer.as_ref().and_then(|f| f.finalize(&info));
-        FormattedEntry { info, rendered }
+    pub fn finalize(&self, info: LogInfo) -> Option<FormattedEntry> {
+        match &self.terminal {
+            Some(terminal) => terminal.transform(info),
+            None => Some(FormattedEntry {
+                info,
+                rendered: None,
+            }),
+        }
     }
 }
 
-/// Lift a value into a [`FormatPipeline`]. Implemented for any [`Finalizer`], so
-/// a bare finalizer (`json()`, a user finalizer) is a complete format. A
-/// transform-only format terminates explicitly via
+/// Lift a value into a [`FormatPipeline`]. Implemented for any
+/// `Format<LogInfo, Out = FormattedEntry>`, so a bare finalizer (`json()`), a
+/// chain ending in one (`timestamp().chain(json())`) or a user terminal format
+/// is a complete format. A transform-only format terminates explicitly via
 /// [`FinalizeExt::into_pipeline`]; Rust coherence forbids blanketing this over
-/// both `Format` and `Finalizer`, so the finalizer side takes the implicit path.
+/// both output types.
 pub trait IntoFormatPipeline {
     fn into_format_pipeline(self) -> FormatPipeline;
 }
@@ -106,21 +129,31 @@ impl IntoFormatPipeline for FormatPipeline {
     }
 }
 
-impl<F: Finalizer + 'static> IntoFormatPipeline for F {
+impl<F> IntoFormatPipeline for F
+where
+    F: Format<LogInfo, Out = FormattedEntry> + Send + Sync + 'static,
+{
     fn into_format_pipeline(self) -> FormatPipeline {
-        FormatPipeline::from_finalizer(Arc::new(self))
+        FormatPipeline::from_terminal(Arc::new(self))
     }
 }
 
 /// Terminates a transform chain. Blanket-implemented for every
-/// `Format<Input = LogInfo>`, so any transform — built-in or user — composes
-/// with any finalizer.
-pub trait FinalizeExt: Format<Input = LogInfo> + Sized + Send + Sync + 'static {
-    /// End the chain with `finalizer`: `timestamp().finalize(json())`.
-    fn finalize<F: Finalizer + 'static>(self, finalizer: F) -> FormatPipeline {
+/// `Format<LogInfo, Out = LogInfo>`, so any transform, built-in or user,
+/// composes with any terminal format.
+///
+/// `finalize` keeps the two stages separate, which lets a logger run a shared
+/// transform once per entry and render per transport. `chain` fuses them into
+/// one format and runs the transform again for each transport.
+pub trait FinalizeExt: Format<LogInfo, Out = LogInfo> + Sized + Send + Sync + 'static {
+    /// End the chain with `terminal`: `timestamp().finalize(json())`.
+    fn finalize<F>(self, terminal: F) -> FormatPipeline
+    where
+        F: Format<LogInfo, Out = FormattedEntry> + Send + Sync + 'static,
+    {
         FormatPipeline {
             transforms: Some(Arc::new(self)),
-            finalizer: Some(Arc::new(finalizer)),
+            terminal: Some(Arc::new(terminal)),
         }
     }
 
@@ -129,9 +162,9 @@ pub trait FinalizeExt: Format<Input = LogInfo> + Sized + Send + Sync + 'static {
     fn into_pipeline(self) -> FormatPipeline {
         FormatPipeline {
             transforms: Some(Arc::new(self)),
-            finalizer: None,
+            terminal: None,
         }
     }
 }
 
-impl<T: Format<Input = LogInfo> + Send + Sync + 'static> FinalizeExt for T {}
+impl<T: Format<LogInfo, Out = LogInfo> + Send + Sync + 'static> FinalizeExt for T {}

@@ -46,10 +46,10 @@ impl Timestamp {
     }
 }
 
-impl Format for Timestamp {
-    type Input = LogInfo;
+impl Format<LogInfo> for Timestamp {
+    type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         self.transform(info)
     }
 }

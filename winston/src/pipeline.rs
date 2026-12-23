@@ -350,14 +350,14 @@ impl Sink<Staged> for StagedFormat {
     fn offer(&self, staged: Staged) -> Offer {
         let enriched = (*staged.enriched).clone();
         let entry = match (&self.route_format, &self.global_format) {
-            (Some(rf), _) => match rf.transform(enriched) {
-                Some(transformed) => rf.finalize(transformed),
-                None => return Offer::Filtered,
-            },
+            (Some(rf), _) => rf.apply(enriched),
             (None, Some(gf)) => gf.finalize(enriched),
-            (None, None) => FormattedEntry::new(enriched, None),
+            (None, None) => Some(FormattedEntry::new(enriched, None)),
         };
-        self.inner.offer(entry)
+        match entry {
+            Some(entry) => self.inner.offer(entry),
+            None => Offer::Filtered,
+        }
     }
 
     fn flush(&self) -> BoxFuture<'_, ()> {

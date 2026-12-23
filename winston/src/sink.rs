@@ -322,8 +322,8 @@ mod tests {
     #[test]
     fn formatted_reports_a_dropped_entry_as_filtered() {
         struct Drop_;
-        impl logform::Format for Drop_ {
-            type Input = LogInfo;
+        impl logform::Format<LogInfo> for Drop_ {
+            type Out = LogInfo;
             fn transform(&self, _: LogInfo) -> Option<LogInfo> {
                 None
             }

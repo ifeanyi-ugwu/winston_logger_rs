@@ -52,10 +52,10 @@ fn strip_colors(input: &str) -> String {
     re.replace_all(input, "").to_string()
 }
 
-impl Format for Uncolorize {
-    type Input = LogInfo;
+impl Format<LogInfo> for Uncolorize {
+    type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<Self::Input> {
+    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         self.transform(info)
     }
 }

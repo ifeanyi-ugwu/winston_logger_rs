@@ -72,25 +72,22 @@ pub struct LogInfo {
 
 ## The `Format` Trait
 
-Formats implement the `Format` trait to transform log messages:
+A format maps an input to an output. A step that keeps the type (`timestamp`,
+`label`) has `Out = In`. A rendering step changes it: `json` takes a `LogInfo` and
+yields a `FormattedEntry`.
 
 ```rust
-pub trait Format {
-    type Input;
+pub trait Format<In> {
+    type Out;
 
-    /// Transforms the input log message, returning:
-    /// - `Some(LogInfo)` for transformed logs
-    /// - `None` to filter out the log (skip it)
-    fn transform(&self, input: Self::Input) -> Option<LogInfo>;
+    /// `None` filters the entry out.
+    fn transform(&self, input: In) -> Option<Self::Out>;
 
-    /// Chain two formats, applying one after another
+    /// Run `self`, then `next` on its output.
     fn chain<F>(self, next: F) -> ChainedFormat<Self, F>
     where
         Self: Sized,
-        F: Format<Input = Self::Input>,
-    {
-        ChainedFormat { first: self, next }
-    }
+        F: Format<Self::Out>;
 }
 ```
 
@@ -255,8 +252,8 @@ Example:
 ```rust
 struct IgnorePrivate;
 
-impl Format for IgnorePrivate {
-    type Input = LogInfo;
+impl Format<LogInfo> for IgnorePrivate {
+    type Out = LogInfo;
 
     fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         if let Some(private) = info.meta.get("private") {
@@ -274,13 +271,13 @@ When chained, subsequent formats will not run if any upstream returns `None`.
 
 ## Extending `logform`
 
-Implement `Format` for custom transformations over any input type:
+Implement `Format<In>` for custom transformations over any input type. `chain` checks that each step's output is the next step's input:
 
 ```rust
 struct UpperCase;
 
-impl Format for UpperCase {
-    type Input = String;
+impl Format<String> for UpperCase {
+    type Out = String;
 
     fn transform(&self, input: String) -> Option<String> {
         if input.is_empty() {

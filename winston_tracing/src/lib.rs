@@ -647,8 +647,8 @@ mod tests {
     #[test]
     fn direct_format_can_drop_entry() {
         struct DropAll;
-        impl Format for DropAll {
-            type Input = LogInfo;
+        impl Format<LogInfo> for DropAll {
+            type Out = LogInfo;
             fn transform(&self, _: LogInfo) -> Option<LogInfo> {
                 None
             }
@@ -673,8 +673,8 @@ mod tests {
     #[test]
     fn direct_format_can_mutate_entry() {
         struct AddField;
-        impl Format for AddField {
-            type Input = LogInfo;
+        impl Format<LogInfo> for AddField {
+            type Out = LogInfo;
             fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
                 info.meta
                     .insert("injected".to_string(), serde_json::json!(true));

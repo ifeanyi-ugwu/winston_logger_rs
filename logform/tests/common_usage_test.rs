@@ -41,3 +41,14 @@ fn test_json() {
         .expect("JSON format finalize failed");
     println!("JSON format: {}", rendered);
 }
+
+#[test]
+fn a_chain_ending_in_a_finalizer_is_a_complete_format() {
+    use logform::{json, timestamp, FormatPipeline, IntoFormatPipeline, LogInfo};
+
+    let pipeline: FormatPipeline = timestamp().chain(json()).into_format_pipeline();
+    let entry = pipeline.apply(LogInfo::new("info", "hi")).unwrap();
+
+    assert!(entry.info.meta.contains_key("timestamp"));
+    assert!(entry.rendered.unwrap().contains("\"message\":\"hi\""));
+}

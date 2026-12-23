@@ -892,8 +892,8 @@ mod tests {
 
     /// A transform that stamps `meta[key] = value`, to observe composition.
     struct Stamp(&'static str, &'static str);
-    impl logform::Format for Stamp {
-        type Input = LogInfo;
+    impl logform::Format<LogInfo> for Stamp {
+        type Out = LogInfo;
         fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
             info.meta.insert(self.0, serde_json::Value::from(self.1));
             Some(info)
@@ -902,8 +902,8 @@ mod tests {
 
     /// A transform that counts how many times it runs, to observe Layer 1.
     struct CountingTransform(Arc<std::sync::atomic::AtomicU64>);
-    impl logform::Format for CountingTransform {
-        type Input = LogInfo;
+    impl logform::Format<LogInfo> for CountingTransform {
+        type Out = LogInfo;
         fn transform(&self, info: LogInfo) -> Option<LogInfo> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(info)

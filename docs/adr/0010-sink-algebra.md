@@ -69,14 +69,20 @@ Signatures are sketches. Names and exact bounds are settled at implementation.
 ### L1 Format
 
 ```rust
-trait Format<In> { type Out; fn format(&self, input: In) -> Option<Self::Out>; }
+trait Format<In> { type Out; fn transform(&self, input: In) -> Option<Self::Out>; }
 // timestamp(): LogInfo -> LogInfo      json(): LogInfo -> FormattedEntry
 ```
 
-Replaces `Format`, `Finalizer`, `FinalizeExt` and `IntoFormatPipeline`. A structured
+`chain` requires each step's output to be the next step's input. A structured
 transport takes `LogInfo` and a string transport takes `FormattedEntry`, so a
-structured sink never pays to render. `.finalize()` stays as a deprecated alias of
-`.chain()` for one release.
+structured sink never pays to render.
+
+`Finalizer` remains as a convenience for steps that only render a string: every
+`Finalizer` is a `Format<LogInfo, Out = FormattedEntry>`. `FormatPipeline` and
+`FinalizeExt::finalize` remain. They keep the shared transform stage apart from the
+per-transport terminal stage, so a logger runs `timestamp` once per entry
+([ADR 0008](0008-two-pass-format-composition.md)). `timestamp().chain(json())` is a
+complete format too, but it fuses the stages and runs the transform per transport.
 
 ### L2 Transport
 
