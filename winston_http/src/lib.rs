@@ -126,12 +126,16 @@ impl Transport for HttpTransport {
         Ok(())
     }
 
-    async fn close(mut self) -> TransportResult<()> {
+    async fn flush(&mut self) -> TransportResult<()> {
         if !self.buffer.is_empty() {
             let to_send: Vec<LogInfo> = self.buffer.drain(..).collect();
             self.send_logs(&to_send).await?;
         }
         Ok(())
+    }
+
+    async fn close(mut self) -> TransportResult<()> {
+        self.flush().await
     }
 
     fn ingest_handle(&self) -> Option<Box<dyn DynIngestHandle>> {
@@ -459,6 +463,25 @@ mod tests {
             .iter()
             .find(|entry| entry.get("message").and_then(Value::as_str) == Some("Test log for flush"));
         assert!(flushed.is_some(), "flush-on-close drained log not found");
+    }
+
+    #[tokio::test]
+    async fn flush_posts_the_partial_batch() {
+        let received_data = Arc::new(Mutex::new(Vec::new()));
+        let port = run_mock_server(received_data.clone(), None);
+        let url = format!("http://127.0.0.1:{}", port);
+
+        let mut transport = HttpTransport::builder().url(&url).batch_size(10).build();
+        let log = timestamp()
+            .transform(LogInfo::new("info", "buffered"))
+            .unwrap();
+        transport.log(FormattedEntry::new(log, None)).await.expect("log");
+        assert!(received_data.lock().unwrap().is_empty(), "sent before the batch filled");
+
+        transport.flush().await.expect("flush");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(received_data.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
