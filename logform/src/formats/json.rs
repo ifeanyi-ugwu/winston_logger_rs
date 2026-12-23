@@ -1,20 +1,50 @@
 use crate::{Finalizer, LogInfo};
-use serde_json::{Map, Value};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::Value;
+use smallvec::SmallVec;
 
 pub struct JsonFormat;
 
 impl Finalizer for JsonFormat {
     fn finalize(&self, info: &LogInfo) -> Option<String> {
-        let mut log_object = Map::new();
+        serde_json::to_string(&Flat(info)).ok()
+    }
+}
 
-        log_object.insert("level".to_string(), Value::String(info.level.clone()));
-        log_object.insert("message".to_string(), Value::String(info.message.clone()));
+/// A [`LogInfo`] as one object with the metadata beside `level` and `message`,
+/// serialized from borrows. A metadata entry under either name replaces it.
+struct Flat<'a>(&'a LogInfo);
 
-        for (key, value) in &info.meta {
-            log_object.insert(key.to_string(), value.clone());
+enum Field<'a> {
+    Text(&'a str),
+    Value(&'a Value),
+}
+
+impl Serialize for Flat<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let info = self.0;
+        let mut fields: SmallVec<[(&str, Field); 12]> = info
+            .meta
+            .iter()
+            .map(|(key, value)| (key, Field::Value(value)))
+            .collect();
+        for (key, text) in [("level", &info.level), ("message", &info.message)] {
+            if !info.meta.contains_key(key) {
+                fields.push((key, Field::Text(text)));
+            }
         }
+        // Sorted keys keep the output the same whether or not another crate in
+        // the build turns on serde_json's `preserve_order`.
+        fields.sort_unstable_by_key(|&(key, _)| key);
 
-        Some(Value::Object(log_object).to_string())
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, field) in &fields {
+            match field {
+                Field::Text(text) => map.serialize_entry(key, text)?,
+                Field::Value(value) => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
     }
 }
 
@@ -92,6 +122,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn keys_are_sorted_and_metadata_replaces_level_and_message() {
+        let info = LogInfo::new("info", "replaced")
+            .with_meta("zeta", 1)
+            .with_meta("message", "from meta")
+            .with_meta("alpha", 2);
+
+        assert_eq!(
+            JsonFormat.finalize(&info).unwrap(),
+            r#"{"alpha":2,"level":"info","message":"from meta","zeta":1}"#
+        );
+    }
 
     #[test]
     fn test_json_format() {
