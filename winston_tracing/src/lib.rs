@@ -2,14 +2,11 @@ use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
 use std::{sync::Arc, time::Instant};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
-use whatwg_streams::{CountQueuingStrategy, WritableStream};
-use winston::{Logger, SpawnFn};
-use winston_transport::{Transport, TransportSink};
+use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn};
+use winston_transport::Transport;
 
-/// Type-erased per-transport enqueue closure used by [`DirectLayer`]. Captures
-/// a typed `WritableStreamDefaultWriter` so each `Transport` impl can have its
-/// own concrete sink type while still living together in a `Vec`.
-type EnqueueFn = Box<dyn Fn(FormattedEntry) + Send + Sync>;
+/// Mailbox depth of each transport added with [`DirectLayerBuilder::transport`].
+const DIRECT_QUEUE_CAPACITY: usize = 1024;
 
 struct SpanFields(Meta);
 
@@ -158,13 +155,19 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 }
 
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
-/// directly into one or more transports — no [`Logger`] required.
+/// directly into one or more sinks — no [`Logger`] required.
 ///
-/// Each transport runs its own per-transport `WritableStream` task, spawned
-/// via the `SpawnFn` you pass to the builder. Events fan out via the writers'
-/// fire-and-forget `enqueue`, so the tracing callback returns immediately.
-/// A slow transport applies backpressure on its own writer's queue without
-/// blocking other transports.
+/// The layer is a [`Formatted`] stage over a [`Fanout`] of [`Sink`]s, the same
+/// pieces the [`Logger`] is built from. Each transport added with
+/// [`transport`](DirectLayerBuilder::transport) gets its own bounded queue and
+/// worker task, spawned via the `SpawnFn` passed to the builder. The queue
+/// drops the newest entry when full, so the tracing callback never blocks on a
+/// slow transport and one slow transport never delays another. Drops are
+/// counted in [`Queued::stats`].
+///
+/// A sink added with [`sink`](DirectLayerBuilder::sink) is offered every entry
+/// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
+/// the callback block until it delivers.
 ///
 /// # Example
 ///
@@ -184,9 +187,10 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 ///
 /// tracing::info!(user_id = 42, "user logged in");
 /// ```
+#[derive(Clone)]
 pub struct DirectLayer {
-    format: Option<Arc<FormatPipeline>>,
-    transports: Vec<EnqueueFn>,
+    sink: Arc<Formatted<Fanout<FormattedEntry>>>,
+    has_sinks: bool,
     min_level: Option<LevelFilter>,
 }
 
@@ -195,22 +199,29 @@ impl DirectLayer {
         DirectLayerBuilder {
             spawn_fn,
             format: None,
-            transports: Vec::new(),
+            sinks: Vec::new(),
             min_level: None,
         }
+    }
+
+    /// Block until every event emitted so far has been written by every
+    /// transport and flushed. Clones share the sinks, so keep a clone before
+    /// handing the layer to the subscriber.
+    pub fn flush(&self) {
+        futures::executor::block_on(self.sink.flush());
     }
 }
 
 pub struct DirectLayerBuilder {
     spawn_fn: SpawnFn,
     format: Option<Arc<FormatPipeline>>,
-    transports: Vec<EnqueueFn>,
+    sinks: Vec<Arc<dyn Sink<FormattedEntry>>>,
     min_level: Option<LevelFilter>,
 }
 
 impl DirectLayerBuilder {
     /// Set the logform format pipeline. All events pass through this before
-    /// reaching transports. A format that returns `None` silently drops the entry.
+    /// reaching sinks. A format that returns `None` drops the entry.
     pub fn format<F>(mut self, format: F) -> Self
     where
         F: logform::IntoFormatPipeline,
@@ -219,35 +230,33 @@ impl DirectLayerBuilder {
         self
     }
 
-    /// Add a transport. Each call spawns a per-transport `WritableStream`
-    /// task using the builder's `SpawnFn`. Multiple transports each receive
-    /// every (post-format) entry.
-    pub fn transport<T>(mut self, transport: T) -> Self
+    /// Add a transport behind its own bounded queue and worker task. Multiple
+    /// transports each receive every (post-format) entry.
+    pub fn transport<T>(self, transport: T) -> Self
     where
         T: Transport,
     {
-        let spawn_for_stream = Arc::clone(&self.spawn_fn);
-        let stream = WritableStream::builder(TransportSink(transport))
-            .strategy(CountQueuingStrategy::new(1024))
-            .spawn(move |fut| spawn_for_stream(fut));
-        let (locked, writer) = stream
-            .get_writer()
-            .expect("DirectLayer: failed to acquire writer for transport");
+        let queued = Queued::new(
+            transport,
+            &self.spawn_fn,
+            DIRECT_QUEUE_CAPACITY,
+            OverflowPolicy::DropNewest,
+        );
+        self.sink(queued)
+    }
 
-        // Move `locked` and `writer` into the closure together — `_locked`
-        // keeps the writer's exclusivity for as long as the closure (and
-        // therefore the DirectLayer) is alive.
-        let enqueue: EnqueueFn = Box::new(move |entry: FormattedEntry| {
-            // Held only to keep the lock alive.
-            let _ = &locked;
-            let _ = writer.enqueue(entry);
-        });
-        self.transports.push(enqueue);
+    /// Add any sink, such as a [`Queued`] with a different overflow policy or a
+    /// [`WriteSink`](winston::WriteSink).
+    pub fn sink<S>(mut self, sink: S) -> Self
+    where
+        S: Sink<FormattedEntry> + 'static,
+    {
+        self.sinks.push(Arc::new(sink));
         self
     }
 
     /// Set the minimum log level. Events below this level are filtered out
-    /// before any format or transport runs.
+    /// before any format or sink runs.
     ///
     /// Accepts the same strings as Winston: `"error"`, `"warn"`, `"info"`,
     /// `"debug"`, `"trace"`.
@@ -258,8 +267,8 @@ impl DirectLayerBuilder {
 
     pub fn build(self) -> DirectLayer {
         DirectLayer {
-            format: self.format,
-            transports: self.transports,
+            has_sinks: !self.sinks.is_empty(),
+            sink: Arc::new(Formatted::new(self.format, Fanout::new(self.sinks))),
             min_level: self.min_level,
         }
     }
@@ -321,25 +330,11 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if self.transports.is_empty() {
+        if !self.has_sinks {
             return;
         }
-
         let info = build_log_info(event, &ctx);
-
-        let entry = match &self.format {
-            Some(fmt) => match fmt.apply(info) {
-                Some(e) => e,
-                None => return,
-            },
-            None => FormattedEntry::new(info, None),
-        };
-
-        // Fire-and-forget enqueue per transport. Backpressure is per-stream;
-        // a slow transport doesn't block the others.
-        for enqueue in &self.transports {
-            enqueue(entry.clone());
-        }
+        self.sink.offer(info).block();
     }
 }
 struct SpanCreatedAt(Instant);
@@ -753,6 +748,68 @@ mod tests {
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0].level, "warn");
         assert_eq!(logs[1].level, "error");
+    }
+
+    #[test]
+    fn direct_flush_waits_for_delivery() {
+        let (transport, captured) = capture();
+        let layer = DirectLayer::builder(default_spawner()).transport(transport).build();
+        let _guard = tracing_subscriber::registry()
+            .with(layer.clone())
+            .set_default();
+
+        for i in 0..50 {
+            tracing::info!(i, "event");
+        }
+        layer.flush();
+
+        assert_eq!(captured.lock().unwrap().len(), 50);
+    }
+
+    #[test]
+    fn direct_accepts_any_sink() {
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _guard = tracing_subscriber::registry()
+            .with(
+                DirectLayer::builder(default_spawner())
+                    .sink(winston::WriteSink::new(Shared(Arc::clone(&out))))
+                    .build(),
+            )
+            .set_default();
+
+        tracing::info!("synchronous line");
+
+        // No drain: a WriteSink has no queue, so the line is there on return.
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("synchronous line"), "got {written:?}");
+    }
+
+    #[test]
+    fn direct_dropping_the_layer_still_delivers_queued_entries() {
+        let (transport, captured) = capture();
+        {
+            let _guard = tracing_subscriber::registry()
+                .with(DirectLayer::builder(default_spawner()).transport(transport).build())
+                .set_default();
+            for _ in 0..50 {
+                tracing::info!("queued");
+            }
+        }
+        drain();
+
+        assert_eq!(captured.lock().unwrap().len(), 50);
     }
 
     #[test]

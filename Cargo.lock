@@ -4335,11 +4335,11 @@ dependencies = [
 name = "winston_tracing"
 version = "0.1.2-dev"
 dependencies = [
+ "futures",
  "logform",
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "whatwg_streams",
  "winston",
  "winston_transport",
 ]
