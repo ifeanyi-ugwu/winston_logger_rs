@@ -67,6 +67,18 @@ pub(crate) enum TryPushError<T> {
     Closed(T),
 }
 
+/// Outcome of [`MailboxSender::force_push_dropping_oldest`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ForcePush<T> {
+    /// Queue had room; nothing evicted.
+    Pushed,
+    /// Queue was full; the returned message was evicted to make room.
+    Evicted(T),
+    /// Queue was full of messages that must not be evicted; the new message
+    /// was not pushed.
+    Rejected(T),
+}
+
 #[derive(Debug)]
 pub(crate) struct SendError<T>(#[allow(dead_code)] pub T);
 
@@ -111,19 +123,30 @@ impl<T> MailboxSender<T> {
         Ok(())
     }
 
-    /// Non-blocking push that overwrites the head when full. Returns the
-    /// popped (now-dropped) message if one was evicted to make room.
-    pub(crate) fn force_push_dropping_oldest(&self, msg: T) -> Option<T> {
+    /// Non-blocking push for `DropOldest`: when full, evicts the oldest message
+    /// `droppable` accepts and pushes `msg`. Messages `droppable` rejects
+    /// (control messages) are never evicted; when the queue holds nothing
+    /// droppable, `msg` is handed back as [`ForcePush::Rejected`].
+    pub(crate) fn force_push_dropping_oldest(
+        &self,
+        msg: T,
+        droppable: impl Fn(&T) -> bool,
+    ) -> ForcePush<T> {
         let mut q = self.inner.queue.lock();
-        let dropped = if q.len() >= self.inner.capacity {
-            q.pop_front()
-        } else {
-            None
-        };
+        let mut evicted = None;
+        if q.len() >= self.inner.capacity {
+            match q.iter().position(|m| droppable(m)) {
+                Some(idx) => evicted = q.remove(idx),
+                None => return ForcePush::Rejected(msg),
+            }
+        }
         q.push_back(msg);
         drop(q);
         self.inner.consumer_waker.wake();
-        dropped
+        match evicted {
+            Some(old) => ForcePush::Evicted(old),
+            None => ForcePush::Pushed,
+        }
     }
 
     /// Synchronous push that parks the calling thread on a `Condvar` when
@@ -257,7 +280,7 @@ mod tests {
         let (mut tx, mut rx) = channel::<u32>(2);
         tx.try_push(1).unwrap();
         tx.try_push(2).unwrap();
-        assert_eq!(tx.force_push_dropping_oldest(3), Some(1));
+        assert_eq!(tx.force_push_dropping_oldest(3, |_| true), ForcePush::Evicted(1));
         let drained: Vec<u32> = block_on(async {
             let mut v = Vec::new();
             v.push(rx.next().await.unwrap());
@@ -270,8 +293,32 @@ mod tests {
     #[test]
     fn force_push_when_not_full_drops_nothing() {
         let (mut tx, _rx) = channel::<u32>(4);
-        assert_eq!(tx.force_push_dropping_oldest(1), None);
-        assert_eq!(tx.force_push_dropping_oldest(2), None);
+        assert_eq!(tx.force_push_dropping_oldest(1, |_| true), ForcePush::Pushed);
+        assert_eq!(tx.force_push_dropping_oldest(2, |_| true), ForcePush::Pushed);
+    }
+
+    #[test]
+    fn force_push_never_evicts_a_non_droppable_message() {
+        // 0 stands in for a control message (flush/close barrier).
+        let (tx, mut rx) = channel::<u32>(2);
+        tx.try_push(0).unwrap();
+        tx.try_push(7).unwrap();
+        let droppable = |m: &u32| *m != 0;
+        assert_eq!(tx.force_push_dropping_oldest(8, droppable), ForcePush::Evicted(7));
+        let drained: Vec<u32> = block_on(async {
+            vec![rx.next().await.unwrap(), rx.next().await.unwrap()]
+        });
+        assert_eq!(drained, vec![0, 8]);
+    }
+
+    #[test]
+    fn force_push_rejects_when_only_control_messages_are_queued() {
+        let (tx, _rx) = channel::<u32>(1);
+        tx.try_push(0).unwrap();
+        assert_eq!(
+            tx.force_push_dropping_oldest(5, |m| *m != 0),
+            ForcePush::Rejected(5)
+        );
     }
 
     #[test]

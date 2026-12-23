@@ -22,7 +22,7 @@ use crate::{
     logger_levels::LoggerLevels,
     logger_options::OverflowPolicy,
     logger_transport::LoggerTransport,
-    mailbox::{self, MailboxReceiver, MailboxSender, TryPushError},
+    mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
 };
 
 /// Snapshot of a transport's lifetime counters.
@@ -264,6 +264,14 @@ where
 /// per-transport queue high-water mark at call time (the latter taken from
 /// the `LoggerTransport`'s `queue_capacity`), spawns the `WritableStream`
 /// pump task, and returns the sink-erased writer.
+impl SlotMessage {
+    /// Only log entries may be evicted by `DropOldest`; barriers carry an ack
+    /// or a teardown that must reach the pump.
+    pub(crate) fn is_droppable(&self) -> bool {
+        matches!(self, SlotMessage::Entry(_))
+    }
+}
+
 pub type TransportWriterBuilder =
     Box<dyn FnOnce(SpawnFn, usize) -> Box<dyn ErasedWriter> + Send>;
 
@@ -689,9 +697,23 @@ impl Routing {
                         None
                     }
                     OverflowPolicy::DropOldest => {
-                        let _evicted = slot.mailbox_tx.force_push_dropping_oldest(msg);
-                        slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                        slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
+                        match slot
+                            .mailbox_tx
+                            .force_push_dropping_oldest(msg, SlotMessage::is_droppable)
+                        {
+                            ForcePush::Pushed => {
+                                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ForcePush::Evicted(_) => {
+                                slot.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+                                slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Mailbox holds only flush/close barriers: the new entry
+                            // is the one dropped.
+                            ForcePush::Rejected(_) => {
+                                slot.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         None
                     }
                 }
