@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 and 2 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Proposed. Migration steps 1 to 3 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
@@ -267,8 +267,13 @@ shows 10-20x the involuntary context switches and system time. Spinning before p
 removes the system time but multiplies user CPU and does not reduce wall time, so the worker
 parks directly. The `queue_depth` benchmark swept the removed high-water mark and was deleted.
 
-A prototype of `Sink` and `Offer` against `DirectLayer` and `WriteSink` gates the public
-signatures in step 3.
+Step 3 prototype and benchmark. `Sink`, `Offer` and `Pending` carry `Queued` (a queue and
+worker), `Fanout`, `Formatted`, `WriteSink` and the Logger's own level gate and two-pass
+format stage without change, and `DirectLayer` is a `Formatted` stage over a `Fanout` of
+sinks. Against the step 2 commit (alternating probe, medians): within noise on `single` and
+`pooled(4)` up to 4 transports, `pooled(4)` +10% and +14% wall at 8 and 16 transports with
+CPU +8-10%, and the default spawner +3% at one transport and +13% at four. The added cost is
+the per-route `Staged` clone and two virtual calls.
 
 ## Migration
 
