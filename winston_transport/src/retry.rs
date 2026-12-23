@@ -65,9 +65,14 @@ where
     T: Transport<E>,
 {
     const MEDIUM: Medium = T::MEDIUM;
+    const BATCHED: bool = T::BATCHED;
 
     async fn log(&mut self, entry: E) -> TransportResult<()> {
         retrying!(self, self.inner.log(entry.clone()))
+    }
+
+    async fn log_batch(&mut self, entries: Vec<E>) -> TransportResult<()> {
+        retrying!(self, self.inner.log_batch(entries.clone()))
     }
 
     async fn flush(&mut self) -> TransportResult<()> {

@@ -14,6 +14,7 @@ struct Gated {
 
 impl Transport for Gated {
     const MEDIUM: Medium = Medium::Local;
+    const BATCHED: bool = true;
 
     async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
         if self.first {

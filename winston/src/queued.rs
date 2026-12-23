@@ -95,27 +95,31 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
             SlotMessage::Entry(entry) => {
                 let first = E::from_formatted(entry);
                 // A lone entry is written without allocating a batch.
-                let result = match mailbox_rx.try_next() {
-                    None => transport.log(first).await,
-                    Some(SlotMessage::Entry(second)) => {
-                        let mut batch = vec![first, E::from_formatted(second)];
-                        while batch.len() < MAX_BATCH {
-                            match mailbox_rx.try_next() {
-                                Some(SlotMessage::Entry(next)) => {
-                                    batch.push(E::from_formatted(next))
+                let result = if !T::BATCHED {
+                    transport.log(first).await
+                } else {
+                    match mailbox_rx.try_next() {
+                        None => transport.log(first).await,
+                        Some(SlotMessage::Entry(second)) => {
+                            let mut batch = vec![first, E::from_formatted(second)];
+                            while batch.len() < MAX_BATCH {
+                                match mailbox_rx.try_next() {
+                                    Some(SlotMessage::Entry(next)) => {
+                                        batch.push(E::from_formatted(next))
+                                    }
+                                    Some(barrier) => {
+                                        carried = Some(barrier);
+                                        break;
+                                    }
+                                    None => break,
                                 }
-                                Some(barrier) => {
-                                    carried = Some(barrier);
-                                    break;
-                                }
-                                None => break,
                             }
+                            transport.log_batch(batch).await
                         }
-                        transport.log_batch(batch).await
-                    }
-                    Some(barrier) => {
-                        carried = Some(barrier);
-                        transport.log(first).await
+                        Some(barrier) => {
+                            carried = Some(barrier);
+                            transport.log(first).await
+                        }
                     }
                 };
                 if let Err(err) = result {

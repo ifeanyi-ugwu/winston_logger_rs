@@ -145,11 +145,18 @@ pub trait Transport<E = FormattedEntry>: Send + Sync + 'static {
     /// the stream as a write error.
     fn log(&mut self, entry: E) -> impl Future<Output = TransportResult<()>> + Send;
 
+    /// Whether the worker hands this transport queued entries in batches
+    /// through [`log_batch`](Transport::log_batch). Set it to `true` only with a
+    /// `log_batch` that has a bulk path. A transport that leaves it `false` gets
+    /// one `log` call per entry, so each failure is reported on its own.
+    const BATCHED: bool = false;
+
     /// Write several entries that were already waiting when the worker woke.
     /// A transport with a bulk path (a database `insert_many`, one HTTP
-    /// request) overrides this. The default calls [`log`](Transport::log) for
-    /// each entry, keeps going after a failure and returns the first error, so
-    /// one bad entry does not discard the rest.
+    /// request) overrides this and sets [`BATCHED`](Transport::BATCHED). The
+    /// default calls [`log`](Transport::log) for each entry, keeps going after a
+    /// failure and returns the first error. An error from a batch is reported
+    /// once, whatever the number of entries it covered.
     fn log_batch(&mut self, entries: Vec<E>) -> impl Future<Output = TransportResult<()>> + Send
     where
         E: Send,

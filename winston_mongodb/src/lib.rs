@@ -136,6 +136,7 @@ impl MongoDBTransport {
 
 impl Transport for MongoDBTransport {
     const MEDIUM: Medium = Medium::Remote;
+    const BATCHED: bool = true;
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         self.log_batch(vec![entry]).await
