@@ -1,6 +1,6 @@
 # ADR 0010 — Sink algebra
 
-**Status:** Proposed. Migration steps 1 to 6 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
+**Status:** Accepted. Migration steps 1 to 6 are implemented. Supersedes [ADR 0004](0004-two-tasks-per-transport.md) and
 [ADR 0007](0007-shallow-writablestream-high-water-mark.md) when step 2 of the
 [Migration](#migration) ships. Amends [ADR 0002](0002-direct-dispatch-backpressure.md)
 (the per-slot mailbox stays; its owner changes) and [ADR 0005](0005-loginfo-data-model-and-formattedentry-boundary.md)
@@ -108,7 +108,9 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
   `Transport<LogInfo>`, registered with `LoggerTransport::structured`, skips the
   terminal format.
 - `log_batch` receives the entries that were already queued when the worker woke, up to
-  64. The default calls `log` for each. A store with a bulk path overrides it.
+  64. It applies only to a transport that sets `BATCHED = true`, which a store with a bulk
+  path does. Every other transport gets one `log` call per entry, so each failure is
+  reported on its own and the worker does no extra queue read.
 - `winston_transport` has no streams dependency.
 
 ### L3 Queue

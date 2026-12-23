@@ -365,8 +365,8 @@ impl FanOutStats {
 mod tests {
     use super::*;
     use crate::{QuerySource, TransportError};
-    use std::{future::Future, pin::Pin};
     use std::sync::{Arc, Mutex};
+    use std::{future::Future, pin::Pin};
 
     /// Vec-backed source: yields one entry per `next` until exhausted.
     struct VecSource(std::vec::IntoIter<LogInfo>);

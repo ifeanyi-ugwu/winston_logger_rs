@@ -1,0 +1,41 @@
+# winston_streams
+
+Adapters between [winston](../winston) transports and
+[WHATWG streams](https://crates.io/crates/whatwg_streams). The logger core does not
+depend on streams; this crate connects the two at the edge.
+
+## Install
+
+```toml
+[dependencies]
+winston_streams = "0.1"
+```
+
+## What it provides
+
+| Item | Direction |
+|---|---|
+| `TransportSink` | a `Transport` driven through a `WritableStream` |
+| `SinkTransport` | a `WritableSink` run as a `Transport` |
+| `readable` | a query source exposed as a `ReadableStream` |
+| `transform_stream` | a `Format<LogInfo>` run as a `TransformStream` |
+
+A stream error is terminal. A `SinkTransport` whose sink fails therefore fails every
+later write, where a native transport reports the error and carries on.
+`SinkTransport` is `Medium::Local`; override the overflow policy on its
+`LoggerTransport` for a remote sink.
+
+## Use an existing sink as a transport
+
+```rust,ignore
+use winston::{default_spawner, Logger};
+use winston_streams::SinkTransport;
+
+let logger = Logger::builder()
+    .transport(SinkTransport::new(my_writable_sink, |fut| default_spawner()(fut)))
+    .build();
+```
+
+## License
+
+MIT

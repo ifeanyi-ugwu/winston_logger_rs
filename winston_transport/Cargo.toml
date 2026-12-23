@@ -1,6 +1,6 @@
 [package]
 name = "winston_transport"
-version = "0.7.2-dev"
+version = "0.8.0-dev"
 edition = "2021"
 description = "winston-transport for rust"
 license = "MIT"
