@@ -2,6 +2,12 @@
 
 **Status:** Investigation log / measured and declined
 
+## In short
+
+Waiting before parking makes winston score better in one artificial test, the
+one that discards its output, and costs a little in normal use. Parking at once
+loses nothing an application would notice.
+
 ## Summary
 
 A queued transport's worker parks as soon as its queue empties. Waiting up to
