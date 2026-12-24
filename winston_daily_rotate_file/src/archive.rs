@@ -35,6 +35,9 @@ use crate::DailyRotateRotationHandle;
 /// surfaced via [`ShipStats`]. Failed files will be retried on the next call,
 /// which is the right behavior for periodic shipping.
 ///
+/// A file holding a line that is not a log entry ships nothing and is reported
+/// as a ship failure on every pass until the line is removed.
+///
 /// # Recommended periodic-shipping pattern
 ///
 /// `ship_rotated_files` is one pass. For "every N seconds, ship whatever has
@@ -105,6 +108,23 @@ async fn ship_one(
     target: &dyn DynIngestHandle,
     batch_size: usize,
 ) -> Result<usize, ShipError> {
+    // A failed pass is repeated, so a file that would fail partway must fail
+    // before any of it reaches the target.
+    let mut check = open_rotated(path)?;
+    while check
+        .next_dyn()
+        .await
+        .map_err(|e| ShipError::Read(e.to_string()))?
+        .is_some()
+    {}
+
+    let receipt = pipe_to_ingest(open_rotated(path)?, target, batch_size)
+        .await
+        .map_err(|e| ShipError::Pipe(e.to_string()))?;
+    Ok(receipt.entries_shipped())
+}
+
+fn open_rotated(path: &Path) -> Result<Box<dyn DynQuerySource>, ShipError> {
     // `zipped_archive` rotated files arrive here as `.gz` — decompress on the
     // fly so they ship (and then get deleted) just like plain files. Anything
     // else is read as a plain JSON-lines file.
@@ -115,12 +135,9 @@ async fn ship_one(
     } else {
         Box::new(BufReader::new(file))
     };
-    let source: Box<dyn DynQuerySource> =
-        Box::new(FileSource::from_reader(reader, LogQuery::all()));
-    let receipt = pipe_to_ingest(source, target, batch_size)
-        .await
-        .map_err(|e| ShipError::Pipe(e.to_string()))?;
-    Ok(receipt.entries_shipped())
+    Ok(Box::new(
+        FileSource::from_reader(reader, LogQuery::all()).reject_unparseable(),
+    ))
 }
 
 /// Outcome of one `ship_rotated_files` pass. Counters are independent — a
@@ -144,6 +161,7 @@ pub struct ShipStats {
 #[derive(Debug)]
 enum ShipError {
     Open(std::io::Error),
+    Read(String),
     Pipe(String),
 }
 
@@ -151,6 +169,7 @@ impl std::fmt::Display for ShipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ShipError::Open(e) => write!(f, "open: {e}"),
+            ShipError::Read(e) => write!(f, "read: {e}"),
             ShipError::Pipe(e) => write!(f, "pipe: {e}"),
         }
     }
@@ -321,6 +340,37 @@ mod tests {
 
         assert_eq!(stats.files_shipped, 1);
         assert_eq!(captured.lock().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn ship_rotated_files_keeps_a_file_with_an_unparseable_line() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let log_path = temp_dir.path().join("bad.log");
+        let transport = DailyRotateFile::builder()
+            .filename(&log_path)
+            .date_pattern("%Y-%m-%d")
+            .build()
+            .expect("build transport");
+        let rotation = transport.rotation_handle();
+        drive(transport, |writer| async move {
+            writer.close().await.expect("close");
+        });
+
+        let rotated = temp_dir.path().join("bad.log.2000-01-01");
+        std::fs::write(
+            &rotated,
+            "{\"level\":\"info\",\"message\":\"ok\"}\nplain text\n",
+        )
+        .expect("seed");
+
+        let captured = Arc::new(Mutex::new(Vec::<LogInfo>::new()));
+        let target = CaptureIngest(Arc::clone(&captured));
+        let stats = futures::executor::block_on(ship_rotated_files(&rotation, &target, 1))
+            .expect("ship_rotated_files");
+
+        assert_eq!(stats.ship_failures, 1);
+        assert!(rotated.exists());
+        assert!(captured.lock().unwrap().is_empty());
     }
 
     /// With `zipped_archive`, rotated files arrive as `.gz`. `ship_rotated_files`
