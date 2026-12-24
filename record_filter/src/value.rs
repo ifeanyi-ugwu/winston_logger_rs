@@ -95,6 +95,7 @@ impl From<f32> for Number {
 
 /// A value with an order, so it can bound a range.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Ordered {
     Number(Number),
     Str(String),
@@ -104,6 +105,7 @@ pub enum Ordered {
 
 /// A value a field can equal.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Literal {
     Null,
     Bool(bool),
@@ -196,6 +198,7 @@ pub trait List {
 }
 
 /// A borrowed view of one value in a record.
+#[non_exhaustive]
 pub enum ValueRef<'a> {
     Null,
     Bool(bool),

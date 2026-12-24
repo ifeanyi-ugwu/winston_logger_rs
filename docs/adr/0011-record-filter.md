@@ -55,7 +55,7 @@ pub enum Test {
     StartsWith(String),
     EndsWith(String),
     Contains(String),
-    Matches(Pattern),
+    Regex(Pattern),
 }
 
 pub enum CmpOp { Gt, Gte, Lt, Lte }
@@ -65,6 +65,8 @@ pub struct Number;  // i128 or f64, compared exactly
 pub struct Pattern; // source and compiled regex; flags are inline, as in `(?i)`
 pub struct FieldPath(Vec<String>);
 ```
+
+`Literal`, `Ordered` and `ValueRef` are `#[non_exhaustive]`.
 
 `Ordered` excludes booleans and null, so `gt(true)` does not compile.
 
@@ -176,12 +178,14 @@ The spelling follows MongoDB's without being MongoDB's language. The parser acce
 `{"a": 1}`, several keys or operators as an implicit `$and`, `$ne`, `$nin`, and `$and` or
 `$or` under a field. The serializer emits one canonical form. Unknown `$` operators,
 object literals, duplicate keys and excessive nesting are errors that name their location.
-A non-finite float is a serialization error.
+A non-finite float, a year
+outside 0000 to 9999 and more than 32 levels of `And`, `Or` and `Not` are serialization
+errors, so that what serializes also deserializes.
 
 ### Scope of v1
 
 In: and, or, not, exists, eq, in, gt, gte, lt, lte, starts_with, ends_with, contains,
-matches, and the sugar ne, not_in, between and has_all.
+regex, and the sugar ne, not_in, between and has_all.
 
 Out: closures, length and emptiness tests, multiple-of, same-day (a range covers it),
 array and object equality, same-element matching, array indexes, field-to-field

@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, fmt};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
     ser::{self, SerializeMap},
@@ -11,15 +11,37 @@ use serde::{
 
 use crate::{CmpOp, FieldPath, Filter, Literal, Number, Ordered, Pattern, Test};
 
-const MAX_DEPTH: usize = 64;
+/// Levels of `And`, `Or` and `Not`. A level takes up to two levels of JSON, and
+/// `serde_json` refuses to read past 128.
+const MAX_DEPTH: usize = 32;
 
+/// Fails for a filter nested past the depth the parser accepts, so that what
+/// serializes also deserializes.
 impl Serialize for Filter {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        At(self, 0).serialize(serializer)
+    }
+}
+
+/// A filter and its distance from the root.
+struct At<'a>(&'a Filter, usize);
+
+impl Serialize for At<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let At(filter, depth) = *self;
+        if depth > MAX_DEPTH {
+            return Err(ser::Error::custom("filter is nested too deeply"));
+        }
+        let below = |part| At(part, depth + 1);
         let mut map = serializer.serialize_map(Some(1))?;
-        match self {
-            Filter::And(parts) => map.serialize_entry("$and", parts)?,
-            Filter::Or(parts) => map.serialize_entry("$or", parts)?,
-            Filter::Not(inner) => map.serialize_entry("$not", inner)?,
+        match filter {
+            Filter::And(parts) => {
+                map.serialize_entry("$and", &parts.iter().map(below).collect::<Vec<_>>())?
+            }
+            Filter::Or(parts) => {
+                map.serialize_entry("$or", &parts.iter().map(below).collect::<Vec<_>>())?
+            }
+            Filter::Not(inner) => map.serialize_entry("$not", &below(inner))?,
             Filter::Field(path, test) => map.serialize_entry(&path.to_string(), test)?,
         }
         map.end()
@@ -45,7 +67,7 @@ impl Serialize for Test {
             Test::StartsWith(s) => map.serialize_entry("$startsWith", s)?,
             Test::EndsWith(s) => map.serialize_entry("$endsWith", s)?,
             Test::Contains(s) => map.serialize_entry("$contains", s)?,
-            Test::Matches(pattern) => map.serialize_entry("$regex", pattern.source())?,
+            Test::Regex(pattern) => map.serialize_entry("$regex", pattern.source())?,
         }
         map.end()
     }
@@ -67,6 +89,9 @@ impl Serialize for Ordered {
             Ordered::Number(n) => n.serialize(serializer),
             Ordered::Str(s) => serializer.serialize_str(s),
             Ordered::Time(time) => {
+                if !(0..=9999).contains(&time.year()) {
+                    return Err(ser::Error::custom("RFC 3339 has no such year"));
+                }
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("$date", &time.to_rfc3339_opts(SecondsFormat::AutoSi, true))?;
                 map.end()
@@ -203,7 +228,7 @@ fn filter(node: Node, at: &str, depth: usize) -> Result<Filter, String> {
                 operator if operator.starts_with('$') => Err(error(&at, "unknown operator")),
                 path => {
                     let path: FieldPath = path.parse().map_err(|e| error(&at, e))?;
-                    condition(&path, value, &at, depth + 1)
+                    condition(&path, value, &at, depth)
                 }
             }
         })
@@ -259,7 +284,7 @@ fn condition(path: &FieldPath, node: Node, at: &str, depth: usize) -> Result<Fil
                 "$contains" => string(value, &at).map(|s| field(Test::Contains(s))),
                 "$regex" => string(value, &at).and_then(|source| {
                     Pattern::new(&source)
-                        .map(|pattern| field(Test::Matches(pattern)))
+                        .map(|pattern| field(Test::Regex(pattern)))
                         .map_err(|e| error(&at, e))
                 }),
                 "$and" | "$or" => {

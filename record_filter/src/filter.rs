@@ -36,7 +36,7 @@ pub enum Test {
     StartsWith(String),
     EndsWith(String),
     Contains(String),
-    Matches(Pattern),
+    Regex(Pattern),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ impl Test {
             Test::StartsWith(prefix) => text(value).is_some_and(|s| s.starts_with(prefix)),
             Test::EndsWith(suffix) => text(value).is_some_and(|s| s.ends_with(suffix)),
             Test::Contains(part) => text(value).is_some_and(|s| s.contains(part)),
-            Test::Matches(pattern) => text(value).is_some_and(|s| pattern.is_match(s)),
+            Test::Regex(pattern) => text(value).is_some_and(|s| pattern.is_match(s)),
         }
     }
 }
@@ -192,7 +192,7 @@ mod tests {
             field("a").starts_with("x"),
             field("a").ends_with("x"),
             field("a").contains("x"),
-            field("a").matches(Pattern::new("x").unwrap()),
+            field("a").regex(Pattern::new("x").unwrap()),
         ];
         let mut seen = [false; 8];
         for filter in built {
@@ -207,7 +207,7 @@ mod tests {
                 Test::StartsWith(_) => 4,
                 Test::EndsWith(_) => 5,
                 Test::Contains(_) => 6,
-                Test::Matches(_) => 7,
+                Test::Regex(_) => 7,
             };
             seen[index] = true;
             assert!(filter.matches(&record), "{filter:?}");

@@ -77,7 +77,7 @@ fn check() -> impl Strategy<Value = Check> {
         text().prop_map(Check::EndsWith),
         text().prop_map(Check::Contains),
         prop::sample::select(vec!["x", "^x$", "(?i)Y"])
-            .prop_map(|p| Check::Matches(Pattern::new(p).unwrap())),
+            .prop_map(|p| Check::Regex(Pattern::new(p).unwrap())),
     ]
 }
 

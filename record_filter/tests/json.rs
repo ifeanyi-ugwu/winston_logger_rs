@@ -1,3 +1,4 @@
+use chrono::{TimeZone, Utc};
 use record_filter::{field, Filter, Literal};
 
 fn parse(text: &str) -> Filter {
@@ -60,6 +61,23 @@ fn an_error_names_where_it_is() {
 fn excessive_nesting_is_rejected() {
     let text = format!("{}{{}}{}", r#"{"$not":"#.repeat(80), "}".repeat(80));
     assert!(serde_json::from_str::<Filter>(&text).is_err());
+}
+
+#[test]
+fn a_filter_at_the_depth_limit_round_trips_and_one_past_it_does_not_serialize() {
+    let nested = |levels| {
+        let leaf = field("a").is_in([Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()]);
+        (0..levels).fold(leaf, |inner, _| Filter::And(vec![inner]))
+    };
+    let text = serde_json::to_string(&nested(32)).unwrap();
+    assert_eq!(parse(&text), nested(32));
+    assert!(serde_json::to_string(&nested(33)).is_err());
+}
+
+#[test]
+fn a_year_rfc_3339_cannot_write_does_not_serialize() {
+    let time = Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+    assert!(serde_json::to_string(&field("a").lt(time)).is_err());
 }
 
 #[test]

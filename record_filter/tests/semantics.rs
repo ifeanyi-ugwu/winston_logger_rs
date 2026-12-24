@@ -75,7 +75,7 @@ fn text_tests_apply_to_strings() {
     assert!(field("m").ends_with("refused").matches(&record));
     assert!(field("m").contains("tion ref").matches(&record));
     assert!(field("m")
-        .matches(Pattern::new("(?i)CONNECTION").unwrap())
+        .regex(Pattern::new("(?i)CONNECTION").unwrap())
         .matches(&record));
     assert!(!field("n").contains("1").matches(&record));
 }

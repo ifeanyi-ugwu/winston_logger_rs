@@ -16,6 +16,7 @@ impl FieldPath {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PathError {
     EmptySegment,
     LeadingDollar,

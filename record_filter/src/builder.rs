@@ -46,7 +46,8 @@ impl Field {
         self.test(Test::Eq(value.into()))
     }
 
-    /// The complement of [`Field::eq`], so it also matches a missing field.
+    /// The complement of [`Field::eq`], so it also matches a missing field. To
+    /// require the field, write `field("a").exists() & field("a").ne(1)`.
     pub fn ne(self, value: impl Into<Literal>) -> Filter {
         !self.eq(value)
     }
@@ -99,7 +100,7 @@ impl Field {
         self.test(Test::Contains(part.into()))
     }
 
-    pub fn matches(self, pattern: Pattern) -> Filter {
-        self.test(Test::Matches(pattern))
+    pub fn regex(self, pattern: Pattern) -> Filter {
+        self.test(Test::Regex(pattern))
     }
 }
