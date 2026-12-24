@@ -111,7 +111,8 @@ fn test() -> impl Strategy<Value = Test> {
         text().prop_map(Test::StartsWith),
         text().prop_map(Test::EndsWith),
         text().prop_map(Test::Contains),
-        Just(()).prop_map(|()| Test::Regex(Pattern::new("^x$").unwrap())),
+        prop::sample::select(vec!["^x$", "x", "abc|é", "x|", "", "a.c"])
+            .prop_map(|source| Test::Regex(Pattern::new(source).unwrap())),
     ]
 }
 

@@ -128,7 +128,7 @@ impl DynQueryHandle for MockQueryHandle {
                         return false;
                     }
                     if let Some(ref filter) = options.filter {
-                        if !filter.evaluate(&log.to_flat_value()) {
+                        if !filter.matches(&winston_transport::EntryView(log)) {
                             return false;
                         }
                     }

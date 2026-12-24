@@ -1,9 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
 use parse_datetime::parse_datetime;
-use regex::Regex;
+use record_filter::{field, Filter, Pattern};
 use std::str::FromStr;
 
-use crate::query_dsl::QueryNode;
 #[derive(Debug, Clone)]
 pub struct LogQuery {
     pub from: Option<DateTime<Utc>>,
@@ -13,8 +12,9 @@ pub struct LogQuery {
     pub order: Order,
     pub levels: Vec<String>,
     pub fields: Vec<String>,
-    pub search_term: Option<Regex>,
-    pub filter: Option<QueryNode>,
+    /// Matched against `message`.
+    pub search_term: Option<Pattern>,
+    pub filter: Option<Filter>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,13 +213,32 @@ impl LogQuery {
     }
 
     pub fn search_term<S: AsRef<str>>(mut self, search_term: S) -> Self {
-        self.search_term = Some(Regex::new(search_term.as_ref()).unwrap());
+        self.search_term = Some(Pattern::new(search_term.as_ref()).unwrap());
         self
     }
 
-    pub fn filter<T: Into<QueryNode>>(mut self, filter: T) -> Self {
-        self.filter = Some(filter.into());
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(filter);
         self
+    }
+
+    /// `levels`, `search_term` and `filter` as one filter, to be matched
+    /// against an [`EntryView`](crate::EntryView). The time window is left to
+    /// the store, which knows where its timestamps are.
+    pub fn predicate(&self) -> Filter {
+        let mut parts = Vec::new();
+        if !self.levels.is_empty() {
+            parts.push(field("level").is_in(self.levels.iter().map(String::as_str)));
+        }
+        if let Some(pattern) = &self.search_term {
+            parts.push(field("message").regex(pattern.clone()));
+        }
+        parts.extend(self.filter.clone());
+        if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            Filter::And(parts)
+        }
     }
 }
 
@@ -234,6 +253,26 @@ mod test {
     use chrono::{NaiveDate, TimeZone};
 
     use super::*;
+
+    #[test]
+    fn the_predicate_requires_levels_search_term_and_filter_together() {
+        let query = LogQuery::all()
+            .levels(vec!["error"])
+            .search_term("time")
+            .filter(field("user").eq("ada"));
+        let entry = |level: &str, message: &str, user: &str| {
+            let mut info = logform::LogInfo::new(level, message);
+            info.meta.insert("user", user.into());
+            query.predicate().matches(&crate::EntryView(&info))
+        };
+        assert!(entry("error", "timeout", "ada"));
+        assert!(!entry("info", "timeout", "ada"));
+        assert!(!entry("error", "refused", "ada"));
+        assert!(!entry("error", "timeout", "bob"));
+        assert!(LogQuery::all()
+            .predicate()
+            .matches(&crate::EntryView(&logform::LogInfo::new("x", "y"))));
+    }
 
     #[test]
     fn test_log_query_from_and_until_with_string() {

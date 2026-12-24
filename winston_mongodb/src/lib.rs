@@ -10,7 +10,6 @@
 
 mod backend;
 mod document;
-mod to_mongodb_filter;
 
 use std::{
     collections::HashMap,
@@ -29,7 +28,7 @@ use mongodb::{
     Client, Collection, IndexModel,
 };
 use serde::{Deserialize, Serialize};
-use to_mongodb_filter::ToMongoDbFilter;
+use winston_transport::{record_filter::Filter, EntryView};
 use winston_transport::{
     DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium,
     Order, QuerySource, Queryable, Transport, TransportError, TransportResult,
@@ -343,8 +342,7 @@ impl MongoDBQueryHandle {
         let source = MongoDBConsumingSource {
             options: self.options.clone(),
             query: options.clone(),
-            cursor: None,
-            initialized: false,
+            selection: None,
             consumed: Arc::clone(&consumed),
         };
         let token = MongoDBConsumeToken {
@@ -411,58 +409,106 @@ impl MongoDBConsumeToken {
     }
 }
 
-/// Like [`MongoDBSource`] but reads raw BSON `Document`s so it can capture
-/// each `_id` into the shared list before converting to `LogInfo`.
+/// The documents a query selects, read one at a time. Where MongoDB cannot
+/// apply the whole query, the rest of the filter, then `start`, `limit` and
+/// `fields`, are applied here.
+struct Selection {
+    cursor: mongodb::Cursor<RawDocumentBuf>,
+    residual: Option<Filter>,
+    skip: usize,
+    remaining: usize,
+    fields: Vec<String>,
+}
+
+impl Selection {
+    async fn open(options: &MongoDBOptions, query: &LogQuery) -> TransportResult<Self> {
+        let client = Client::with_uri_str(&options.connection_string)
+            .await
+            .map_err(TransportError::other)?;
+        let collection: Collection<RawDocumentBuf> = client
+            .database(&options.database)
+            .collection(&options.collection);
+
+        let (filter, residual) = build_filter(query);
+        let mut find = build_find_options(query);
+        let (mut skip, mut remaining) = (0, usize::MAX);
+        if residual.is_some() {
+            find.skip = None;
+            find.limit = None;
+            find.projection = None;
+            skip = query.start.unwrap_or(0);
+            // A limit of 0 is no limit to MongoDB.
+            remaining = query.limit.filter(|&n| n > 0).unwrap_or(usize::MAX);
+        }
+        let cursor = collection
+            .find(filter)
+            .with_options(find)
+            .await
+            .map_err(TransportError::other)?;
+
+        Ok(Self {
+            cursor,
+            residual,
+            skip,
+            remaining,
+            fields: query.fields.clone(),
+        })
+    }
+
+    /// The next entry, with its `_id` if that is an `ObjectId`.
+    async fn next(&mut self) -> TransportResult<Option<(Option<bson::oid::ObjectId>, LogInfo)>> {
+        while self.remaining > 0 {
+            let Some(raw) = self.cursor.next().await else {
+                break;
+            };
+            let raw = raw.map_err(TransportError::other)?;
+            let mut entry = document::to_entry(&raw, !self.fields.is_empty())?;
+            // `_id` is MongoDB's, not part of the entry a filter sees.
+            let id_in_meta = entry.meta.remove("_id");
+            if let Some(residual) = &self.residual {
+                if !residual.matches(&EntryView(&entry)) {
+                    continue;
+                }
+            }
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            self.remaining -= 1;
+            if let Some(id) = id_in_meta {
+                entry.meta.insert("_id", id);
+            }
+            if !self.fields.is_empty() {
+                apply_field_projection(&mut entry, &self.fields);
+            }
+            return Ok(Some((raw.get_object_id("_id").ok(), entry)));
+        }
+        Ok(None)
+    }
+}
+
+/// Like [`MongoDBSource`] but records the `_id` of each document it emits.
 struct MongoDBConsumingSource {
     options: MongoDBOptions,
     query: LogQuery,
-    cursor: Option<mongodb::Cursor<RawDocumentBuf>>,
-    initialized: bool,
+    selection: Option<Selection>,
     consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>>,
 }
 
 impl QuerySource for MongoDBConsumingSource {
     async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
-        if !self.initialized {
-            let client = Client::with_uri_str(&self.options.connection_string)
-                .await
-                .map_err(TransportError::other)?;
-            let collection: Collection<RawDocumentBuf> = client
-                .database(&self.options.database)
-                .collection(&self.options.collection);
-            let filter = build_filter(&self.query);
-            let options = build_find_options(&self.query);
-            let cursor = collection
-                .find(filter)
-                .with_options(options)
-                .await
-                .map_err(TransportError::other)?;
-            self.cursor = Some(cursor);
-            self.initialized = true;
+        if self.selection.is_none() {
+            self.selection = Some(Selection::open(&self.options, &self.query).await?);
         }
-
-        let Some(cursor) = self.cursor.as_mut() else {
+        let selection = self.selection.as_mut().expect("set above");
+        let Some((id, mut entry)) = selection.next().await? else {
             return Ok(None);
         };
-
-        match cursor.next().await {
-            None => {
-                self.cursor = None;
-                Ok(None)
-            }
-            Some(Err(e)) => Err(TransportError::other(e)),
-            Some(Ok(raw)) => {
-                let mut log_info = document::to_entry(&raw, !self.query.fields.is_empty())?;
-                log_info.meta.remove("_id");
-                if let Ok(id) = raw.get_object_id("_id") {
-                    self.consumed.lock().unwrap().push(id);
-                }
-                if !self.query.fields.is_empty() {
-                    apply_field_projection(&mut log_info, &self.query.fields);
-                }
-                Ok(Some(log_info))
-            }
+        entry.meta.remove("_id");
+        if let Some(id) = id {
+            self.consumed.lock().unwrap().push(id);
         }
+        Ok(Some(entry))
     }
 }
 
@@ -471,8 +517,7 @@ impl QuerySource for MongoDBConsumingSource {
 pub struct MongoDBSource {
     options: MongoDBOptions,
     query: LogQuery,
-    cursor: Option<mongodb::Cursor<RawDocumentBuf>>,
-    initialized: bool,
+    selection: Option<Selection>,
 }
 
 impl MongoDBSource {
@@ -480,59 +525,23 @@ impl MongoDBSource {
         Self {
             options,
             query,
-            cursor: None,
-            initialized: false,
+            selection: None,
         }
-    }
-
-    async fn open_cursor(&mut self) -> TransportResult<mongodb::Cursor<RawDocumentBuf>> {
-        let client = Client::with_uri_str(&self.options.connection_string)
-            .await
-            .map_err(TransportError::other)?;
-        let db = client.database(&self.options.database);
-        let collection: Collection<RawDocumentBuf> = db.collection(&self.options.collection);
-
-        let filter = build_filter(&self.query);
-        let options = build_find_options(&self.query);
-
-        collection
-            .find(filter)
-            .with_options(options)
-            .await
-            .map_err(TransportError::other)
     }
 }
 
 impl QuerySource for MongoDBSource {
     async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
-        if !self.initialized {
-            let cursor = self.open_cursor().await?;
-            self.cursor = Some(cursor);
-            self.initialized = true;
+        if self.selection.is_none() {
+            self.selection = Some(Selection::open(&self.options, &self.query).await?);
         }
-
-        let Some(cursor) = self.cursor.as_mut() else {
-            return Ok(None);
-        };
-
-        match cursor.next().await {
-            None => {
-                self.cursor = None;
-                Ok(None)
-            }
-            Some(Err(e)) => Err(TransportError::other(e)),
-            Some(Ok(raw)) => {
-                let mut log_info = document::to_entry(&raw, !self.query.fields.is_empty())?;
-                if !self.query.fields.is_empty() {
-                    apply_field_projection(&mut log_info, &self.query.fields);
-                }
-                Ok(Some(log_info))
-            }
-        }
+        let selection = self.selection.as_mut().expect("set above");
+        Ok(selection.next().await?.map(|(_, entry)| entry))
     }
 }
 
-fn build_filter(query: &LogQuery) -> Document {
+/// The query MongoDB runs, and what is left to check on each entry.
+fn build_filter(query: &LogQuery) -> (Document, Option<Filter>) {
     let mut filter_parts = Vec::new();
 
     let mut timestamp_filter = Document::new();
@@ -546,25 +555,15 @@ fn build_filter(query: &LogQuery) -> Document {
         filter_parts.push(doc! { "timestamp": timestamp_filter });
     }
 
-    if !query.levels.is_empty() {
-        filter_parts.push(doc! { "level": { "$in": &query.levels } });
-    }
+    let plan = query.predicate().plan(&MongoBackend);
+    filter_parts.extend(plan.pushed);
 
-    if let Some(search_regex) = &query.search_term {
-        filter_parts.push(doc! { "message": { "$regex": search_regex.as_str() } });
-    }
-
-    if let Some(ref dsl_filter) = query.filter {
-        filter_parts.push(dsl_filter.to_mongodb_filter());
-    }
-
-    if filter_parts.is_empty() {
-        Document::new()
-    } else if filter_parts.len() == 1 {
-        filter_parts.into_iter().next().unwrap()
-    } else {
+    let filter = if filter_parts.len() > 1 {
         doc! { "$and": filter_parts }
-    }
+    } else {
+        filter_parts.pop().unwrap_or_default()
+    };
+    (filter, plan.residual)
 }
 
 fn build_find_options(query: &LogQuery) -> FindOptions {
@@ -759,6 +758,59 @@ mod tests {
         assert_eq!(
             read.meta.get("timestamp"),
             Some(&serde_json::json!("2020-01-01T00:00:00+00:00"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_residual_is_applied_before_skip_limit_and_deletion() {
+        let (_mongo, uri) = mongo_setup().await;
+        let transport =
+            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_residual").build();
+        let handle = MongoDBQueryHandle {
+            options: transport.options.clone(),
+        };
+
+        async fn messages(mut source: Box<dyn DynQuerySource>) -> Vec<String> {
+            let mut messages = Vec::new();
+            while let Some(entry) = source.next_dyn().await.expect("read") {
+                messages.push(entry.message);
+            }
+            messages
+        }
+
+        let entries = ["a1", "b", "a2", "a3"]
+            .into_iter()
+            .enumerate()
+            .map(|(second, message)| {
+                let mut entry = LogInfo::new("info", message);
+                let time = format!("2020-01-01T00:00:0{second}+00:00");
+                entry.meta.insert("timestamp", serde_json::json!(time));
+                entry
+            })
+            .collect();
+        transport
+            .ingest_handle()
+            .ingest(entries)
+            .await
+            .expect("ingest");
+
+        // A regex MongoDB is not asked to run.
+        let starts_with_a = LogQuery::all().search_term("^a.");
+        let mut page = starts_with_a.clone();
+        page.start = Some(1);
+        page.limit = Some(1);
+        assert_eq!(messages(handle.query(&page).unwrap()).await, ["a2"]);
+
+        let (source, token) = handle.query_consuming(&starts_with_a);
+        let shipped = messages(source).await;
+        assert_eq!(shipped, ["a1", "a2", "a3"]);
+        token
+            .delete_consumed(DrainReceipt::new(shipped.len()))
+            .await
+            .expect("delete");
+        assert_eq!(
+            messages(handle.query(&LogQuery::all()).unwrap()).await,
+            ["b"]
         );
     }
 

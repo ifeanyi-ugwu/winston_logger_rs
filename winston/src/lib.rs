@@ -34,6 +34,7 @@ pub use pipeline::{
 };
 pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};
 pub use sink::{Fanout, Formatted, Offer, Pending, Sink, WriteSink};
+pub use winston_transport::record_filter;
 pub use winston_transport::{
     DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, FanOutStats, LogQuery, Medium,
     QuerySource, Transport, TransportError, TransportResult,

@@ -8,12 +8,13 @@ use record_filter::{Backend, CmpOp, FieldPath, Literal, Number, Ordered, Test};
 /// [`record_filter::Filter::matches`] does on the entry read back. The rest is
 /// left for the client:
 ///
-/// - regular expressions, whose dialects differ
+/// - regular expressions beyond plain text and `|`, whose dialects differ
 /// - times outside the top-level `timestamp`, which are stored as strings
 /// - anything but a time bound or equality on `timestamp`, stored as a date
 /// - paths MongoDB would read differently: `_id`, an all-digit key, and a key
 ///   holding a dot or starting with `$`
 ///
+/// A document holding two `timestamp` keys is filtered by its stored date.
 /// Assumes the collection has no collation, under which strings would not
 /// compare by their bytes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -53,6 +54,13 @@ impl Backend for MongoBackend {
             // `$` would also match before a final newline.
             Test::EndsWith(suffix) => text(&name, "", suffix, "\\z")?,
             Test::Contains(part) => text(&name, "", part, "")?,
+            // Plain text and alternations of it mean the same in both dialects.
+            Test::Regex(pattern)
+                if pattern.source().split('|').all(|s| regex::escape(s) == s)
+                    && !pattern.source().contains('\0') =>
+            {
+                doc! { name: { "$regex": pattern.source() } }
+            }
             _ => return None,
         })
     }
