@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use parse_datetime::parse_datetime;
 use record_filter::{field, Filter, Pattern};
+use std::fmt;
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -106,26 +107,48 @@ impl From<isize> for Order {
     }
 }
 
-// Helper trait to allow conversion from various types to Option<DateTime<Utc>>
-pub trait IntoDateTimeOption {
-    fn into_datetime_option(self) -> Option<DateTime<Utc>>;
+/// A `from`, `until` or `search_term` that does not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueryError {
+    Time(String),
+    SearchTerm(String),
 }
 
-impl IntoDateTimeOption for DateTime<Utc> {
-    fn into_datetime_option(self) -> Option<DateTime<Utc>> {
-        Some(self)
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::Time(input) => write!(f, "`{input}` is not a time"),
+            QueryError::SearchTerm(reason) => write!(f, "invalid search term: {reason}"),
+        }
     }
 }
 
-impl IntoDateTimeOption for &str {
-    fn into_datetime_option(self) -> Option<DateTime<Utc>> {
-        LogQuery::parse_time(self)
+impl std::error::Error for QueryError {}
+
+/// What [`LogQuery::from`] and [`LogQuery::until`] accept: a `DateTime<Utc>`,
+/// or text such as an RFC 3339 time or `yesterday`.
+pub trait IntoQueryTime {
+    fn into_query_time(self) -> Result<DateTime<Utc>, QueryError>;
+}
+
+impl IntoQueryTime for DateTime<Utc> {
+    fn into_query_time(self) -> Result<DateTime<Utc>, QueryError> {
+        Ok(self)
     }
 }
 
-impl IntoDateTimeOption for String {
-    fn into_datetime_option(self) -> Option<DateTime<Utc>> {
-        LogQuery::parse_time(&self)
+impl IntoQueryTime for &str {
+    fn into_query_time(self) -> Result<DateTime<Utc>, QueryError> {
+        parse_datetime(self)
+            .map(|time| time.with_timezone(&Utc))
+            .map_err(|_| QueryError::Time(self.to_owned()))
+    }
+}
+
+impl IntoQueryTime for String {
+    fn into_query_time(self) -> Result<DateTime<Utc>, QueryError> {
+        self.as_str().into_query_time()
     }
 }
 
@@ -161,32 +184,17 @@ impl LogQuery {
         }
     }
 
-    fn parse_time(time_str: &str) -> Option<DateTime<Utc>> {
-        parse_datetime(time_str)
-            .ok()
-            .map(|parsed_date| parsed_date.with_timezone(&Utc))
+    pub fn from<T: IntoQueryTime>(mut self, from: T) -> Result<Self, QueryError> {
+        self.from = Some(from.into_query_time()?);
+        Ok(self)
     }
 
-    pub fn from<T: IntoDateTimeOption>(mut self, from: T) -> Self {
-        self.from = from.into_datetime_option();
-        self
+    pub fn until<T: IntoQueryTime>(mut self, until: T) -> Result<Self, QueryError> {
+        self.until = Some(until.into_query_time()?);
+        Ok(self)
     }
 
-    pub fn until<T: IntoDateTimeOption>(mut self, until: T) -> Self {
-        self.until = until.into_datetime_option();
-        self
-    }
-
-    /*pub fn from_datetime<T: Into<DateTime<Utc>>>(mut self, from_time: T) -> Self {
-        self.from = Some(from_time.into());
-        self
-    }
-
-    pub fn until_datetime<T: Into<DateTime<Utc>>>(mut self, until_time: T) -> Self {
-        self.until = Some(until_time.into());
-        self
-    }*/
-
+    /// At most `limit` entries; 0 selects none.
     pub fn limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
@@ -212,9 +220,12 @@ impl LogQuery {
         self
     }
 
-    pub fn search_term<S: AsRef<str>>(mut self, search_term: S) -> Self {
-        self.search_term = Some(Pattern::new(search_term.as_ref()).unwrap());
-        self
+    /// A regular expression matched against `message`.
+    pub fn search_term<S: AsRef<str>>(mut self, search_term: S) -> Result<Self, QueryError> {
+        let pattern = Pattern::new(search_term.as_ref())
+            .map_err(|error| QueryError::SearchTerm(error.to_string()))?;
+        self.search_term = Some(pattern);
+        Ok(self)
     }
 
     pub fn filter(mut self, filter: Filter) -> Self {
@@ -259,6 +270,7 @@ mod test {
         let query = LogQuery::all()
             .levels(vec!["error"])
             .search_term("time")
+            .unwrap()
             .filter(field("user").eq("ada"));
         let entry = |level: &str, message: &str, user: &str| {
             let mut info = logform::LogInfo::new(level, message);
@@ -275,10 +287,23 @@ mod test {
     }
 
     #[test]
+    fn input_that_does_not_parse_is_an_error() {
+        let time = QueryError::Time("last tuseday".into());
+        assert_eq!(LogQuery::all().from("last tuseday").unwrap_err(), time);
+        assert_eq!(LogQuery::all().until("last tuseday").unwrap_err(), time);
+        assert!(matches!(
+            LogQuery::all().search_term("(").unwrap_err(),
+            QueryError::SearchTerm(_)
+        ));
+    }
+
+    #[test]
     fn test_log_query_from_and_until_with_string() {
         let query = LogQuery::new()
             .from("2024-01-01T00:00:00Z")
-            .until("2024-01-02T00:00:00Z");
+            .unwrap()
+            .until("2024-01-02T00:00:00Z")
+            .unwrap();
 
         assert!(query.from.is_some());
         assert!(query.until.is_some());
@@ -297,7 +322,11 @@ mod test {
         let from_dt = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
         let until_dt = Utc.with_ymd_and_hms(2023, 1, 2, 0, 0, 0).unwrap();
 
-        let query = LogQuery::new().from(from_dt).until(until_dt);
+        let query = LogQuery::new()
+            .from(from_dt)
+            .unwrap()
+            .until(until_dt)
+            .unwrap();
 
         assert!(query.from.is_some());
         assert!(query.until.is_some());
@@ -353,8 +382,10 @@ mod test {
         let until_utc: DateTime<Utc> = custom_until.into();
 
         let query = LogQuery::new()
-            .from(from_utc) // This works because `from_utc` is DateTime<Utc>, which implements IntoDateTimeOption
-            .until(until_utc); // Same here
+            .from(from_utc)
+            .unwrap()
+            .until(until_utc)
+            .unwrap();
 
         assert!(query.from.is_some());
         assert!(query.until.is_some());
@@ -377,6 +408,7 @@ mod test {
                 minute: 0,
                 second: 0,
             }))
+            .unwrap()
             .until(Into::<DateTime<Utc>>::into(MyCustomTimeInput {
                 year: 2020,
                 month: 1,
@@ -384,7 +416,8 @@ mod test {
                 hour: 0,
                 minute: 0,
                 second: 0,
-            }));
+            }))
+            .unwrap();
 
         assert!(query2.from.is_some());
         assert!(query2.until.is_some());

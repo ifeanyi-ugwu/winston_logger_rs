@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use winston_transport::{
-    DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium, QuerySource,
-    Queryable, Transport, TransportError, TransportResult,
+    DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium, Order,
+    QuerySource, Queryable, Transport, TransportError, TransportResult,
 };
 use winston_transport::{EntryView, record_filter::Filter};
 
@@ -146,10 +146,8 @@ struct FileQueryHandle {
 }
 
 impl DynQueryHandle for FileQueryHandle {
-    fn query(&self, options: &LogQuery) -> Option<Box<dyn DynQuerySource>> {
-        FileSource::open(&self.path, options.clone())
-            .ok()
-            .map(|s| Box::new(s) as Box<dyn DynQuerySource>)
+    fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
+        Ok(Box::new(FileSource::open(&self.path, options.clone())?))
     }
 }
 
@@ -353,23 +351,22 @@ impl DynIngestHandle for FileIngestHandle {
     }
 }
 
-/// Reads the underlying file line-by-line, enqueuing entries that match the
-/// query one at a time. The consumer pulls one entry at a time, so
-/// reading never runs ahead of it.
+/// Reads a JSON-lines log file, yielding the entries that match a query.
 ///
-/// Note on ordering: `LogQuery::order` is intentionally ignored. A streaming
-/// source emits in file order (which is ascending timestamp for typical
-/// append-only logs); honoring `Order::Descending` would require reading the
-/// whole file first, which defeats streaming. Consumers that need a specific
-/// order should collect the stream and sort.
+/// File order is taken as time order. An ascending query streams, reading one
+/// line at a time as it is pulled. A descending query reads the whole file
+/// before its first entry, holding the newest `start + limit` matches, which is
+/// every match when there is no limit.
 pub struct FileSource {
     reader: Option<Box<dyn BufRead + Send>>,
     query: LogQuery,
     predicate: Filter,
-    /// Matching entries seen so far — drives `query.start` (skip first N).
-    visited: usize,
-    /// Entries enqueued so far — drives `query.limit`.
-    emitted: usize,
+    /// Matches still to pass over for `query.start`.
+    skip: usize,
+    /// Entries still to yield under `query.limit`.
+    remaining: usize,
+    /// The matches of a descending query, newest first. None until read.
+    newest: Option<VecDeque<LogInfo>>,
     lines_read: usize,
     reject_unparseable: bool,
 }
@@ -396,9 +393,10 @@ impl FileSource {
         Self {
             reader: Some(reader),
             predicate: query.predicate(),
+            skip: query.start.unwrap_or(0),
+            remaining: query.limit.unwrap_or(usize::MAX),
             query,
-            visited: 0,
-            emitted: 0,
+            newest: None,
             lines_read: 0,
             reject_unparseable: false,
         }
@@ -414,24 +412,15 @@ impl FileSource {
     }
 }
 
-impl QuerySource for FileSource {
-    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+impl FileSource {
+    /// The next line that matches the query, ignoring `start` and `limit`.
+    fn next_match(&mut self) -> TransportResult<Option<LogInfo>> {
         let Some(reader) = self.reader.as_mut() else {
             return Ok(None);
         };
 
-        let limit = self.query.limit.unwrap_or(usize::MAX);
-        let start = self.query.start.unwrap_or(0);
-
-        // Read forward until we either yield exactly one matching entry, hit
-        // EOF, or hit the limit.
         let mut line = String::new();
         loop {
-            if self.emitted >= limit {
-                self.reader = None;
-                return Ok(None);
-            }
-
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => {
@@ -456,24 +445,59 @@ impl QuerySource for FileSource {
                 }
                 continue;
             };
-            if !within_window(&self.query, &entry) || !self.predicate.matches(&EntryView(&entry)) {
-                continue;
+            if within_window(&self.query, &entry) && self.predicate.matches(&EntryView(&entry)) {
+                return Ok(Some(entry));
             }
-
-            self.visited += 1;
-            if self.visited <= start {
-                continue;
-            }
-
-            let projected = if self.query.fields.is_empty() {
-                entry
-            } else {
-                project_fields(entry, &self.query.fields)
-            };
-
-            self.emitted += 1;
-            return Ok(Some(projected));
         }
+    }
+
+    fn read_newest(&mut self) -> TransportResult<VecDeque<LogInfo>> {
+        let kept = self.skip.saturating_add(self.remaining);
+        let mut newest = VecDeque::new();
+        while let Some(entry) = self.next_match()? {
+            newest.push_front(entry);
+            newest.truncate(kept);
+        }
+        newest.drain(..self.skip.min(newest.len()));
+        Ok(newest)
+    }
+
+    fn next_selected(&mut self) -> TransportResult<Option<LogInfo>> {
+        match self.query.order {
+            Order::Ascending => loop {
+                let entry = self.next_match()?;
+                if entry.is_none() || self.skip == 0 {
+                    return Ok(entry);
+                }
+                self.skip -= 1;
+            },
+            Order::Descending => {
+                if self.newest.is_none() {
+                    self.newest = Some(self.read_newest()?);
+                }
+                Ok(self.newest.as_mut().and_then(VecDeque::pop_front))
+            }
+        }
+    }
+}
+
+impl QuerySource for FileSource {
+    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+        let entry = if self.remaining == 0 {
+            None
+        } else {
+            self.next_selected()?
+        };
+        let Some(entry) = entry else {
+            self.reader = None;
+            return Ok(None);
+        };
+        self.remaining -= 1;
+        Ok(Some(if self.query.fields.is_empty() {
+            entry
+        } else {
+            project_fields(entry, &self.query.fields)
+        }))
     }
 }
 
@@ -519,14 +543,14 @@ fn within_window(query: &LogQuery, entry: &LogInfo) -> bool {
 }
 
 fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
-    let normalized: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    let wanted = |name: &str| fields.iter().any(|field| field == name);
     LogInfo::from_parts(
-        if normalized.iter().any(|f| f == "level") {
+        if wanted("level") {
             entry.level
         } else {
             String::new()
         },
-        if normalized.iter().any(|f| f == "message") {
+        if wanted("message") {
             entry.message
         } else {
             String::new()
@@ -534,7 +558,7 @@ fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
         entry
             .meta
             .into_iter()
-            .filter(|(k, _)| normalized.iter().any(|f| f == &k.to_lowercase()))
+            .filter(|(key, _)| wanted(key))
             .collect::<logform::Meta>(),
     )
 }
@@ -623,7 +647,7 @@ mod tests {
         let handle = read_transport.query_handle();
         let mut q = LogQuery::new();
         q.levels = vec!["info".to_string()];
-        let source = handle.query(&q).expect("query returned None");
+        let source = handle.query(&q).expect("query");
 
         let read_stream = readable(source, thread_spawner);
 
@@ -637,8 +661,8 @@ mod tests {
         });
 
         assert_eq!(collected.len(), 2);
-        assert_eq!(collected[0].message, "first");
-        assert_eq!(collected[1].message, "third");
+        assert_eq!(collected[0].message, "third");
+        assert_eq!(collected[1].message, "first");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -836,6 +860,41 @@ mod tests {
             assert_eq!(first.message, "b");
             assert!(QuerySource::next(&mut source).await.unwrap().is_none());
         });
+    }
+
+    fn messages(lines: &str, query: LogQuery) -> Vec<String> {
+        let reader = std::io::Cursor::new(lines.to_owned());
+        let mut source = FileSource::from_reader(Box::new(reader), query);
+        futures::executor::block_on(async {
+            let mut messages = Vec::new();
+            while let Some(entry) = QuerySource::next(&mut source).await.unwrap() {
+                messages.push(entry.message);
+            }
+            messages
+        })
+    }
+
+    #[test]
+    fn a_descending_query_pages_from_the_newest_match() {
+        let lines = ["a", "b", "c", "d", "e"]
+            .map(|m| format!(r#"{{"level":"info","message":"{m}"}}"#))
+            .join("\n");
+        let newest = || LogQuery::all().order("desc");
+
+        assert_eq!(messages(&lines, newest()), ["e", "d", "c", "b", "a"]);
+        assert_eq!(messages(&lines, newest().limit(2)), ["e", "d"]);
+        assert_eq!(messages(&lines, newest().start(1).limit(2)), ["d", "c"]);
+        assert_eq!(messages(&lines, newest().start(4)), ["a"]);
+        assert!(messages(&lines, newest().start(9).limit(2)).is_empty());
+        assert!(messages(&lines, newest().limit(0)).is_empty());
+    }
+
+    #[test]
+    fn querying_a_file_that_cannot_be_opened_is_an_error() {
+        let path = unique_path("missing");
+        let handle = FileQueryHandle { path };
+
+        assert!(handle.query(&LogQuery::all()).is_err());
     }
 
     #[test]

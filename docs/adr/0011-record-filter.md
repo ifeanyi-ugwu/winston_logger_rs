@@ -1,6 +1,6 @@
 # ADR 0011 — Record filter
 
-**Status:** Accepted. Implemented, apart from step 6 of the [Migration](#migration).
+**Status:** Accepted. Implemented.
 
 ## Context
 
@@ -34,6 +34,11 @@ feature flags. A flag that removes an operator would change what a stored filter
 time window, levels, search term, order, paging and projection. `LogQuery::predicate()`
 turns levels, search term and filter into one `Filter`. The time window stays with each
 backend, which knows where its timestamp lives and how to parse it.
+
+For entries written in time order with RFC 3339 timestamps, a query reads the same from a
+file and from MongoDB, which keeps times to the millisecond: a `limit` of 0 selects
+nothing, `fields` are exact names, and a descending order returns the newest matches first.
+A file takes its line order as time order.
 
 ### Model
 

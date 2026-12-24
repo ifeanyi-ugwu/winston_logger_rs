@@ -251,9 +251,7 @@ impl Core {
         if let Some(entries) = handle.query_sync(options) {
             return Ok(entries);
         }
-        let Some(mut source) = handle.query(options) else {
-            return Ok(Vec::new());
-        };
+        let mut source = handle.query(options)?;
         let mut entries = Vec::new();
         while let Some(entry) = source.next_dyn().await? {
             entries.push(entry);
@@ -791,9 +789,9 @@ mod tests {
     }
 
     impl DynQueryHandle for TestQueryHandle {
-        fn query(&self, _options: &LogQuery) -> Option<Box<dyn DynQuerySource>> {
+        fn query(&self, _options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
             let snapshot = self.logs.lock().unwrap().clone();
-            Some(Box::new(VecSource {
+            Ok(Box::new(VecSource {
                 entries: snapshot.into_iter(),
             }))
         }

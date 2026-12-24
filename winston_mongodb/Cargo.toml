@@ -35,4 +35,5 @@ whatwg_streams.workspace = true
 winston_streams.workspace = true
 tokio = { version = "1.43.0", features = ["rt", "rt-multi-thread", "macros", "time"] }
 winston.workspace = true
+winston_file = { path = "../winston_file" }
 proptest = "1"

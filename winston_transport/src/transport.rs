@@ -214,9 +214,10 @@ pub trait Ingestible {
 
 /// A handle the Logger keeps after the transport itself is consumed by the
 /// `WritableStream`. Each call to [`DynQueryHandle::query`] opens a fresh
-/// streaming source over the underlying store.
+/// streaming source over the underlying store, or fails if the store cannot be
+/// opened. A source that connects lazily reports that from its first `next`.
 pub trait DynQueryHandle: Send + Sync + 'static {
-    fn query(&self, options: &LogQuery) -> Option<Box<dyn DynQuerySource>>;
+    fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>>;
 
     /// Synchronous collect for in-memory transports. Returns all matching
     /// entries directly, bypassing `ReadableStream` task/channel overhead.
