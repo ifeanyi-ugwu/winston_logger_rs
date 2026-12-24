@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -14,8 +15,8 @@ use crate::{
     logger_options::OverflowPolicy,
     mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
     pipeline::{
-        emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportOp, TransportStats,
-        TransportStatsInner,
+        emit_event, owns_thread, BackpressureEvent, EventSenders, SpawnFn, TransportOp,
+        TransportStats, TransportStatsInner,
     },
     sink::{Offer, Pending, Sink},
 };
@@ -49,6 +50,22 @@ where
 /// Most entries handed to one `log_batch` call. Bounds how long a barrier waits
 /// behind a batch and how much one bulk write holds.
 const MAX_BATCH: usize = 64;
+
+/// How long a worker that owns its thread waits on an empty queue before it
+/// parks. A worker that parks as soon as the queue empties is woken for almost
+/// every entry under steady logging, then reads each one while the producer is
+/// still working on the next, and both slow down.
+const LINGER: Duration = Duration::from_micros(50);
+
+async fn next_message(mailbox_rx: &mut MailboxReceiver<SlotMessage>) -> Option<SlotMessage> {
+    if let Some(msg) = mailbox_rx.try_next() {
+        return Some(msg);
+    }
+    if owns_thread() {
+        mailbox_rx.linger(LINGER);
+    }
+    mailbox_rx.next().await
+}
 
 /// Message from the offer path to a queue's worker.
 // An entry is the common message and moves through the mailbox by value; boxing
@@ -89,7 +106,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
     loop {
         let msg = match carried.take() {
             Some(msg) => msg,
-            None => match mailbox_rx.next().await {
+            None => match next_message(&mut mailbox_rx).await {
                 Some(msg) => msg,
                 None => break,
             },

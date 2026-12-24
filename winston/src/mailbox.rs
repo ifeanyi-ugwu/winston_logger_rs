@@ -53,6 +53,8 @@ struct State<T> {
     /// Messages taken, and time passed, since parked producers were last woken.
     taken: usize,
     since: Instant,
+    /// The consumer is blocked in `linger`.
+    lingering: bool,
 }
 
 pub(crate) struct MailboxInner<T> {
@@ -60,6 +62,7 @@ pub(crate) struct MailboxInner<T> {
     capacity: usize,
     consumer_waker: AtomicWaker,
     producer_condvar: Condvar,
+    consumer_condvar: Condvar,
     /// Async producers parked in `send` wait here. A fair multi-waiter
     /// primitive; the single-slot `AtomicWaker` it replaced could hold only one
     /// registrant and clobbered concurrent async producers.
@@ -107,10 +110,12 @@ pub(crate) fn channel<T>(capacity: usize) -> (MailboxSender<T>, MailboxReceiver<
             parked: 0,
             taken: 0,
             since: Instant::now(),
+            lingering: false,
         }),
         capacity: capacity.max(1),
         consumer_waker: AtomicWaker::new(),
         producer_condvar: Condvar::new(),
+        consumer_condvar: Condvar::new(),
         #[cfg(feature = "async-log")]
         room: Event::new(),
         closed: AtomicBool::new(false),
@@ -122,6 +127,27 @@ pub(crate) fn channel<T>(capacity: usize) -> (MailboxSender<T>, MailboxReceiver<
         },
         MailboxReceiver { inner },
     )
+}
+
+impl<T> MailboxInner<T> {
+    /// The queue length that ends a `linger` early. Producers keep the other
+    /// half of the capacity to fill while the consumer gets back to work.
+    fn linger_limit(&self) -> usize {
+        self.capacity.div_ceil(2)
+    }
+
+    fn push(&self, mut state: MutexGuard<'_, State<T>>, msg: T) {
+        state.queue.push_back(msg);
+        let cut_linger = state.lingering && state.queue.len() >= self.linger_limit();
+        if cut_linger {
+            state.lingering = false;
+        }
+        drop(state);
+        if cut_linger {
+            self.consumer_condvar.notify_one();
+        }
+        self.consumer_waker.wake();
+    }
 }
 
 impl<T> MailboxSender<T> {
@@ -136,13 +162,11 @@ impl<T> MailboxSender<T> {
         if self.inner.receiver_dropped.load(Ordering::Acquire) {
             return Err(TryPushError::Closed(msg));
         }
-        let mut state = self.inner.state.lock();
+        let state = self.inner.state.lock();
         if state.queue.len() >= self.inner.capacity {
             return Err(TryPushError::Full(msg));
         }
-        state.queue.push_back(msg);
-        drop(state);
-        self.inner.consumer_waker.wake();
+        self.inner.push(state, msg);
         Ok(())
     }
 
@@ -163,9 +187,7 @@ impl<T> MailboxSender<T> {
                 None => return ForcePush::Rejected(msg),
             }
         }
-        state.queue.push_back(msg);
-        drop(state);
-        self.inner.consumer_waker.wake();
+        self.inner.push(state, msg);
         match evicted {
             Some(old) => ForcePush::Evicted(old),
             None => ForcePush::Pushed,
@@ -194,9 +216,7 @@ impl<T> MailboxSender<T> {
         if receiver_dropped.load(Ordering::Acquire) {
             return Err(SendError(msg));
         }
-        state.queue.push_back(msg);
-        drop(state);
-        self.inner.consumer_waker.wake();
+        self.inner.push(state, msg);
         Ok(())
     }
 
@@ -267,6 +287,27 @@ impl<T> MailboxReceiver<T> {
         Some(msg)
     }
 
+    /// Blocks the consumer's thread while the queue is empty or short of the
+    /// linger limit, for at most `timeout`. A queue that already holds a
+    /// message returns at once.
+    ///
+    /// Producers do not wake a lingering consumer for each message, so only a
+    /// consumer that owns its thread may call this.
+    pub(crate) fn linger(&mut self, timeout: Duration) {
+        let limit = self.inner.linger_limit();
+        let mut state = self.inner.state.lock();
+        if !state.queue.is_empty() {
+            return;
+        }
+        state.lingering = true;
+        self.inner.consumer_condvar.wait_while_for(
+            &mut state,
+            |state| state.queue.len() < limit,
+            timeout,
+        );
+        state.lingering = false;
+    }
+
     /// Pops the next queued message without waiting, freeing its slot.
     pub(crate) fn try_next(&mut self) -> Option<T> {
         self.pop(self.inner.state.lock())
@@ -312,6 +353,41 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use futures::StreamExt;
+
+    /// Starts `linger` on another thread and returns once it is blocked.
+    fn start_linger(
+        mut rx: MailboxReceiver<u32>,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Duration> {
+        let inner = Arc::clone(&rx.inner);
+        let consumer = std::thread::spawn(move || {
+            let start = Instant::now();
+            rx.linger(timeout);
+            start.elapsed()
+        });
+        while !inner.state.lock().lingering {
+            std::thread::yield_now();
+        }
+        consumer
+    }
+
+    #[test]
+    fn a_linger_ends_once_the_queue_is_half_full() {
+        let (tx, rx) = channel::<u32>(4);
+        let consumer = start_linger(rx, Duration::from_secs(60));
+        tx.try_push(1).unwrap();
+        tx.try_push(2).unwrap();
+        assert!(consumer.join().unwrap() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_linger_lasts_its_timeout_below_half_full() {
+        let timeout = Duration::from_millis(200);
+        let (tx, rx) = channel::<u32>(8);
+        let consumer = start_linger(rx, timeout);
+        tx.try_push(1).unwrap();
+        assert!(consumer.join().unwrap() >= timeout);
+    }
 
     #[test]
     fn try_push_succeeds_until_full() {

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
@@ -138,8 +139,23 @@ pub(crate) fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
 /// `smol::spawn`, or any other executor's spawn primitive wrapped in an `Arc`.
 pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
 
+thread_local! {
+    static OWNS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True on a thread that runs one spawned future and nothing else, which that
+/// future may therefore block.
+pub(crate) fn owns_thread() -> bool {
+    OWNS_THREAD.get()
+}
+
 /// The built-in spawner: runs each future on its own OS thread. Used
 /// automatically when no spawner is provided.
+///
+/// A transport's worker on such a thread waits up to 50 µs on an empty queue
+/// before it parks, so an entry logged during the wait can reach the transport
+/// that much later, plus the platform's timer slack. Under any other spawner the
+/// worker parks at once.
 ///
 /// Simple and isolating — a transport that blocks in `poll` can't stall any
 /// other. But each transport runs on its own worker thread, so a logger
@@ -151,6 +167,7 @@ pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>
 pub fn default_spawner() -> SpawnFn {
     Arc::new(|fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>| {
         std::thread::spawn(move || {
+            OWNS_THREAD.set(true);
             futures::executor::block_on(fut);
         });
     })
@@ -647,4 +664,24 @@ pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportS
 /// Blocking [`close_routes`].
 pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
     futures::executor::block_on(close_routes(routes, stats_map));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owns_thread_under(spawn: SpawnFn) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn(Box::pin(async move { tx.send(owns_thread()).unwrap() }));
+        rx.recv().unwrap()
+    }
+
+    // A worker blocks only a thread it has to itself; blocking a shared
+    // executor thread would stall every other worker on it.
+    #[test]
+    fn only_the_default_spawner_gives_a_worker_its_own_thread() {
+        assert!(owns_thread_under(default_spawner()));
+        assert!(!owns_thread_under(single_threaded_spawner()));
+        assert!(!owns_thread_under(pooled_spawner(2)));
+    }
 }
