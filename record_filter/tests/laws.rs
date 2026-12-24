@@ -39,10 +39,7 @@ fn record() -> impl Strategy<Value = Value> {
 }
 
 fn path() -> impl Strategy<Value = FieldPath> {
-    prop::collection::vec(key(), 1..3).prop_map(|keys| {
-        let escaped: Vec<_> = keys.iter().map(|k| k.replace('.', r"\.")).collect();
-        escaped.join(".").parse().unwrap()
-    })
+    prop::collection::vec(key(), 1..3).prop_map(|keys| FieldPath::from_segments(keys).unwrap())
 }
 
 fn ordered() -> impl Strategy<Value = Ordered> {

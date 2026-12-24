@@ -1,5 +1,5 @@
 use chrono::{TimeZone, Utc};
-use record_filter::{field, FieldPath, Filter, Literal, Pattern, Record, ValueRef};
+use record_filter::{field, try_field, FieldPath, Filter, Literal, Pattern, Record, ValueRef};
 use serde_json::json;
 
 #[test]
@@ -111,4 +111,68 @@ fn a_malformed_path_is_rejected() {
 fn empty_and_matches_everything_and_empty_or_nothing() {
     assert!(Filter::And(vec![]).matches(&json!({})));
     assert!(!Filter::Or(vec![]).matches(&json!({})));
+}
+
+#[test]
+fn a_record_with_vectors_of_its_own_types_can_be_matched() {
+    struct Query {
+        table: String,
+        millis: u64,
+    }
+    impl Record for Query {
+        fn get(&self, key: &str) -> Option<ValueRef<'_>> {
+            match key {
+                "table" => Some(ValueRef::from(&self.table)),
+                "millis" => Some(ValueRef::from(&self.millis)),
+                _ => None,
+            }
+        }
+    }
+    impl<'a> From<&'a Query> for ValueRef<'a> {
+        fn from(query: &'a Query) -> Self {
+            ValueRef::Record(query)
+        }
+    }
+    struct Request {
+        tags: Vec<String>,
+        queries: Vec<Query>,
+    }
+    impl Record for Request {
+        fn get(&self, key: &str) -> Option<ValueRef<'_>> {
+            match key {
+                "tags" => Some(ValueRef::List(&self.tags)),
+                "queries" => Some(ValueRef::List(&self.queries)),
+                _ => None,
+            }
+        }
+    }
+
+    let request = Request {
+        tags: vec!["checkout".into()],
+        queries: vec![Query {
+            table: "orders".into(),
+            millis: 900,
+        }],
+    };
+    assert!(field("tags").eq("checkout").matches(&request));
+    assert!(field("queries.table").eq("orders").matches(&request));
+    assert!(field("queries.millis").gt(500).matches(&request));
+}
+
+#[test]
+fn a_path_built_at_runtime_is_checked_and_not_a_panic() {
+    let key = "region";
+    let record = json!({ "attrs": { "region": "eu", "http.status": 200 } });
+    let built = try_field(&format!("attrs.{key}")).unwrap();
+    assert!(built.eq("eu").matches(&record));
+    assert!(try_field("a..b").is_err());
+
+    let path = FieldPath::from_segments(["attrs", "http.status"]).unwrap();
+    assert!(record_filter::Field::from(path).eq(200).matches(&record));
+    for segments in [vec![], vec![""], vec!["$a"], vec!["a[0]"]] {
+        assert!(
+            FieldPath::from_segments(segments.clone()).is_err(),
+            "{segments:?}"
+        );
+    }
 }

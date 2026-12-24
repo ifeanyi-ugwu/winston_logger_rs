@@ -7,7 +7,7 @@ mod path;
 mod plan;
 mod value;
 
-pub use builder::{all, any, field, Field};
+pub use builder::{all, any, field, try_field, Field};
 pub use filter::{CmpOp, Filter, Test};
 pub use path::{FieldPath, PathError};
 pub use plan::{Backend, Plan};

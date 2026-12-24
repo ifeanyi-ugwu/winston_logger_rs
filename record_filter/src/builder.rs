@@ -1,16 +1,21 @@
-use crate::{CmpOp, FieldPath, Filter, Literal, Ordered, Pattern, Test};
+use crate::{CmpOp, FieldPath, Filter, Literal, Ordered, PathError, Pattern, Test};
 
-/// Starts a condition on the field at `path`.
+/// Starts a condition on the field at a path written in the source. A path
+/// built at runtime goes through [`try_field`].
 ///
 /// # Panics
 ///
-/// If `path` is not a valid [`FieldPath`]. Parse a path that is not a literal
-/// with [`str::parse`] and pass the result to [`Field::from`].
-pub fn field(path: &str) -> Field {
-    match path.parse() {
-        Ok(path) => Field(path),
+/// If `path` is not a valid [`FieldPath`].
+pub fn field(path: &'static str) -> Field {
+    match try_field(path) {
+        Ok(field) => field,
         Err(error) => panic!("invalid field path {path:?}: {error}"),
     }
+}
+
+/// Starts a condition on the field at `path`.
+pub fn try_field(path: &str) -> Result<Field, PathError> {
+    path.parse().map(Field)
 }
 
 /// Matches when every filter matches.
@@ -61,7 +66,9 @@ impl Field {
         !self.is_in(values)
     }
 
-    /// Matches an array holding every one of `values`.
+    /// Matches when the field equals each of `values`: an array holding all of
+    /// them, or a single value equal to the only one given. With no values it
+    /// matches every record.
     pub fn has_all<V: Into<Literal>>(self, values: impl IntoIterator<Item = V>) -> Filter {
         all(values.into_iter().map(|v| self.clone().eq(v)))
     }

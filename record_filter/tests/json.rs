@@ -20,6 +20,7 @@ fn shorthand_parses_to_the_canonical_form() {
     assert_eq!(parse(r#"{"a":{"$ne":1}}"#), field("a").ne(1));
     assert_eq!(parse(r#"{"a":{"$nin":[1]}}"#), field("a").not_in([1]));
     assert_eq!(parse(r#"{"a":{"$exists":false}}"#), !field("a").exists());
+    assert_eq!(parse(r#"{"a":{"$not":{"$gt":1}}}"#), !field("a").gt(1));
     assert_eq!(
         parse(r#"{"a":{"$or":[{"$eq":"x"},{"$eq":"y"}]}}"#),
         field("a").eq("x") | field("a").eq("y")
@@ -40,6 +41,8 @@ fn a_filter_that_would_lose_meaning_is_rejected() {
         r#"{"a":{"$gt":true}}"#,
         r#"{"a":{"$regex":"("}}"#,
         r#"{"a[x]":1}"#,
+        r#"{"a":{"$not":1}}"#,
+        r#"{"a":{"$not":{}}}"#,
         r#"[]"#,
     ] {
         assert!(
@@ -47,6 +50,14 @@ fn a_filter_that_would_lose_meaning_is_rejected() {
             "{text} parsed"
         );
     }
+}
+
+#[test]
+fn a_number_in_arbitrary_precision_form_parses() {
+    let number = |digits| format!(r#"{{"a":{{"$serde_json::private::Number":"{digits}"}}}}"#);
+    assert_eq!(parse(&number("1.5")), field("a").eq(1.5));
+    assert_eq!(parse(&number("-7")), field("a").eq(-7));
+    assert!(serde_json::from_str::<Filter>(&number("1e400")).is_err());
 }
 
 #[test]

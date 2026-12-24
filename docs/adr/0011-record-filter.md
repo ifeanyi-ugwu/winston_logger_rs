@@ -165,8 +165,9 @@ field("user.age").gte(18) & (field("status").eq("active") | field("role").is_in(
 !field("path").starts_with("/health")
 ```
 
-`&`, `|`, `!`, `all` and `any` replace the macros. `field` panics on a malformed literal
-path, and `FieldPath::from_str` is the fallible route.
+`&`, `|`, `!`, `all` and `any` replace the macros. `field` takes a `&'static str` and panics
+on a malformed one. `try_field`, `FieldPath::from_str` and `FieldPath::from_segments` are
+the fallible routes.
 
 ```json
 {"$and": [{"user.age": {"$gte": 18}},
@@ -176,7 +177,7 @@ path, and `FieldPath::from_str` is the fallible route.
 
 The spelling follows MongoDB's without being MongoDB's language. The parser accepts
 `{"a": 1}`, several keys or operators as an implicit `$and`, `$ne`, `$nin`, and `$and` or
-`$or` under a field. The serializer emits one canonical form. Unknown `$` operators,
+`$or` or `$not` under a field. The serializer emits one canonical form. Unknown `$` operators,
 object literals, duplicate keys and excessive nesting are errors that name their location.
 A non-finite float, a year
 outside 0000 to 9999 and more than 32 levels of `And`, `Or` and `Not` are serialization

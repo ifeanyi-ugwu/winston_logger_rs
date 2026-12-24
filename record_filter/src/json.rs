@@ -144,6 +144,20 @@ impl<'de> Deserialize<'de> for Node {
 
 struct NodeVisitor;
 
+/// With `serde_json`'s `arbitrary_precision` feature, which any crate in a
+/// build can turn on, a number arrives as a map from this key to its digits.
+const ARBITRARY_PRECISION_NUMBER: &str = "$serde_json::private::Number";
+
+fn exact_number(digits: &str) -> Result<Node, String> {
+    if let Ok(int) = digits.parse::<i128>() {
+        return Ok(Node::Number(int.into()));
+    }
+    match digits.parse::<f64>() {
+        Ok(float) if float.is_finite() => Ok(Node::Number(float.into())),
+        _ => Err(format!("number `{digits}` is out of range")),
+    }
+}
+
 impl<'de> Visitor<'de> for NodeVisitor {
     type Value = Node;
 
@@ -187,6 +201,12 @@ impl<'de> Visitor<'de> for NodeVisitor {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         while let Some((key, value)) = map.next_entry::<String, Node>()? {
+            if key == ARBITRARY_PRECISION_NUMBER {
+                return match value {
+                    Node::Str(digits) => exact_number(&digits).map_err(de::Error::custom),
+                    _ => Err(de::Error::custom("malformed number")),
+                };
+            }
             if !seen.insert(key.clone()) {
                 return Err(de::Error::custom(format_args!("duplicate key `{key}`")));
             }
@@ -287,6 +307,12 @@ fn condition(path: &FieldPath, node: Node, at: &str, depth: usize) -> Result<Fil
                         .map(|pattern| field(Test::Regex(pattern)))
                         .map_err(|e| error(&at, e))
                 }),
+                "$not" => match value {
+                    Node::Object(ref entries) if !is_date(entries) => {
+                        condition(path, value, &at, depth + 1).map(|inner| !inner)
+                    }
+                    _ => Err(error(&at, "expected an object of operators")),
+                },
                 "$and" | "$or" => {
                     let Node::Array(items) = value else {
                         return Err(error(&at, "expected an array"));

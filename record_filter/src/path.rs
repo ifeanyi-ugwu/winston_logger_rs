@@ -9,10 +9,36 @@ use std::{fmt, str::FromStr};
 pub struct FieldPath(Vec<String>);
 
 impl FieldPath {
+    /// A path from keys taken as they are, so a dot inside one needs no escape.
+    /// The keys rejected by parsing are rejected here too.
+    pub fn from_segments<S: Into<String>>(
+        segments: impl IntoIterator<Item = S>,
+    ) -> Result<Self, PathError> {
+        let segments: Vec<String> = segments.into_iter().map(Into::into).collect();
+        if segments.is_empty() || segments.iter().any(String::is_empty) {
+            return Err(PathError::EmptySegment);
+        }
+        if segments[0].starts_with('$') {
+            return Err(PathError::LeadingDollar);
+        }
+        match segments
+            .iter()
+            .flat_map(|s| s.chars())
+            .find(|c| reserved(*c))
+        {
+            Some(c) => Err(PathError::Reserved(c)),
+            None => Ok(FieldPath(segments)),
+        }
+    }
+
     /// The keys, outermost first. There is always at least one.
     pub fn segments(&self) -> &[String] {
         &self.0
     }
+}
+
+fn reserved(c: char) -> bool {
+    matches!(c, '[' | ']' | '*')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +80,7 @@ impl FromStr for FieldPath {
                     _ => return Err(PathError::Escape),
                 },
                 '.' => segments.push(std::mem::take(&mut current)),
-                '[' | ']' | '*' => return Err(PathError::Reserved(c)),
+                c if reserved(c) => return Err(PathError::Reserved(c)),
                 _ => current.push(c),
             }
         }

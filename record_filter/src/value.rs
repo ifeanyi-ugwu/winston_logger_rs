@@ -246,12 +246,45 @@ impl Record for serde_json::Value {
     }
 }
 
-impl List for Vec<serde_json::Value> {
+/// Any vector whose elements view as a value, a caller's own records included.
+impl<T> List for Vec<T>
+where
+    for<'a> &'a T: Into<ValueRef<'a>>,
+{
     fn len(&self) -> usize {
         Vec::len(self)
     }
 
     fn at(&self, index: usize) -> Option<ValueRef<'_>> {
-        <[serde_json::Value]>::get(self, index).map(ValueRef::from)
+        <[T]>::get(self, index).map(Into::into)
     }
 }
+
+impl<'a> From<&'a String> for ValueRef<'a> {
+    fn from(value: &'a String) -> Self {
+        ValueRef::Str(Cow::Borrowed(value))
+    }
+}
+
+impl<'a> From<&'a bool> for ValueRef<'a> {
+    fn from(value: &'a bool) -> Self {
+        ValueRef::Bool(*value)
+    }
+}
+
+impl<'a> From<&'a DateTime<Utc>> for ValueRef<'a> {
+    fn from(value: &'a DateTime<Utc>) -> Self {
+        ValueRef::Time(*value)
+    }
+}
+
+macro_rules! view_number {
+    ($($t:ty),*) => {$(
+        impl<'a> From<&'a $t> for ValueRef<'a> {
+            fn from(value: &'a $t) -> Self {
+                ValueRef::Number((*value).into())
+            }
+        }
+    )*};
+}
+view_number!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, i128, f32, f64);

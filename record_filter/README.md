@@ -45,12 +45,18 @@ assert_eq!(serde_json::from_str::<Filter>(&text).unwrap(), filter);
 
 The operators are `$and`, `$or`, `$not`, `$exists`, `$eq`, `$ne`, `$in`, `$nin`,
 `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith`, `$endsWith`, `$contains` and
-`$regex`. The spelling follows MongoDB's, and the behaviour is this crate's.
+`$regex`. `$not` also works under a field. The spelling follows MongoDB's, and the behaviour is this crate's.
 `{"a": 1}` is short for `{"a": {"$eq": 1}}`.
+
+## Paths built at runtime
+
+`field` takes a literal and panics on a bad one. `try_field` takes any string and
+returns an error, and `FieldPath::from_segments` takes keys that need no escaping.
 
 ## Other record types
 
-Implement `Record` to match a type without converting it to JSON.
+Implement `Record` to match a type without converting it to JSON. A `Vec` of
+strings, numbers, booleans, times or your own records is a list.
 
 ## Running a filter in a store
 
