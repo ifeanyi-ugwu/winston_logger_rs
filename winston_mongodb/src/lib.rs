@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use logform::{FormattedEntry, LogInfo};
 use mongodb::{
-    bson::{self, doc, Document, RawDocumentBuf},
+    bson::{self, doc, Bson, Document, RawDocumentBuf},
     options::{FindOptions, IndexOptions},
     Client, Collection, IndexModel,
 };
@@ -338,7 +338,7 @@ impl MongoDBQueryHandle {
         &self,
         options: &LogQuery,
     ) -> (Box<dyn DynQuerySource>, MongoDBConsumeToken) {
-        let consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>> = Arc::new(Mutex::new(Vec::new()));
+        let consumed: Arc<Mutex<Vec<Bson>>> = Arc::new(Mutex::new(Vec::new()));
         let source = MongoDBConsumingSource {
             options: self.options.clone(),
             query: options.clone(),
@@ -358,7 +358,7 @@ impl MongoDBQueryHandle {
 /// removes exactly those documents.
 pub struct MongoDBConsumeToken {
     options: MongoDBOptions,
-    consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>>,
+    consumed: Arc<Mutex<Vec<Bson>>>,
 }
 
 impl MongoDBConsumeToken {
@@ -380,7 +380,7 @@ impl MongoDBConsumeToken {
     /// If the source emitted nothing, this is `Ok(0)` without hitting the
     /// server (and the receipt's count must be 0 too).
     pub async fn delete_consumed(self, receipt: DrainReceipt) -> TransportResult<u64> {
-        let ids: Vec<bson::oid::ObjectId> = {
+        let ids: Vec<Bson> = {
             let guard = self.consumed.lock().unwrap();
             guard.clone()
         };
@@ -455,8 +455,8 @@ impl Selection {
         })
     }
 
-    /// The next entry, with its `_id` if that is an `ObjectId`.
-    async fn next(&mut self) -> TransportResult<Option<(Option<bson::oid::ObjectId>, LogInfo)>> {
+    /// The next entry, with the `_id` of its document.
+    async fn next(&mut self) -> TransportResult<Option<(Option<Bson>, LogInfo)>> {
         while self.remaining > 0 {
             let Some(raw) = self.cursor.next().await else {
                 break;
@@ -481,7 +481,12 @@ impl Selection {
             if !self.fields.is_empty() {
                 apply_field_projection(&mut entry, &self.fields);
             }
-            return Ok(Some((raw.get_object_id("_id").ok(), entry)));
+            let id = raw.get("_id").map_err(TransportError::other)?;
+            let id = id
+                .map(|id| Bson::try_from(id.to_raw_bson()))
+                .transpose()
+                .map_err(TransportError::other)?;
+            return Ok(Some((id, entry)));
         }
         Ok(None)
     }
@@ -492,7 +497,7 @@ struct MongoDBConsumingSource {
     options: MongoDBOptions,
     query: LogQuery,
     selection: Option<Selection>,
-    consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>>,
+    consumed: Arc<Mutex<Vec<Bson>>>,
 }
 
 impl QuerySource for MongoDBConsumingSource {
@@ -812,6 +817,39 @@ mod tests {
             messages(handle.query(&LogQuery::all()).unwrap()).await,
             ["b"]
         );
+    }
+
+    #[tokio::test]
+    async fn consumed_documents_are_deleted_whatever_their_id() {
+        let (_mongo, uri) = mongo_setup().await;
+        let transport =
+            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_consume_ids").build();
+        let handle = MongoDBQueryHandle {
+            options: transport.options.clone(),
+        };
+        for (ingest, message) in [
+            (transport.ingest_handle(), "generated id"),
+            (transport.idempotent_ingest_handle(), "content id"),
+        ] {
+            ingest
+                .ingest(vec![LogInfo::new("info", message)])
+                .await
+                .expect("ingest");
+        }
+
+        let (mut source, token) = handle.query_consuming(&LogQuery::all());
+        let mut shipped = 0;
+        while source.next_dyn().await.expect("read").is_some() {
+            shipped += 1;
+        }
+        let deleted = token
+            .delete_consumed(DrainReceipt::new(shipped))
+            .await
+            .expect("delete_consumed");
+
+        assert_eq!((shipped, deleted), (2, 2));
+        let mut left = handle.query(&LogQuery::all()).expect("query");
+        assert!(left.next_dyn().await.expect("read").is_none());
     }
 
     #[tokio::test]
