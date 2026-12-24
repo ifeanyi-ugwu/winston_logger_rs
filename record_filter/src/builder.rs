@@ -89,10 +89,10 @@ impl Field {
         self.test(Test::Cmp(CmpOp::Lte, bound.into()))
     }
 
-    /// Inclusive at both ends. On an array the two bounds may be met by
-    /// different elements.
+    /// One value within both bounds, inclusive. `[0, 9]` is not between 1 and
+    /// 5, though it satisfies `gte(1)` and `lte(5)` taken separately.
     pub fn between(self, low: impl Into<Ordered>, high: impl Into<Ordered>) -> Filter {
-        self.clone().gte(low) & self.lte(high)
+        self.test(Test::Between(low.into(), high.into()))
     }
 
     pub fn starts_with(self, prefix: impl Into<String>) -> Filter {

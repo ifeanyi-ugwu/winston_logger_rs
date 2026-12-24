@@ -1,10 +1,11 @@
-use crate::{FieldPath, Filter, Test};
+use crate::{CmpOp, FieldPath, Filter, Test};
 
 /// A store that can evaluate part of a filter itself.
 ///
 /// Every query returned must select exactly the records [`Filter::matches`]
 /// accepts for the node it stands for. Return `None` from `test` where the
-/// store cannot promise that.
+/// store cannot promise that. A refused [`Test::Between`] is narrowed with the
+/// store's two comparisons and checked on the client.
 pub trait Backend {
     type Query;
 
@@ -40,7 +41,24 @@ impl Filter {
                     pushed: Some(query),
                     residual: None,
                 },
-                None => client_side(),
+                // Both comparisons hold wherever one value lies between the
+                // bounds, so they narrow what the store returns.
+                None => match test {
+                    Test::Between(low, high) => {
+                        let bounds = [(CmpOp::Gte, low), (CmpOp::Lte, high)];
+                        let narrowed = bounds
+                            .into_iter()
+                            .filter_map(|(op, bound)| {
+                                backend.test(path, &Test::Cmp(op, bound.clone()))
+                            })
+                            .collect();
+                        Plan {
+                            pushed: join(narrowed, |parts| backend.and(parts)),
+                            residual: Some(self.clone()),
+                        }
+                    }
+                    _ => client_side(),
+                },
             },
             Filter::And(parts) => {
                 let mut pushed = Vec::new();

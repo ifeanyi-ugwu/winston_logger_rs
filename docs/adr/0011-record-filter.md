@@ -56,6 +56,7 @@ pub enum Test {
     EndsWith(String),
     Contains(String),
     Regex(Pattern),
+    Between(Ordered, Ordered),
 }
 
 pub enum CmpOp { Gt, Gte, Lt, Lte }
@@ -82,6 +83,7 @@ pub struct FieldPath(Vec<String>);
   elements. Arrays nested directly in arrays are not entered. A test is true if any
   reached value satisfies it. `a > 1 AND a < 5` can
   therefore be satisfied by two different elements.
+- `between` needs one value inside both bounds, inclusive. `$between` takes two bounds.
 - A path is a list of keys, and `\.` escapes a literal dot, as in `http\.status`. `[`,
   `]` and `*` are rejected.
 
@@ -144,6 +146,8 @@ The planner is shared by all backends:
 - `Or` pushes only if every branch pushes something. The whole node stays residual unless
   every branch is exact.
 - `Not` pushes only an exact child, because negating a superset loses matches.
+- A refused `Between` pushes the store's `gte` and `lte`, which select a superset, and
+  stays residual.
 
 With a residual, a backend must apply `skip`, `limit` and projection after it. A consuming
 query must record a document for deletion only after the residual accepts it. The residual
@@ -186,7 +190,7 @@ errors, so that what serializes also deserializes.
 ### Scope of v1
 
 In: and, or, not, exists, eq, in, gt, gte, lt, lte, starts_with, ends_with, contains,
-regex, and the sugar ne, not_in, between and has_all.
+regex, between, and the sugar ne, not_in and has_all.
 
 Out: closures, length and emptiness tests, multiple-of, same-day (a range covers it),
 array and object equality, same-element matching, array indexes, field-to-field

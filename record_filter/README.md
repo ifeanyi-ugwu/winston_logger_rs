@@ -31,6 +31,7 @@ assert_eq!(serde_json::from_str::<Filter>(&text).unwrap(), filter);
 - Types are not coerced. A time matches an RFC 3339 string.
 - A path enters arrays: `tags` equals `"x"` if any element does. Two conditions on
   one array may be met by different elements.
+- `between(1, 5)` needs one value inside both bounds, so `[0, 9]` is not between.
 - `\.` is a literal dot: `http\.status` names one key.
 
 ## JSON
@@ -44,7 +45,7 @@ assert_eq!(serde_json::from_str::<Filter>(&text).unwrap(), filter);
 ```
 
 The operators are `$and`, `$or`, `$not`, `$exists`, `$eq`, `$ne`, `$in`, `$nin`,
-`$gt`, `$gte`, `$lt`, `$lte`, `$startsWith`, `$endsWith`, `$contains` and
+`$gt`, `$gte`, `$lt`, `$lte`, `$between`, `$startsWith`, `$endsWith`, `$contains` and
 `$regex`. `$not` also works under a field. The spelling follows MongoDB's, and the behaviour is this crate's.
 `{"a": 1}` is short for `{"a": {"$eq": 1}}`.
 

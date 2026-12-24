@@ -37,6 +37,8 @@ pub enum Test {
     EndsWith(String),
     Contains(String),
     Regex(Pattern),
+    /// One value within both bounds, inclusive.
+    Between(Ordered, Ordered),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,10 @@ impl Test {
             Test::StartsWith(prefix) => text(value).is_some_and(|s| s.starts_with(prefix)),
             Test::EndsWith(suffix) => text(value).is_some_and(|s| s.ends_with(suffix)),
             Test::Contains(part) => text(value).is_some_and(|s| s.contains(part)),
+            Test::Between(low, high) => {
+                compare(value, low).is_some_and(|o| o.is_ge())
+                    && compare(value, high).is_some_and(|o| o.is_le())
+            }
             Test::Regex(pattern) => text(value).is_some_and(|s| pattern.is_match(s)),
         }
     }
@@ -189,12 +195,13 @@ mod tests {
             field("a").eq("x"),
             field("a").is_in(["x"]),
             field("a").gte("x"),
+            field("a").between("w", "y"),
             field("a").starts_with("x"),
             field("a").ends_with("x"),
             field("a").contains("x"),
             field("a").regex(Pattern::new("x").unwrap()),
         ];
-        let mut seen = [false; 8];
+        let mut seen = [false; 9];
         for filter in built {
             let Filter::Field(_, test) = &filter else {
                 panic!("{filter:?} is not a field test");
@@ -208,12 +215,13 @@ mod tests {
                 Test::EndsWith(_) => 5,
                 Test::Contains(_) => 6,
                 Test::Regex(_) => 7,
+                Test::Between(..) => 8,
             };
             seen[index] = true;
             assert!(filter.matches(&record), "{filter:?}");
             let text = serde_json::to_string(&filter).unwrap();
             assert_eq!(serde_json::from_str::<Filter>(&text).unwrap(), filter);
         }
-        assert_eq!(seen, [true; 8]);
+        assert_eq!(seen, [true; 9]);
     }
 }

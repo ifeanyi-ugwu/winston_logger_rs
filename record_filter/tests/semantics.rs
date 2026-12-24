@@ -55,6 +55,19 @@ fn a_path_enters_arrays() {
 }
 
 #[test]
+fn between_needs_one_value_inside_both_bounds() {
+    let between = field("a").between(1, 5);
+    for (value, expected) in [
+        (json!(3), true),
+        (json!(9), false),
+        (json!([0, 9]), false),
+        (json!([0, 3, 9]), true),
+    ] {
+        assert_eq!(between.matches(&json!({ "a": value })), expected, "{value}");
+    }
+}
+
+#[test]
 fn nested_arrays_are_not_entered() {
     let record = json!({ "a": [[1], [{ "b": 1 }]] });
     assert!(!field("a").eq(1).matches(&record));

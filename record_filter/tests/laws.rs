@@ -70,6 +70,7 @@ fn check() -> impl Strategy<Value = Check> {
         literal().prop_map(Check::Eq),
         prop::collection::vec(literal(), 0..3).prop_map(Check::In),
         (op, ordered()).prop_map(|(op, bound)| Check::Cmp(op, bound)),
+        (ordered(), ordered()).prop_map(|(low, high)| Check::Between(low, high)),
         text().prop_map(Check::StartsWith),
         text().prop_map(Check::EndsWith),
         text().prop_map(Check::Contains),
@@ -195,4 +196,35 @@ fn an_or_with_a_partly_pushed_branch_keeps_itself_as_residual() {
     let plan = filter.plan(&RefusingField);
     assert_eq!(plan.pushed, Some(field("yes").eq(1) | field("yes").eq(2)));
     assert_eq!(plan.residual, Some(filter));
+}
+
+/// Refuses `Between` and decides every other test.
+struct NoBetween;
+
+impl Backend for NoBetween {
+    type Query = Filter;
+
+    fn test(&self, path: &FieldPath, test: &Check) -> Option<Filter> {
+        (!matches!(test, Check::Between(..))).then(|| Filter::Field(path.clone(), test.clone()))
+    }
+
+    fn and(&self, parts: Vec<Filter>) -> Filter {
+        Filter::And(parts)
+    }
+
+    fn or(&self, parts: Vec<Filter>) -> Filter {
+        Filter::Or(parts)
+    }
+
+    fn not(&self, inner: Filter) -> Filter {
+        !inner
+    }
+}
+
+#[test]
+fn a_refused_between_still_narrows_what_the_store_returns() {
+    let between = field("a").between(1, 5);
+    let plan = between.plan(&NoBetween);
+    assert_eq!(plan.pushed, Some(field("a").gte(1) & field("a").lte(5)));
+    assert_eq!(plan.residual, Some(between));
 }

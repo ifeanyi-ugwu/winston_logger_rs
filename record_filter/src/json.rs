@@ -67,6 +67,7 @@ impl Serialize for Test {
             Test::StartsWith(s) => map.serialize_entry("$startsWith", s)?,
             Test::EndsWith(s) => map.serialize_entry("$endsWith", s)?,
             Test::Contains(s) => map.serialize_entry("$contains", s)?,
+            Test::Between(low, high) => map.serialize_entry("$between", &[low, high])?,
             Test::Regex(pattern) => map.serialize_entry("$regex", pattern.source())?,
         }
         map.end()
@@ -299,6 +300,14 @@ fn condition(path: &FieldPath, node: Node, at: &str, depth: usize) -> Result<Fil
                 "$gte" => cmp(CmpOp::Gte, value),
                 "$lt" => cmp(CmpOp::Lt, value),
                 "$lte" => cmp(CmpOp::Lte, value),
+                "$between" => match value {
+                    Node::Array(mut bounds) if bounds.len() == 2 => {
+                        let high = ordered(bounds.remove(1), &at)?;
+                        let low = ordered(bounds.remove(0), &at)?;
+                        Ok(field(Test::Between(low, high)))
+                    }
+                    _ => Err(error(&at, "expected two bounds")),
+                },
                 "$startsWith" => string(value, &at).map(|s| field(Test::StartsWith(s))),
                 "$endsWith" => string(value, &at).map(|s| field(Test::EndsWith(s))),
                 "$contains" => string(value, &at).map(|s| field(Test::Contains(s))),
