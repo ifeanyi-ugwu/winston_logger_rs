@@ -175,6 +175,9 @@ impl FileRotateHandle {
     /// `winston_streams::readable` for a `ReadableStream`), then call [`FileDrain::cleanup`] to delete the
     /// renamed file. (Skip the cleanup to keep the rotated file on disk.)
     ///
+    /// The source fails at a line that is not a log entry. Entries before that
+    /// line have been yielded; keep the file, which holds the rest.
+    ///
     /// # Failure modes
     ///
     /// - The rename or the reopen could fail (disk full, permissions, …).
@@ -220,7 +223,7 @@ impl FileRotateHandle {
             renamed
         };
 
-        let source = FileSource::open(&renamed_path, LogQuery::all())?;
+        let source = FileSource::open(&renamed_path, LogQuery::all())?.reject_unparseable();
         Ok(FileDrain {
             path: renamed_path,
             source: Box::new(source),
@@ -235,9 +238,9 @@ impl FileRotateHandle {
     ///
     /// Startup-recovery pattern: after building the transport but before
     /// handing it to a Logger, call this, re-ship each file via
-    /// [`FileSource::open`] with [`LogQuery::all`] + your target's
-    /// `ingest_handle`, and delete it on
-    /// success — so a crash mid-`rotate_and_drain` doesn't strand data.
+    /// [`FileSource::open`] with [`LogQuery::all`] and
+    /// [`FileSource::reject_unparseable`] + your target's `ingest_handle`, and
+    /// delete it on success — so a crash mid-`rotate_and_drain` doesn't strand data.
     ///
     /// Returned in arbitrary order. Caveat — multi-process: if two processes
     /// proxy the same file, each could pick up the other's in-flight drain
@@ -365,6 +368,8 @@ pub struct FileSource {
     visited: usize,
     /// Entries enqueued so far — drives `query.limit`.
     emitted: usize,
+    lines_read: usize,
+    reject_unparseable: bool,
 }
 
 impl FileSource {
@@ -391,7 +396,18 @@ impl FileSource {
             query,
             visited: 0,
             emitted: 0,
+            lines_read: 0,
+            reject_unparseable: false,
         }
+    }
+
+    /// Fail on the first line that is not a JSON object with string `level`
+    /// and `message` fields, in place of skipping it. Blank lines are still
+    /// skipped. Required when the file is deleted once read, since a skipped
+    /// line is deleted unread.
+    pub fn reject_unparseable(mut self) -> Self {
+        self.reject_unparseable = true;
+        self
     }
 }
 
@@ -422,9 +438,19 @@ impl QuerySource for FileSource {
                 Err(e) => return Err(e.into()),
                 Ok(_) => {}
             }
+            self.lines_read += 1;
 
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             let Some(entry) = parse_log_entry(trimmed) else {
+                if self.reject_unparseable && !trimmed.trim().is_empty() {
+                    let line_number = self.lines_read;
+                    self.reader = None;
+                    // The line itself is left out: log content can be sensitive.
+                    return Err(TransportError::other(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("line {line_number} is not a log entry"),
+                    )));
+                }
                 continue;
             };
             if !matches_query(&self.query, &entry) {
@@ -770,6 +796,31 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, lines.len());
+
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rotate_and_drain_fails_on_an_unparseable_line() {
+        let path = unique_path("drain_bad");
+        std::fs::write(
+            &path,
+            "{\"level\":\"info\",\"message\":\"ok\"}\n\nplain text\n",
+        )
+        .unwrap();
+
+        let rotate = FileTransport::builder()
+            .filename(&path)
+            .build()
+            .rotate_handle();
+        let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
+
+        futures::executor::block_on(async {
+            assert!(source.next_dyn().await.unwrap().is_some());
+            let error = source.next_dyn().await.unwrap_err().to_string();
+            assert!(error.contains("line 3"), "{error}");
+        });
 
         let _ = std::fs::remove_file(&renamed);
         let _ = std::fs::remove_file(&path);
