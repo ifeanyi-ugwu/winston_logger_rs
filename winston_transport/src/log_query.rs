@@ -130,6 +130,9 @@ impl IntoDateTimeOption for String {
 }
 
 impl LogQuery {
+    /// The 50 newest entries of the last 24 hours. Entries without a
+    /// timestamp fall outside the window. Use [`LogQuery::all`] to read a
+    /// whole store.
     pub fn new() -> Self {
         LogQuery {
             from: Some(Utc::now() - Duration::days(1)),
@@ -141,6 +144,20 @@ impl LogQuery {
             levels: Vec::new(),
             search_term: None,
             filter: None,
+        }
+    }
+
+    /// Every entry, oldest first: no time window and no limit. Required when
+    /// the source is deleted once read, since anything the query leaves out is
+    /// deleted unread.
+    pub fn all() -> Self {
+        LogQuery {
+            from: None,
+            until: None,
+            limit: None,
+            start: None,
+            order: Order::Ascending,
+            ..Self::new()
         }
     }
 

@@ -220,7 +220,7 @@ impl FileRotateHandle {
             renamed
         };
 
-        let source = FileSource::open(&renamed_path, LogQuery::new())?;
+        let source = FileSource::open(&renamed_path, LogQuery::all())?;
         Ok(FileDrain {
             path: renamed_path,
             source: Box::new(source),
@@ -235,7 +235,8 @@ impl FileRotateHandle {
     ///
     /// Startup-recovery pattern: after building the transport but before
     /// handing it to a Logger, call this, re-ship each file via
-    /// [`FileSource::open`] + your target's `ingest_handle`, and delete it on
+    /// [`FileSource::open`] with [`LogQuery::all`] + your target's
+    /// `ingest_handle`, and delete it on
     /// success — so a crash mid-`rotate_and_drain` doesn't strand data.
     ///
     /// Returned in arbitrary order. Caveat — multi-process: if two processes
@@ -382,7 +383,7 @@ impl FileSource {
     ///
     /// ```ignore
     /// let r = BufReader::new(GzDecoder::new(File::open(path)?));
-    /// let source = FileSource::from_reader(Box::new(r), LogQuery::new());
+    /// let source = FileSource::from_reader(Box::new(r), LogQuery::all());
     /// ```
     pub fn from_reader(reader: Box<dyn BufRead + Send>, query: LogQuery) -> Self {
         Self {
@@ -745,6 +746,35 @@ mod tests {
     /// Verifies `ingest_handle`: extract a handle, ingest a batch, confirm
     /// the entries land in the file. Mirrors the legacy `Proxy::ingest`
     /// use case (out-of-band batch acceptance).
+    #[test]
+    fn rotate_and_drain_yields_every_entry_in_the_file() {
+        let path = unique_path("drain_all");
+        let mut lines = vec![
+            r#"{"level":"info","message":"old","timestamp":"2000-01-01T00:00:00Z"}"#.to_string(),
+            r#"{"level":"info","message":"untimed"}"#.to_string(),
+        ];
+        lines.extend((0..100).map(|i| format!(r#"{{"level":"info","message":"{i}"}}"#)));
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let rotate = FileTransport::builder()
+            .filename(&path)
+            .build()
+            .rotate_handle();
+        let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
+
+        let mut drained = 0;
+        while futures::executor::block_on(source.next_dyn())
+            .unwrap()
+            .is_some()
+        {
+            drained += 1;
+        }
+        assert_eq!(drained, lines.len());
+
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn ingest_handle_appends_batch_to_file() {
         let path = unique_path("ingest");

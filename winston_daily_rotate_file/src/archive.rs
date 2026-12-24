@@ -116,7 +116,7 @@ async fn ship_one(
         Box::new(BufReader::new(file))
     };
     let source: Box<dyn DynQuerySource> =
-        Box::new(FileSource::from_reader(reader, LogQuery::new()));
+        Box::new(FileSource::from_reader(reader, LogQuery::all()));
     let receipt = pipe_to_ingest(source, target, batch_size)
         .await
         .map_err(|e| ShipError::Pipe(e.to_string()))?;
@@ -293,6 +293,34 @@ mod tests {
             "only the active file should remain, found {}",
             remaining.len()
         );
+    }
+
+    #[test]
+    fn ship_rotated_files_ships_every_entry_before_deleting() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let log_path = temp_dir.path().join("all.log");
+        let transport = DailyRotateFile::builder()
+            .filename(&log_path)
+            .date_pattern("%Y-%m-%d")
+            .build()
+            .expect("build transport");
+        let rotation = transport.rotation_handle();
+        drive(transport, |writer| async move {
+            writer.close().await.expect("close");
+        });
+
+        let lines: String = (0..100)
+            .map(|i| format!("{{\"level\":\"info\",\"message\":\"{i}\"}}\n"))
+            .collect();
+        std::fs::write(temp_dir.path().join("all.log.2000-01-01"), lines).expect("seed");
+
+        let captured = Arc::new(Mutex::new(Vec::<LogInfo>::new()));
+        let target = CaptureIngest(Arc::clone(&captured));
+        let stats = futures::executor::block_on(ship_rotated_files(&rotation, &target, 10))
+            .expect("ship_rotated_files");
+
+        assert_eq!(stats.files_shipped, 1);
+        assert_eq!(captured.lock().unwrap().len(), 100);
     }
 
     /// With `zipped_archive`, rotated files arrive as `.gz`. `ship_rotated_files`
