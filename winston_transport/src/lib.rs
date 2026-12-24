@@ -1,7 +1,6 @@
 mod entry_view;
 mod log_query;
 pub mod proxy;
-pub mod query_dsl;
 mod retry;
 mod transport;
 

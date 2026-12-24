@@ -16,6 +16,7 @@ use winston_transport::{
     DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium, QuerySource,
     Queryable, Transport, TransportError, TransportResult,
 };
+use winston_transport::{EntryView, record_filter::Filter};
 
 pub struct FileTransportOptions {
     pub filename: PathBuf,
@@ -364,6 +365,7 @@ impl DynIngestHandle for FileIngestHandle {
 pub struct FileSource {
     reader: Option<Box<dyn BufRead + Send>>,
     query: LogQuery,
+    predicate: Filter,
     /// Matching entries seen so far — drives `query.start` (skip first N).
     visited: usize,
     /// Entries enqueued so far — drives `query.limit`.
@@ -393,6 +395,7 @@ impl FileSource {
     pub fn from_reader(reader: Box<dyn BufRead + Send>, query: LogQuery) -> Self {
         Self {
             reader: Some(reader),
+            predicate: query.predicate(),
             query,
             visited: 0,
             emitted: 0,
@@ -453,7 +456,7 @@ impl QuerySource for FileSource {
                 }
                 continue;
             };
-            if !matches_query(&self.query, &entry) {
+            if !within_window(&self.query, &entry) || !self.predicate.matches(&EntryView(&entry)) {
                 continue;
             }
 
@@ -499,10 +502,7 @@ fn extract_timestamp(entry: &LogInfo) -> Option<DateTime<Utc>> {
     })
 }
 
-fn matches_query(query: &LogQuery, entry: &LogInfo) -> bool {
-    if !query.levels.is_empty() && !query.levels.contains(&entry.level) {
-        return false;
-    }
+fn within_window(query: &LogQuery, entry: &LogInfo) -> bool {
     if let Some(from) = query.from {
         match extract_timestamp(entry) {
             Some(ts) if ts >= from => {}
@@ -514,16 +514,6 @@ fn matches_query(query: &LogQuery, entry: &LogInfo) -> bool {
             Some(ts) if ts <= until => {}
             _ => return false,
         }
-    }
-    if let Some(ref regex) = query.search_term
-        && !regex.is_match(&entry.message)
-    {
-        return false;
-    }
-    if let Some(ref filter) = query.filter
-        && !filter.evaluate(&entry.to_flat_value())
-    {
-        return false;
     }
     true
 }
@@ -824,6 +814,28 @@ mod tests {
 
         let _ = std::fs::remove_file(&renamed);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_source_applies_the_query_filter_before_limit() {
+        let lines = [
+            r#"{"level":"info","message":"a","user":{"age":10}}"#,
+            r#"{"level":"info","message":"b","user":{"age":40}}"#,
+            r#"{"level":"info","message":"c","user":{"age":50}}"#,
+        ]
+        .join("\n");
+        let query = LogQuery {
+            limit: Some(1),
+            ..LogQuery::all()
+        }
+        .filter(winston_transport::record_filter::field("user.age").gt(18));
+        let mut source = FileSource::from_reader(Box::new(std::io::Cursor::new(lines)), query);
+
+        futures::executor::block_on(async {
+            let first = QuerySource::next(&mut source).await.unwrap().unwrap();
+            assert_eq!(first.message, "b");
+            assert!(QuerySource::next(&mut source).await.unwrap().is_none());
+        });
     }
 
     #[test]

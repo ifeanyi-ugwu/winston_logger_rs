@@ -1,22 +1,22 @@
 # ADR 0011 — Record filter
 
-**Status:** Accepted. Steps 1 to 3 of the [Migration](#migration) are implemented. Replaces `winston_transport::query_dsl` when step 4 ships.
+**Status:** Accepted. Implemented, apart from step 6 of the [Migration](#migration).
 
 ## Context
 
-`query_dsl` is a filter over `serde_json::Value`, meant to be usable beyond logging. It has
-two evaluators, the in-memory one and the MongoDB translation in `winston_mongodb`, and
-they give different answers to the same filter.
+`winston_transport::query_dsl` was a filter over `serde_json::Value`, meant to be usable
+beyond logging. It had two evaluators, the in-memory one and the MongoDB translation in
+`winston_mongodb`, and they gave different answers to the same filter.
 
-- The translation merges operators on one field into one document, so a repeated operator
-  overwrites the earlier one. `gt 18 AND (lt 30 OR gt 50)` becomes `gt 50 AND lt 30`.
-- A comparator with no translation becomes `$eq`.
-- `ne` on a missing field is false in memory and true in MongoDB.
-- `Exists`, `NotExists`, `Empty` and `NotEmpty` are never true in memory.
-- The comparators outnumber what the builders and the JSON parser can construct, which is
-  `eq`, `gt` and `lt`. There is no `not` and no serializer.
+- The translation merged operators on one field into one document, so a repeated operator
+  overwrote the earlier one. `gt 18 AND (lt 30 OR gt 50)` became `gt 50 AND lt 30`.
+- A comparator with no translation became `$eq`.
+- `ne` on a missing field was false in memory and true in MongoDB.
+- `Exists`, `NotExists`, `Empty` and `NotEmpty` were never true in memory.
+- The comparators outnumbered what the builders and the JSON parser could construct, which was
+  `eq`, `gt` and `lt`. There was no `not` and no serializer.
 
-A widened filter is destructive: `query_consuming` deletes the documents it emitted.
+A widened filter was destructive: `query_consuming` deletes the documents it emitted.
 
 Requirements:
 
@@ -159,7 +159,8 @@ MongoDB translation:
 - `Eq(Null)` is `$type: 10`, because `$eq: null` also matches a missing field.
 - `In` is an `$or` of equalities, because `$in` with a null also matches a missing field.
 - Prefix, suffix and substring tests are escaped regexes, and a suffix anchors with `\z`.
-- A regex stays residual, as the two dialects differ.
+- A regex of plain text and `|` is pushed. Any other stays residual, as the two dialects
+  differ.
 - `Time` is pushed only for the top-level `timestamp` and only at whole milliseconds, and
   no other test on `timestamp` is pushed.
 - `_id`, an all-digit key and a key holding a dot or starting with `$` stay residual,
