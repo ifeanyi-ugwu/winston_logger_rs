@@ -13,6 +13,8 @@ chrono = { version = "0.4.39", features = ["serde"] }
 futures = "0.3.31"
 logform.workspace = true
 mongodb = "3.2.0"
+record_filter.workspace = true
+regex = "1.11.1"
 serde = "1.0.217"
 serde_json = "1.0.138"
 tokio = { version = "1.43.0", features = ["rt"] }
@@ -33,3 +35,4 @@ whatwg_streams.workspace = true
 winston_streams.workspace = true
 tokio = { version = "1.43.0", features = ["rt", "rt-multi-thread", "macros", "time"] }
 winston.workspace = true
+proptest = "1"

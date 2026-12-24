@@ -17,6 +17,7 @@ futures.workspace = true
 hex = "0.4"
 logform.workspace = true
 parse_datetime = "0.6.0"
+record_filter.workspace = true
 regex = "1.11.1"
 serde_json = "1.0.127"
 serde = { version = "1.0.217", features = ["derive"] }

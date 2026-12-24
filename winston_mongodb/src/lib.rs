@@ -8,6 +8,7 @@
 //! `Logger::new_with_spawner(opts, tokio_spawner())` so the per-transport
 //! `WritableStream` task runs inside a tokio runtime.
 
+mod backend;
 mod to_mongodb_filter;
 
 use std::{
@@ -17,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub use backend::MongoBackend;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use logform::{FormattedEntry, LogInfo};
