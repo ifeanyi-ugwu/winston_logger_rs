@@ -119,7 +119,7 @@ struct MockQueryHandle {
 }
 
 impl DynQueryHandle for MockQueryHandle {
-    fn query(&self, options: &LogQuery) -> Option<Box<dyn DynQuerySource>> {
+    fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
         let snapshot: Vec<LogInfo> = {
             let logs = self.logs.lock().unwrap();
             logs.iter()
@@ -137,7 +137,7 @@ impl DynQueryHandle for MockQueryHandle {
                 .cloned()
                 .collect()
         };
-        Some(Box::new(VecSource {
+        Ok(Box::new(VecSource {
             entries: snapshot.into_iter(),
         }))
     }

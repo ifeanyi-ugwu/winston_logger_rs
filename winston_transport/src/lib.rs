@@ -5,7 +5,7 @@ mod retry;
 mod transport;
 
 pub use entry_view::EntryView;
-pub use log_query::{LogQuery, Order};
+pub use log_query::{IntoQueryTime, LogQuery, Order, QueryError};
 pub use logform::{Format, FormattedEntry, LogInfo, Meta};
 pub use proxy::{content_id, DrainReceipt, FanOutStats};
 pub use record_filter;

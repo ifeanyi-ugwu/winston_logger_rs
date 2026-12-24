@@ -314,8 +314,8 @@ pub struct MongoDBQueryHandle {
 }
 
 impl DynQueryHandle for MongoDBQueryHandle {
-    fn query(&self, options: &LogQuery) -> Option<Box<dyn DynQuerySource>> {
-        Some(Box::new(MongoDBSource::new(
+    fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
+        Ok(Box::new(MongoDBSource::new(
             self.options.clone(),
             options.clone(),
         )))
@@ -431,14 +431,14 @@ impl Selection {
 
         let (filter, residual) = build_filter(query);
         let mut find = build_find_options(query);
-        let (mut skip, mut remaining) = (0, usize::MAX);
+        let mut skip = 0;
+        // Enforced here too: a limit of 0 is no limit to MongoDB.
+        let remaining = query.limit.unwrap_or(usize::MAX);
         if residual.is_some() {
             find.skip = None;
             find.limit = None;
             find.projection = None;
             skip = query.start.unwrap_or(0);
-            // A limit of 0 is no limit to MongoDB.
-            remaining = query.limit.filter(|&n| n > 0).unwrap_or(usize::MAX);
         }
         let cursor = collection
             .find(filter)
@@ -756,7 +756,7 @@ mod tests {
         let mut source = transport
             .query_handle()
             .query(&LogQuery::all())
-            .expect("query returned None");
+            .expect("query");
         let read = source.next_dyn().await.expect("read").expect("an entry");
 
         assert_eq!(read.message, "stamped");
@@ -800,7 +800,7 @@ mod tests {
             .expect("ingest");
 
         // A regex MongoDB is not asked to run.
-        let starts_with_a = LogQuery::all().search_term("^a.");
+        let starts_with_a = LogQuery::all().search_term("^a.").unwrap();
         let mut page = starts_with_a.clone();
         page.start = Some(1);
         page.limit = Some(1);
@@ -897,7 +897,7 @@ mod tests {
         let handle = read_transport.query_handle();
         let mut q = LogQuery::new();
         q.levels = vec!["info".to_string()];
-        let source = handle.query(&q).expect("query returned None");
+        let source = handle.query(&q).expect("query");
         let read_stream = ReadableStream::builder(BoxedQuerySource(source))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(|fut| {
