@@ -1,6 +1,6 @@
 # ADR 0011 — Record filter
 
-**Status:** Accepted. Step 1 of the [Migration](#migration) is implemented. Replaces `winston_transport::query_dsl` when step 5 ships.
+**Status:** Accepted. Steps 1 to 3 of the [Migration](#migration) are implemented. Replaces `winston_transport::query_dsl` when step 4 ships.
 
 ## Context
 
@@ -157,10 +157,14 @@ MongoDB translation:
 
 - `Not` is `$nor`.
 - `Eq(Null)` is `$type: 10`, because `$eq: null` also matches a missing field.
-- Prefix, suffix and substring tests are escaped regexes.
-- A regex stays residual, as the two dialects differ. A pattern made of literals and
-  alternations of literals may be pushed.
-- `Time` is pushed only for the top-level `timestamp` and only at whole milliseconds.
+- `In` is an `$or` of equalities, because `$in` with a null also matches a missing field.
+- Prefix, suffix and substring tests are escaped regexes, and a suffix anchors with `\z`.
+- A regex stays residual, as the two dialects differ.
+- `Time` is pushed only for the top-level `timestamp` and only at whole milliseconds, and
+  no other test on `timestamp` is pushed.
+- `_id`, an all-digit key and a key holding a dot or starting with `$` stay residual,
+  because MongoDB reads them differently.
+- A NaN or an integer wider than `i64` stays residual.
 
 ### Builder and JSON
 
@@ -227,12 +231,11 @@ Each step compiles and is one pull request.
 1. Add `record_filter` with laws 1, 2, 3 and 5. No consumer changes.
 2. Implement `Record` for `LogInfo` in `winston_transport`.
 3. Add the MongoDB `Backend` beside the old translator, with law 4.
-4. Make both MongoDB sources apply a residual, which is always empty until step 5.
-5. Switch over: `LogQuery::filter` becomes `Option<Filter>`, and `matches_query`,
-   `build_filter` and the example use it.
-6. Delete `query_dsl`, its macros and `to_mongodb_filter.rs`, and drop `jsonpath-rust` and
+4. Switch over: `LogQuery::filter` becomes `Option<Filter>`; `matches_query`,
+   `build_filter` and the example use it, and both MongoDB sources apply the residual.
+5. Delete `query_dsl`, its macros and `to_mongodb_filter.rs`, and drop `jsonpath-rust` and
    `dateparser` from `winston_transport`.
-7. Fix `LogQuery`: fallible `from`, `until` and `search_term`; projection without `level`
+6. Fix `LogQuery`: fallible `from`, `until` and `search_term`; projection without `level`
    or `message` on MongoDB; `limit(0)`; descending order on files, through a buffer of
    `start + limit` entries; and an error from `DynQueryHandle::query`.
 
