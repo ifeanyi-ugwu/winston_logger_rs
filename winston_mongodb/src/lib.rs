@@ -9,6 +9,7 @@
 //! `WritableStream` task runs inside a tokio runtime.
 
 mod backend;
+mod document;
 mod to_mongodb_filter;
 
 use std::{
@@ -23,7 +24,7 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use logform::{FormattedEntry, LogInfo};
 use mongodb::{
-    bson::{self, doc, Document},
+    bson::{self, doc, Document, RawDocumentBuf},
     options::{FindOptions, IndexOptions},
     Client, Collection, IndexModel,
 };
@@ -44,11 +45,21 @@ struct LogDocument {
     meta: HashMap<String, serde_json::Value>,
 }
 
-/// Materialize `Meta` into the owned `String`-keyed map the BSON document
-/// flattens. Keys are owned here because the persisted document holds owned
-/// strings.
-fn meta_to_doc_map(meta: logform::Meta) -> HashMap<String, serde_json::Value> {
-    meta.into_iter().map(|(k, v)| (k.into_owned(), v)).collect()
+impl LogDocument {
+    fn from_entry(info: LogInfo) -> Self {
+        let document::Fields {
+            timestamp,
+            level,
+            message,
+            meta,
+        } = document::to_fields(info, Utc::now());
+        Self {
+            timestamp,
+            level,
+            message,
+            meta,
+        }
+    }
 }
 
 /// Like [`LogDocument`] but with an explicit string `_id` — used by the
@@ -149,15 +160,7 @@ impl Transport for MongoDBTransport {
         let collection = self.connected().await?;
         let docs: Vec<LogDocument> = entries
             .into_iter()
-            .map(|entry| {
-                let info = entry.info;
-                LogDocument {
-                    timestamp: Utc::now(),
-                    level: info.level,
-                    message: info.message,
-                    meta: meta_to_doc_map(info.meta),
-                }
-            })
+            .map(|entry| LogDocument::from_entry(entry.info))
             .collect();
         collection
             .insert_many(docs)
@@ -237,12 +240,21 @@ impl DynIngestHandle for MongoDBIngestHandle {
                     db.collection(&self.options.collection);
                 let docs: Vec<LogDocumentWithId> = logs
                     .into_iter()
-                    .map(|info| LogDocumentWithId {
-                        id: winston_transport::content_id(&info),
-                        timestamp: Utc::now(),
-                        level: info.level,
-                        message: info.message,
-                        meta: meta_to_doc_map(info.meta),
+                    .map(|info| {
+                        let id = winston_transport::content_id(&info);
+                        let LogDocument {
+                            timestamp,
+                            level,
+                            message,
+                            meta,
+                        } = LogDocument::from_entry(info);
+                        LogDocumentWithId {
+                            id,
+                            timestamp,
+                            level,
+                            message,
+                            meta,
+                        }
                     })
                     .collect();
                 match collection
@@ -266,15 +278,8 @@ impl DynIngestHandle for MongoDBIngestHandle {
                 }
             } else {
                 let collection: Collection<LogDocument> = db.collection(&self.options.collection);
-                let docs: Vec<LogDocument> = logs
-                    .into_iter()
-                    .map(|info| LogDocument {
-                        timestamp: Utc::now(),
-                        level: info.level,
-                        message: info.message,
-                        meta: meta_to_doc_map(info.meta),
-                    })
-                    .collect();
+                let docs: Vec<LogDocument> =
+                    logs.into_iter().map(LogDocument::from_entry).collect();
                 collection
                     .insert_many(docs)
                     .await
@@ -411,7 +416,7 @@ impl MongoDBConsumeToken {
 struct MongoDBConsumingSource {
     options: MongoDBOptions,
     query: LogQuery,
-    cursor: Option<mongodb::Cursor<Document>>,
+    cursor: Option<mongodb::Cursor<RawDocumentBuf>>,
     initialized: bool,
     consumed: Arc<Mutex<Vec<bson::oid::ObjectId>>>,
 }
@@ -422,7 +427,7 @@ impl QuerySource for MongoDBConsumingSource {
             let client = Client::with_uri_str(&self.options.connection_string)
                 .await
                 .map_err(TransportError::other)?;
-            let collection: Collection<Document> = client
+            let collection: Collection<RawDocumentBuf> = client
                 .database(&self.options.database)
                 .collection(&self.options.collection);
             let filter = build_filter(&self.query);
@@ -446,15 +451,12 @@ impl QuerySource for MongoDBConsumingSource {
                 Ok(None)
             }
             Some(Err(e)) => Err(TransportError::other(e)),
-            Some(Ok(mut raw)) => {
-                // Capture `_id`, then strip it so the flattened `meta` in
-                // `LogDocument` doesn't pick it up.
-                if let Some(bson::Bson::ObjectId(id)) = raw.remove("_id") {
+            Some(Ok(raw)) => {
+                let mut log_info = document::to_entry(&raw, !self.query.fields.is_empty())?;
+                log_info.meta.remove("_id");
+                if let Ok(id) = raw.get_object_id("_id") {
                     self.consumed.lock().unwrap().push(id);
                 }
-                let log_doc: LogDocument =
-                    bson::from_document(raw).map_err(TransportError::other)?;
-                let mut log_info = document_to_loginfo(log_doc);
                 if !self.query.fields.is_empty() {
                     apply_field_projection(&mut log_info, &self.query.fields);
                 }
@@ -469,7 +471,7 @@ impl QuerySource for MongoDBConsumingSource {
 pub struct MongoDBSource {
     options: MongoDBOptions,
     query: LogQuery,
-    cursor: Option<mongodb::Cursor<LogDocument>>,
+    cursor: Option<mongodb::Cursor<RawDocumentBuf>>,
     initialized: bool,
 }
 
@@ -483,12 +485,12 @@ impl MongoDBSource {
         }
     }
 
-    async fn open_cursor(&mut self) -> TransportResult<mongodb::Cursor<LogDocument>> {
+    async fn open_cursor(&mut self) -> TransportResult<mongodb::Cursor<RawDocumentBuf>> {
         let client = Client::with_uri_str(&self.options.connection_string)
             .await
             .map_err(TransportError::other)?;
         let db = client.database(&self.options.database);
-        let collection: Collection<LogDocument> = db.collection(&self.options.collection);
+        let collection: Collection<RawDocumentBuf> = db.collection(&self.options.collection);
 
         let filter = build_filter(&self.query);
         let options = build_find_options(&self.query);
@@ -519,8 +521,8 @@ impl QuerySource for MongoDBSource {
                 Ok(None)
             }
             Some(Err(e)) => Err(TransportError::other(e)),
-            Some(Ok(doc)) => {
-                let mut log_info = document_to_loginfo(doc);
+            Some(Ok(raw)) => {
+                let mut log_info = document::to_entry(&raw, !self.query.fields.is_empty())?;
                 if !self.query.fields.is_empty() {
                     apply_field_projection(&mut log_info, &self.query.fields);
                 }
@@ -604,15 +606,6 @@ fn apply_field_projection(log_info: &mut LogInfo, fields: &[String]) {
     log_info
         .meta
         .retain(|k, _| normalized.iter().any(|f| f.as_str() == k));
-}
-
-fn document_to_loginfo(doc: LogDocument) -> LogInfo {
-    let mut meta = doc.meta;
-    meta.insert(
-        "timestamp".to_string(),
-        serde_json::Value::from(doc.timestamp.to_rfc3339()),
-    );
-    LogInfo::from_parts(doc.level, doc.message, meta)
 }
 
 async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mongodb::error::Error> {
@@ -739,6 +732,34 @@ mod tests {
         assert!(result.is_some());
 
         coll.delete_one(filter).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_entry_with_its_own_timestamp_reads_back() {
+        let (_mongo, uri) = mongo_setup().await;
+        let transport =
+            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_timestamp").build();
+        let mut entry = LogInfo::new("info", "stamped");
+        entry
+            .meta
+            .insert("timestamp", serde_json::json!("2020-01-01T00:00:00+00:00"));
+
+        transport
+            .ingest_handle()
+            .ingest(vec![entry])
+            .await
+            .expect("ingest");
+        let mut source = transport
+            .query_handle()
+            .query(&LogQuery::all())
+            .expect("query returned None");
+        let read = source.next_dyn().await.expect("read").expect("an entry");
+
+        assert_eq!(read.message, "stamped");
+        assert_eq!(
+            read.meta.get("timestamp"),
+            Some(&serde_json::json!("2020-01-01T00:00:00+00:00"))
+        );
     }
 
     #[tokio::test]

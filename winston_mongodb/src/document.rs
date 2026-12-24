@@ -1,0 +1,190 @@
+//! How a log entry maps onto a stored document.
+//!
+//! An entry's meta is flattened beside `timestamp`, `level` and `message`, so a
+//! meta key with one of those names is moved aside. Two keys of one name make a
+//! document the driver cannot deserialize.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use logform::LogInfo;
+use mongodb::bson::{self, Bson, Document, RawDocument};
+use serde_json::Value;
+use winston_transport::{TransportError, TransportResult};
+
+pub(crate) struct Fields {
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub message: String,
+    pub meta: HashMap<String, Value>,
+}
+
+fn rfc3339(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// The entry's own RFC 3339 `timestamp` becomes the document's date. Any other
+/// `timestamp` is kept as `original_timestamp` and the date is `now`.
+pub(crate) fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
+    let mut meta: HashMap<String, Value> = info
+        .meta
+        .into_iter()
+        .map(|(key, value)| (key.into_owned(), value))
+        .collect();
+    let timestamp = match meta.remove("timestamp") {
+        Some(own) => own.as_str().and_then(rfc3339).unwrap_or_else(|| {
+            meta.insert("original_timestamp".to_string(), own);
+            now
+        }),
+        None => now,
+    };
+    for key in ["level", "message"] {
+        if let Some(value) = meta.remove(key) {
+            meta.insert(format!("meta_{key}"), value);
+        }
+    }
+    Fields {
+        timestamp,
+        level: info.level,
+        message: info.message,
+        meta,
+    }
+}
+
+/// Reads a document key by key, so one holding a name twice is still readable:
+/// the first `level` and `message` are the entry's, and a string `timestamp`
+/// beside the date is the entry's own.
+///
+/// `projected` allows `level` and `message` to be absent.
+pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<LogInfo> {
+    let mut date = None;
+    let mut own_timestamp = None;
+    let mut level = None;
+    let mut message = None;
+    let mut meta = Document::new();
+
+    for element in raw.iter() {
+        let (key, value) = element.map_err(TransportError::other)?;
+        let value = Bson::try_from(value.to_raw_bson()).map_err(TransportError::other)?;
+        match (key, value) {
+            ("timestamp", Bson::DateTime(time)) if date.is_none() => date = Some(time.to_chrono()),
+            ("timestamp", value) => own_timestamp = Some(value),
+            ("level", Bson::String(text)) if level.is_none() => level = Some(text),
+            ("message", Bson::String(text)) if message.is_none() => message = Some(text),
+            (key @ ("level" | "message"), value) => {
+                meta.insert(format!("meta_{key}"), value);
+            }
+            (key, value) => {
+                meta.insert(key, value);
+            }
+        }
+    }
+
+    let missing = |name: &str| TransportError::from(format!("stored entry has no `{name}`"));
+    let mut timestamp = date.ok_or_else(|| missing("timestamp"))?;
+    match own_timestamp {
+        Some(Bson::String(own)) if rfc3339(&own).is_some() => {
+            timestamp = rfc3339(&own).unwrap_or(timestamp);
+        }
+        Some(own) => {
+            meta.insert("original_timestamp", own);
+        }
+        None => {}
+    }
+    if !projected {
+        level.as_ref().ok_or_else(|| missing("level"))?;
+        message.as_ref().ok_or_else(|| missing("message"))?;
+    }
+
+    let mut meta: HashMap<String, Value> =
+        bson::from_document(meta).map_err(TransportError::other)?;
+    meta.insert("timestamp".to_string(), Value::from(timestamp.to_rfc3339()));
+    Ok(LogInfo::from_parts(
+        level.unwrap_or_default(),
+        message.unwrap_or_default(),
+        meta,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use mongodb::bson::RawDocumentBuf;
+    use serde_json::json;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
+    }
+
+    fn entry(meta: &[(&'static str, Value)]) -> LogInfo {
+        let mut info = LogInfo::new("info", "hi");
+        for (key, value) in meta {
+            info.meta.insert(*key, value.clone());
+        }
+        info
+    }
+
+    #[test]
+    fn the_entrys_own_time_becomes_the_date() {
+        let fields = to_fields(
+            entry(&[("timestamp", json!("2020-01-01T01:00:00+01:00"))]),
+            now(),
+        );
+        assert_eq!(
+            fields.timestamp,
+            Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap()
+        );
+        assert!(fields.meta.is_empty(), "{:?}", fields.meta);
+    }
+
+    #[test]
+    fn a_time_that_is_not_rfc_3339_is_kept_beside_the_write_time() {
+        for own in [json!("01/02/2020 10:00"), json!(1_577_836_800)] {
+            let fields = to_fields(entry(&[("timestamp", own.clone())]), now());
+            assert_eq!(fields.timestamp, now());
+            assert_eq!(fields.meta.get("original_timestamp"), Some(&own));
+        }
+    }
+
+    #[test]
+    fn meta_named_like_a_field_is_moved_aside() {
+        let fields = to_fields(
+            entry(&[("level", json!(3)), ("message", json!("inner"))]),
+            now(),
+        );
+        assert_eq!((fields.level, fields.message), ("info".into(), "hi".into()));
+        assert_eq!(fields.meta.get("meta_level"), Some(&json!(3)));
+        assert_eq!(fields.meta.get("meta_message"), Some(&json!("inner")));
+    }
+
+    #[test]
+    fn a_document_holding_names_twice_is_readable() {
+        let mut raw = RawDocumentBuf::new();
+        raw.append("timestamp", bson::DateTime::from_chrono(now()));
+        raw.append("level", "info");
+        raw.append("message", "hi");
+        raw.append("timestamp", "2020-01-01T00:00:00Z");
+        raw.append("message", "inner");
+
+        let info = to_entry(&raw, false).unwrap();
+
+        assert_eq!(info.message, "hi");
+        assert_eq!(
+            info.meta.get("timestamp"),
+            Some(&json!("2020-01-01T00:00:00+00:00"))
+        );
+        assert_eq!(info.meta.get("meta_message"), Some(&json!("inner")));
+    }
+
+    #[test]
+    fn a_missing_field_is_an_error_unless_projected_away() {
+        let mut raw = RawDocumentBuf::new();
+        raw.append("timestamp", bson::DateTime::from_chrono(now()));
+
+        assert!(to_entry(&raw, false).is_err());
+        assert_eq!(to_entry(&raw, true).unwrap().message, "");
+    }
+}
