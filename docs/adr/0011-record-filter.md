@@ -1,7 +1,6 @@
 # ADR 0011 — Record filter
 
-**Status:** Accepted. Not implemented. Replaces `winston_transport::query_dsl` when step 5 of the
-[Migration](#migration) ships.
+**Status:** Accepted. Step 1 of the [Migration](#migration) is implemented. Replaces `winston_transport::query_dsl` when step 5 ships.
 
 ## Context
 
@@ -78,7 +77,8 @@ pub struct FieldPath(Vec<String>);
 - A type mismatch is false, never an error or a coercion. The exception is a `Time`
   literal, which compares with an RFC 3339 string because JSON logs store time that way.
 - A path step fans out over the records inside an array, and a final test sees the array's
-  elements. A test is true if any reached value satisfies it. `a > 1 AND a < 5` can
+  elements. Arrays nested directly in arrays are not entered. A test is true if any
+  reached value satisfies it. `a > 1 AND a < 5` can
   therefore be satisfied by two different elements.
 - A path is a list of keys, and `\.` escapes a literal dot, as in `http\.status`. `[`,
   `]` and `*` are rejected.
@@ -110,7 +110,7 @@ impl Filter {
 }
 ```
 
-The crate implements `Record` for `serde_json::Map`. `winston_transport` implements it for
+The crate implements `Record` for `serde_json::Map` and `serde_json::Value`. `winston_transport` implements it for
 a borrowed view of `LogInfo`, so matching does not clone the entry.
 
 ### Backends
@@ -181,7 +181,7 @@ A non-finite float is a serialization error.
 ### Scope of v1
 
 In: and, or, not, exists, eq, in, gt, gte, lt, lte, starts_with, ends_with, contains,
-matches, and the sugar ne, not_in, between, has_all, has_none.
+matches, and the sugar ne, not_in, between and has_all.
 
 Out: closures, length and emptiness tests, multiple-of, same-day (a range covers it),
 array and object equality, same-element matching, array indexes, field-to-field

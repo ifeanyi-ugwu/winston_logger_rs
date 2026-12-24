@@ -10,6 +10,7 @@ on:
         options:
           - workspace
           - logform
+          - record_filter
           - winston_transport
           - winston_file
           - winston_daily_rotate_file
