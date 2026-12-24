@@ -1,7 +1,6 @@
 # ADR 0011 — Record filter
 
-**Status:** Accepted. Not implemented. Replaces `winston_transport::query_dsl` when step 5 of the
-[Migration](#migration) ships.
+**Status:** Accepted. Step 1 of the [Migration](#migration) is implemented. Replaces `winston_transport::query_dsl` when step 5 ships.
 
 ## Context
 
@@ -56,7 +55,8 @@ pub enum Test {
     StartsWith(String),
     EndsWith(String),
     Contains(String),
-    Matches(Pattern),
+    Regex(Pattern),
+    Between(Ordered, Ordered),
 }
 
 pub enum CmpOp { Gt, Gte, Lt, Lte }
@@ -66,6 +66,8 @@ pub struct Number;  // i128 or f64, compared exactly
 pub struct Pattern; // source and compiled regex; flags are inline, as in `(?i)`
 pub struct FieldPath(Vec<String>);
 ```
+
+`Literal`, `Ordered` and `ValueRef` are `#[non_exhaustive]`.
 
 `Ordered` excludes booleans and null, so `gt(true)` does not compile.
 
@@ -78,8 +80,10 @@ pub struct FieldPath(Vec<String>);
 - A type mismatch is false, never an error or a coercion. The exception is a `Time`
   literal, which compares with an RFC 3339 string because JSON logs store time that way.
 - A path step fans out over the records inside an array, and a final test sees the array's
-  elements. A test is true if any reached value satisfies it. `a > 1 AND a < 5` can
+  elements. Arrays nested directly in arrays are not entered. A test is true if any
+  reached value satisfies it. `a > 1 AND a < 5` can
   therefore be satisfied by two different elements.
+- `between` needs one value inside both bounds, inclusive. `$between` takes two bounds.
 - A path is a list of keys, and `\.` escapes a literal dot, as in `http\.status`. `[`,
   `]` and `*` are rejected.
 
@@ -110,7 +114,7 @@ impl Filter {
 }
 ```
 
-The crate implements `Record` for `serde_json::Map`. `winston_transport` implements it for
+The crate implements `Record` for `serde_json::Map` and `serde_json::Value`. `winston_transport` implements it for
 a borrowed view of `LogInfo`, so matching does not clone the entry.
 
 ### Backends
@@ -142,6 +146,8 @@ The planner is shared by all backends:
 - `Or` pushes only if every branch pushes something. The whole node stays residual unless
   every branch is exact.
 - `Not` pushes only an exact child, because negating a superset loses matches.
+- A refused `Between` pushes the store's `gte` and `lte`, which select a superset, and
+  stays residual.
 
 With a residual, a backend must apply `skip`, `limit` and projection after it. A consuming
 query must record a document for deletion only after the residual accepts it. The residual
@@ -163,8 +169,9 @@ field("user.age").gte(18) & (field("status").eq("active") | field("role").is_in(
 !field("path").starts_with("/health")
 ```
 
-`&`, `|`, `!`, `all` and `any` replace the macros. `field` panics on a malformed literal
-path, and `FieldPath::from_str` is the fallible route.
+`&`, `|`, `!`, `all` and `any` replace the macros. `field` takes a `&'static str` and panics
+on a malformed one. `try_field`, `FieldPath::from_str` and `FieldPath::from_segments` are
+the fallible routes.
 
 ```json
 {"$and": [{"user.age": {"$gte": 18}},
@@ -174,14 +181,16 @@ path, and `FieldPath::from_str` is the fallible route.
 
 The spelling follows MongoDB's without being MongoDB's language. The parser accepts
 `{"a": 1}`, several keys or operators as an implicit `$and`, `$ne`, `$nin`, and `$and` or
-`$or` under a field. The serializer emits one canonical form. Unknown `$` operators,
+`$or` or `$not` under a field. The serializer emits one canonical form. Unknown `$` operators,
 object literals, duplicate keys and excessive nesting are errors that name their location.
-A non-finite float is a serialization error.
+A non-finite float, a year
+outside 0000 to 9999 and more than 32 levels of `And`, `Or` and `Not` are serialization
+errors, so that what serializes also deserializes.
 
 ### Scope of v1
 
 In: and, or, not, exists, eq, in, gt, gte, lt, lte, starts_with, ends_with, contains,
-matches, and the sugar ne, not_in, between, has_all, has_none.
+regex, between, and the sugar ne, not_in and has_all.
 
 Out: closures, length and emptiness tests, multiple-of, same-day (a range covers it),
 array and object equality, same-element matching, array indexes, field-to-field
