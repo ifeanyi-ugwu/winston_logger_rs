@@ -2,7 +2,9 @@
 //!
 //! An entry's meta is flattened beside `timestamp`, `level` and `message`, so a
 //! meta key with one of those names is moved aside. Two keys of one name make a
-//! document the driver cannot deserialize.
+//! document the driver cannot deserialize. `_id` is moved aside too: it belongs
+//! to the document, and an entry read from a query carries the one it was stored
+//! under, which the server rejects or which collides with a content id.
 
 use std::collections::HashMap;
 
@@ -40,7 +42,7 @@ pub(crate) fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
         }),
         None => now,
     };
-    for key in ["level", "message"] {
+    for key in ["_id", "level", "message"] {
         if let Some(value) = meta.remove(key) {
             meta.insert(format!("meta_{key}"), value);
         }
@@ -152,12 +154,18 @@ mod tests {
     #[test]
     fn meta_named_like_a_field_is_moved_aside() {
         let fields = to_fields(
-            entry(&[("level", json!(3)), ("message", json!("inner"))]),
+            entry(&[
+                ("_id", json!("abc")),
+                ("level", json!(3)),
+                ("message", json!("inner")),
+            ]),
             now(),
         );
         assert_eq!((fields.level, fields.message), ("info".into(), "hi".into()));
         assert_eq!(fields.meta.get("meta_level"), Some(&json!(3)));
         assert_eq!(fields.meta.get("meta_message"), Some(&json!("inner")));
+        assert_eq!(fields.meta.get("meta__id"), Some(&json!("abc")));
+        assert!(!fields.meta.contains_key("_id"));
     }
 
     #[test]
