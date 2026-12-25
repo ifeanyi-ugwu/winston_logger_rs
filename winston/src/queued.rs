@@ -270,6 +270,7 @@ impl Sink<FormattedEntry> for Queued {
                                 inner.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
                                 Offer::Dropped
                             }
+                            ForcePush::Closed(_) => Offer::Closed,
                         }
                     }
                 }
@@ -281,12 +282,13 @@ impl Sink<FormattedEntry> for Queued {
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
-            // `push_blocking` rather than `try_push`, so the barrier always
-            // lands, even when the mailbox is full.
+            // Blocking rather than `try_push`, so the barrier lands even when
+            // the mailbox is full. A closing queue takes it too, so this waits
+            // for the close.
             if self
                 .inner
                 .mailbox_tx
-                .push_blocking(SlotMessage::Flush(tx))
+                .push_barrier_blocking(SlotMessage::Flush(tx))
                 .is_ok()
             {
                 let _ = rx.await;
@@ -297,7 +299,7 @@ impl Sink<FormattedEntry> for Queued {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.flush().await;
-            let _ = self.inner.mailbox_tx.push_blocking(SlotMessage::Close);
+            let _ = self.inner.mailbox_tx.push_last_blocking(SlotMessage::Close);
             let done = self.inner.worker_done.lock().take();
             if let Some(done) = done {
                 let _ = done.await;
