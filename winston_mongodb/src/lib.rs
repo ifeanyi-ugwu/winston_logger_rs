@@ -463,7 +463,7 @@ impl Selection {
             };
             let raw = raw.map_err(TransportError::other)?;
             let mut entry = document::to_entry(&raw, !self.fields.is_empty())?;
-            // `_id` is MongoDB's, not part of the entry a filter sees.
+            // `_id` is MongoDB's, not part of the entry. `fields` can ask for it.
             let id_in_meta = entry.meta.remove("_id");
             if let Some(residual) = &self.residual {
                 if !residual.matches(&EntryView(&entry)) {
@@ -475,7 +475,7 @@ impl Selection {
                 continue;
             }
             self.remaining -= 1;
-            if let Some(id) = id_in_meta {
+            if let Some(id) = id_in_meta.filter(|_| self.fields.iter().any(|f| f == "_id")) {
                 entry.meta.insert("_id", id);
             }
             if !self.fields.is_empty() {
@@ -506,10 +506,9 @@ impl QuerySource for MongoDBConsumingSource {
             self.selection = Some(Selection::open(&self.options, &self.query).await?);
         }
         let selection = self.selection.as_mut().expect("set above");
-        let Some((id, mut entry)) = selection.next().await? else {
+        let Some((id, entry)) = selection.next().await? else {
             return Ok(None);
         };
-        entry.meta.remove("_id");
         if let Some(id) = id {
             self.consumed.lock().unwrap().push(id);
         }
@@ -883,7 +882,7 @@ mod tests {
         for name in ["logs_again_generated", "logs_again_content"] {
             let mut read = transport(name)
                 .query_handle()
-                .query(&LogQuery::all())
+                .query(&LogQuery::all().fields(vec!["_id", "level", "message", "timestamp"]))
                 .expect("query");
             entries.push(read.next_dyn().await.expect("read").expect("an entry"));
         }
@@ -914,6 +913,76 @@ mod tests {
                     matches!(id, Bson::ObjectId(_) | Bson::String(_)),
                     "{name}: {stored}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_copied_and_then_moved_is_stored_once() {
+        let (_mongo, uri) = mongo_setup().await;
+        let database = "winston_mongodb_test_db";
+        let transport = |name: &str| MongoDBTransport::builder(uri.clone(), database, name).build();
+        let client = Client::with_uri_str(&uri).await.unwrap();
+        let collection = |name: &str| client.database(database).collection::<Document>(name);
+        for name in ["logs_move_source", "logs_move_target"] {
+            collection(name).drop().await.unwrap();
+        }
+
+        let source = transport("logs_move_source");
+        source
+            .ingest_handle()
+            .ingest(vec![LogInfo::new("info", "once")])
+            .await
+            .expect("ingest");
+        let handle = MongoDBQueryHandle {
+            options: source.options.clone(),
+        };
+        let target = transport("logs_move_target").idempotent_ingest_handle();
+
+        let copy = handle.query(&LogQuery::all()).expect("query");
+        winston_transport::proxy::pipe_to_ingest(copy, &*target, 8)
+            .await
+            .expect("copy");
+        let (moved, token) = handle.query_consuming(&LogQuery::all());
+        let receipt = winston_transport::proxy::pipe_to_ingest(moved, &*target, 8)
+            .await
+            .expect("move");
+        token.delete_consumed(receipt).await.expect("delete");
+
+        let stored = collection("logs_move_target")
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_returned_only_when_asked_for() {
+        let (_mongo, uri) = mongo_setup().await;
+        let transport =
+            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_query_id").build();
+        transport
+            .ingest_handle()
+            .ingest(vec![LogInfo::new("info", "identified")])
+            .await
+            .expect("ingest");
+        let handle = MongoDBQueryHandle {
+            options: transport.options.clone(),
+        };
+        // A plain filter runs on the server and a regex is applied here.
+        let pushed = LogQuery::all();
+        let residual = LogQuery::all().search_term("^ident.").unwrap();
+
+        for query in [pushed, residual] {
+            let asked = query.clone().fields(vec!["_id"]);
+            for (query, expected) in [(query, false), (asked, true)] {
+                for mut source in [
+                    handle.query(&query).expect("query"),
+                    handle.query_consuming(&query).0,
+                ] {
+                    let entry = source.next_dyn().await.expect("read").expect("an entry");
+                    assert_eq!(entry.meta.contains_key("_id"), expected, "{query:?}");
+                }
             }
         }
     }

@@ -3,8 +3,9 @@
 //! An entry's meta is flattened beside `timestamp`, `level` and `message`, so a
 //! meta key with one of those names is moved aside. Two keys of one name make a
 //! document the driver cannot deserialize. `_id` is moved aside too: it belongs
-//! to the document, and an entry read from a query carries the one it was stored
-//! under, which the server rejects or which collides with a content id.
+//! to the document, and an entry queried with `fields` naming it carries the one
+//! it was stored under, which the server rejects or which collides with a content
+//! id.
 
 use std::collections::HashMap;
 

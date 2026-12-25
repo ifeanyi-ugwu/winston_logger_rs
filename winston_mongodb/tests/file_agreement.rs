@@ -47,7 +47,6 @@ async fn read(handle: &dyn DynQueryHandle, query: &LogQuery) -> Vec<Entry> {
         let meta = entry
             .meta
             .into_iter()
-            .filter(|(key, _)| key != "_id")
             .map(|(key, value)| (key.into_owned(), value))
             .collect();
         entries.push((entry.level, entry.message, meta));
