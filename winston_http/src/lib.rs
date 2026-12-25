@@ -284,8 +284,8 @@ mod tests {
     use winston_streams::TransportSink;
 
     /// Mock HTTP server that records POSTed JSON bodies and (optionally) the
-    /// request headers from each POST. Polls accept with a 5s deadline so it
-    /// shuts down cleanly even if the test forgets to drain it. Binds an
+    /// request headers from each POST. A body is recorded before its response is
+    /// written, so a completed send is already visible to the test. Binds an
     /// OS-assigned port and returns it, so concurrent tests never collide.
     fn run_mock_server(
         received_data: Arc<Mutex<Vec<Value>>>,
@@ -293,85 +293,75 @@ mod tests {
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).expect("set_nonblocking");
 
         thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let received_data = received_data.clone();
-                        let last_headers = last_headers.clone();
-                        thread::spawn(move || {
-                            let mut reader = std::io::BufReader::new(&stream);
-                            let mut request = String::new();
-                            if reader.read_line(&mut request).is_err() {
-                                return;
-                            }
-
-                            if !request.starts_with("POST") {
-                                let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = stream.write_all(response.as_bytes());
-                                let _ = stream.flush();
-                                return;
-                            }
-
-                            let mut headers = HashMap::new();
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).is_err() {
-                                    break;
-                                }
-                                if line.trim().is_empty() {
-                                    break;
-                                }
-                                if let Some(colon_index) = line.find(':') {
-                                    let key = line[..colon_index].trim().to_lowercase();
-                                    let value = line[colon_index + 1..].trim().to_string();
-                                    headers.insert(key, value);
-                                }
-                            }
-
-                            if let Some(slot) = &last_headers {
-                                if let Ok(mut guard) = slot.lock() {
-                                    *guard = headers.clone();
-                                }
-                            }
-
-                            let content_length = headers
-                                .get("content-length")
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(0);
-
-                            if content_length > 0 {
-                                let mut body_buffer = vec![0; content_length];
-                                if reader.read_exact(&mut body_buffer).is_ok() {
-                                    let body = String::from_utf8_lossy(&body_buffer).to_string();
-                                    if let Ok(data) = serde_json::from_str::<Value>(&body) {
-                                        if let Ok(mut received) = received_data.lock() {
-                                            received.push(data);
-                                        }
-                                    } else if let Ok(data_array) =
-                                        serde_json::from_str::<Vec<Value>>(&body)
-                                    {
-                                        if let Ok(mut received) = received_data.lock() {
-                                            received.extend(data_array);
-                                        }
-                                    }
-                                }
-                            }
-
-                            let response =
-                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.flush();
-                        });
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let received_data = received_data.clone();
+                let last_headers = last_headers.clone();
+                thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(&stream);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).is_err() {
+                        return;
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
+
+                    if !request.starts_with("POST") {
+                        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        return;
                     }
-                    Err(_) => break,
-                }
+
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            break;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(colon_index) = line.find(':') {
+                            let key = line[..colon_index].trim().to_lowercase();
+                            let value = line[colon_index + 1..].trim().to_string();
+                            headers.insert(key, value);
+                        }
+                    }
+
+                    if let Some(slot) = &last_headers {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = headers.clone();
+                        }
+                    }
+
+                    let content_length = headers
+                        .get("content-length")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+
+                    if content_length > 0 {
+                        let mut body_buffer = vec![0; content_length];
+                        if reader.read_exact(&mut body_buffer).is_ok() {
+                            let body = String::from_utf8_lossy(&body_buffer).to_string();
+                            if let Ok(data) = serde_json::from_str::<Value>(&body) {
+                                if let Ok(mut received) = received_data.lock() {
+                                    received.push(data);
+                                }
+                            } else if let Ok(data_array) = serde_json::from_str::<Vec<Value>>(&body)
+                            {
+                                if let Ok(mut received) = received_data.lock() {
+                                    received.extend(data_array);
+                                }
+                            }
+                        }
+                    }
+
+                    let response =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
             }
         });
         port
@@ -407,9 +397,6 @@ mod tests {
             .await
             .expect("write");
         writer.close().await.expect("close");
-
-        // Give server thread a moment to record the request.
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let received = received_data.lock().unwrap();
         assert_eq!(received.len(), 1);
@@ -459,8 +446,6 @@ mod tests {
             .expect("write");
         writer.close().await.expect("close");
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
         let received = received_data.lock().unwrap();
         assert!(!received.is_empty(), "No logs received");
 
@@ -499,7 +484,6 @@ mod tests {
 
         transport.flush().await.expect("flush");
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(received_data.lock().unwrap().len(), 1);
     }
 
@@ -528,8 +512,6 @@ mod tests {
             .await
             .expect("write");
         writer.close().await.expect("close");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let h = received_headers.lock().unwrap();
         assert_eq!(
@@ -574,8 +556,6 @@ mod tests {
             .transform(LogInfo::new("warn", "ingest b"))
             .unwrap();
         handle.ingest(vec![log_a, log_b]).await.expect("ingest");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let received = received_data.lock().unwrap();
         let batch = received

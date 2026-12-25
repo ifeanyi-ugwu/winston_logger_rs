@@ -13,7 +13,7 @@ use winston_file::FileTransport;
 use winston_mongodb::MongoDBTransport;
 use winston_transport::{
     record_filter::{field, Pattern},
-    DynQueryHandle, Ingestible, LogInfo, LogQuery, Queryable,
+    DynQueryHandle, Ingestible, LogInfo, LogQuery, Order, Queryable,
 };
 
 type Entry = (String, String, BTreeMap<String, Value>);
@@ -66,13 +66,13 @@ fn queries() -> Vec<LogQuery> {
     let projections: [&[&str]; 4] = [&[], &["message"], &["level", "user"], &["Level", "n"]];
 
     let mut queries = Vec::new();
-    for order in ["asc", "desc"] {
+    for order in [Order::Ascending, Order::Descending] {
         for start in [None, Some(3)] {
             for limit in [None, Some(0), Some(4)] {
                 for filter in &filters {
                     for window in &windows {
                         for fields in projections {
-                            let mut query = LogQuery::all().order(order);
+                            let mut query = LogQuery::all().order(order.clone());
                             query.start = start;
                             query.limit = limit;
                             query.filter = filter.clone();
