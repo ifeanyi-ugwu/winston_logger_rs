@@ -853,6 +853,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_entry_read_back_can_be_ingested_again() {
+        let (_mongo, uri) = mongo_setup().await;
+        let database = "winston_mongodb_test_db";
+        let transport = |name: &str| MongoDBTransport::builder(uri.clone(), database, name).build();
+        let client = Client::with_uri_str(&uri).await.unwrap();
+        let collection = |name: &str| client.database(database).collection::<Document>(name);
+        for name in [
+            "logs_again_generated",
+            "logs_again_content",
+            "logs_again_plain",
+            "logs_again_idem",
+        ] {
+            collection(name).drop().await.unwrap();
+        }
+
+        // One source per kind of `_id` a stored document can have.
+        transport("logs_again_generated")
+            .ingest_handle()
+            .ingest(vec![LogInfo::new("info", "generated id")])
+            .await
+            .expect("ingest");
+        transport("logs_again_content")
+            .idempotent_ingest_handle()
+            .ingest(vec![LogInfo::new("info", "content id")])
+            .await
+            .expect("ingest");
+        let mut entries = Vec::new();
+        for name in ["logs_again_generated", "logs_again_content"] {
+            let mut read = transport(name)
+                .query_handle()
+                .query(&LogQuery::all())
+                .expect("query");
+            entries.push(read.next_dyn().await.expect("read").expect("an entry"));
+        }
+
+        for (name, ingest) in [
+            (
+                "logs_again_plain",
+                transport("logs_again_plain").ingest_handle(),
+            ),
+            (
+                "logs_again_idem",
+                transport("logs_again_idem").idempotent_ingest_handle(),
+            ),
+        ] {
+            ingest
+                .ingest(entries.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            for entry in &entries {
+                let stored = collection(name)
+                    .find_one(doc! { "message": &entry.message })
+                    .await
+                    .unwrap()
+                    .expect("stored");
+                assert!(stored.get("meta__id").is_some(), "{name}: {stored}");
+                let id = stored.get("_id").expect("an id");
+                assert!(
+                    matches!(id, Bson::ObjectId(_) | Bson::String(_)),
+                    "{name}: {stored}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn query_streams_results() {
         let (_mongo, uri) = mongo_setup().await;
 
