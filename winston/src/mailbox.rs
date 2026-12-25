@@ -37,7 +37,8 @@ use event_listener::Event;
 /// `event_listener::Event` (a fair multi-waiter primitive — a single `AtomicWaker`
 /// would clobber concurrent async producers, which is why the producer-side
 /// `AtomicWaker` was replaced). Closing the sender drains-then-ends the receiver;
-/// dropping the receiver unblocks any waiting producer with an error.
+/// dropping the receiver discards what is still queued and unblocks any waiting
+/// producer with an error.
 /// How many messages the consumer takes before it wakes parked producers. A
 /// wake for each one costs a thread switch per message once the queue is full.
 const WAKE_BATCH: usize = 64;
@@ -67,7 +68,9 @@ pub(crate) struct MailboxInner<T> {
     room: Event,
     /// Sender dropped — consumer's `poll_next` returns `None` after draining.
     closed: AtomicBool,
-    /// Receiver dropped — producer's `push_blocking` / `send` return Err.
+    /// Receiver dropped — producer's `push_blocking` / `send` return Err. Set
+    /// and read under the `state` lock, so nothing is queued once it is set and
+    /// a producer cannot miss the wake that follows.
     receiver_dropped: AtomicBool,
 }
 
@@ -92,8 +95,8 @@ pub(crate) enum ForcePush<T> {
     Pushed,
     /// Queue was full; the returned message was evicted to make room.
     Evicted(T),
-    /// Queue was full of messages that must not be evicted; the new message
-    /// was not pushed.
+    /// Queue was full of messages that must not be evicted, or the receiver
+    /// dropped; the new message was not pushed.
     Rejected(T),
 }
 
@@ -133,10 +136,10 @@ impl<T> MailboxSender<T> {
     /// `Clone` on `MailboxSender`. Lets callers hold `&MailboxSender`
     /// through a `RwLock` read lock without escalating to `&mut`.
     pub(crate) fn try_push(&self, msg: T) -> Result<(), TryPushError<T>> {
+        let mut state = self.inner.state.lock();
         if self.inner.receiver_dropped.load(Ordering::Acquire) {
             return Err(TryPushError::Closed(msg));
         }
-        let mut state = self.inner.state.lock();
         if state.queue.len() >= self.inner.capacity {
             return Err(TryPushError::Full(msg));
         }
@@ -156,6 +159,9 @@ impl<T> MailboxSender<T> {
         droppable: impl Fn(&T) -> bool,
     ) -> ForcePush<T> {
         let mut state = self.inner.state.lock();
+        if self.inner.receiver_dropped.load(Ordering::Acquire) {
+            return ForcePush::Rejected(msg);
+        }
         let mut evicted = None;
         if state.queue.len() >= self.inner.capacity {
             match state.queue.iter().position(droppable) {
@@ -299,7 +305,14 @@ impl<T> Stream for MailboxReceiver<T> {
 
 impl<T> Drop for MailboxReceiver<T> {
     fn drop(&mut self) {
-        self.inner.receiver_dropped.store(true, Ordering::Release);
+        // The sender keeps the queue alive, and a queued message can hold the
+        // ack its producer is waiting on.
+        let unread = {
+            let mut state = self.inner.state.lock();
+            self.inner.receiver_dropped.store(true, Ordering::Release);
+            std::mem::take(&mut state.queue)
+        };
+        drop(unread);
         // Unblock any producer parked in `push_blocking` or async `send`.
         self.inner.producer_condvar.notify_all();
         #[cfg(feature = "async-log")]
