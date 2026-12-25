@@ -4,7 +4,7 @@ use common::MockTransport;
 use logform::{FinalizeExt, LogInfo};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use winston::{default_spawner, Logger, OverflowPolicy, Queued, Sink};
+use winston::{default_spawner, Logger, Offer, OverflowPolicy, Queued, Sink};
 use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -270,4 +270,26 @@ fn a_flush_during_a_close_returns() {
 
     flushed.recv_timeout(TIMEOUT).expect("flush returned");
     close.join().unwrap();
+}
+
+#[test]
+fn a_closing_queue_refuses_entries_and_does_not_count_them() {
+    let (closing, is_closing) = std::sync::mpsc::channel();
+    let (release, released) = futures::channel::oneshot::channel();
+    let transport = SlowClose {
+        closing,
+        release: released,
+    };
+    let queue = Queued::new(transport, &default_spawner(), 8, OverflowPolicy::Block);
+
+    let closer = queue.clone();
+    let close = thread::spawn(move || futures::executor::block_on(closer.close()));
+    is_closing.recv_timeout(TIMEOUT).expect("close started");
+
+    let offer = queue.offer(FormattedEntry::new(LogInfo::new("info", "late"), None));
+    release.send(()).unwrap();
+    close.join().unwrap();
+
+    assert!(matches!(offer, Offer::Closed));
+    assert_eq!(queue.stats().dispatched_total, 0);
 }

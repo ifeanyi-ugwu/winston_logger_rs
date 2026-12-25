@@ -49,6 +49,8 @@ const WAKE_AFTER: Duration = Duration::from_millis(1);
 
 struct State<T> {
     queue: VecDeque<T>,
+    /// The last message is in. Only barriers are accepted after it.
+    sealed: bool,
     /// Producers parked on `producer_condvar`.
     parked: usize,
     /// Messages taken, and time passed, since parked producers were last woken.
@@ -95,9 +97,17 @@ pub(crate) enum ForcePush<T> {
     Pushed,
     /// Queue was full; the returned message was evicted to make room.
     Evicted(T),
-    /// Queue was full of messages that must not be evicted, or the receiver
-    /// dropped; the new message was not pushed.
+    /// Queue was full of messages that must not be evicted; the new message
+    /// was not pushed.
     Rejected(T),
+    /// The mailbox is sealed or the receiver dropped.
+    Closed(T),
+}
+
+enum Push {
+    Entry,
+    Barrier,
+    Last,
 }
 
 #[derive(Debug)]
@@ -107,6 +117,7 @@ pub(crate) fn channel<T>(capacity: usize) -> (MailboxSender<T>, MailboxReceiver<
     let inner = Arc::new(MailboxInner {
         state: Mutex::new(State {
             queue: VecDeque::with_capacity(capacity.max(1)),
+            sealed: false,
             parked: 0,
             taken: 0,
             since: Instant::now(),
@@ -137,7 +148,7 @@ impl<T> MailboxSender<T> {
     /// through a `RwLock` read lock without escalating to `&mut`.
     pub(crate) fn try_push(&self, msg: T) -> Result<(), TryPushError<T>> {
         let mut state = self.inner.state.lock();
-        if self.inner.receiver_dropped.load(Ordering::Acquire) {
+        if state.sealed || self.inner.receiver_dropped.load(Ordering::Acquire) {
             return Err(TryPushError::Closed(msg));
         }
         if state.queue.len() >= self.inner.capacity {
@@ -159,8 +170,8 @@ impl<T> MailboxSender<T> {
         droppable: impl Fn(&T) -> bool,
     ) -> ForcePush<T> {
         let mut state = self.inner.state.lock();
-        if self.inner.receiver_dropped.load(Ordering::Acquire) {
-            return ForcePush::Rejected(msg);
+        if state.sealed || self.inner.receiver_dropped.load(Ordering::Acquire) {
+            return ForcePush::Closed(msg);
         }
         let mut evicted = None;
         if state.queue.len() >= self.inner.capacity {
@@ -179,12 +190,28 @@ impl<T> MailboxSender<T> {
     }
 
     /// Synchronous push that parks the calling thread on a `Condvar` when
-    /// the queue is full. Returns `Err(SendError(msg))` if the receiver
-    /// drops while the push is waiting (no point completing it).
+    /// the queue is full. Returns `Err(SendError(msg))` if the mailbox is
+    /// sealed, or the receiver drops while the push is waiting.
     ///
     /// Designed for the sync `logger.log()` caller path under
     /// `OverflowPolicy::Block`.
     pub(crate) fn push_blocking(&self, msg: T) -> Result<(), SendError<T>> {
+        self.push_waiting(msg, Push::Entry)
+    }
+
+    /// [`push_blocking`](Self::push_blocking) for a message that a sealed
+    /// mailbox still takes.
+    pub(crate) fn push_barrier_blocking(&self, msg: T) -> Result<(), SendError<T>> {
+        self.push_waiting(msg, Push::Barrier)
+    }
+
+    /// [`push_blocking`](Self::push_blocking), after which only barriers are
+    /// accepted.
+    pub(crate) fn push_last_blocking(&self, msg: T) -> Result<(), SendError<T>> {
+        self.push_waiting(msg, Push::Last)
+    }
+
+    fn push_waiting(&self, msg: T, push: Push) -> Result<(), SendError<T>> {
         let capacity = self.inner.capacity;
         let receiver_dropped = &self.inner.receiver_dropped;
         let mut state = self.inner.state.lock();
@@ -197,9 +224,12 @@ impl<T> MailboxSender<T> {
             self.inner.producer_condvar.wait(&mut state);
             state.parked -= 1;
         }
-        if receiver_dropped.load(Ordering::Acquire) {
+        // Checked after the wait: the mailbox can be sealed while parked.
+        let refused = state.sealed && !matches!(push, Push::Barrier);
+        if refused || receiver_dropped.load(Ordering::Acquire) {
             return Err(SendError(msg));
         }
+        state.sealed |= matches!(push, Push::Last);
         state.queue.push_back(msg);
         drop(state);
         self.inner.consumer_waker.wake();
@@ -527,6 +557,52 @@ mod tests {
 
         let push_result = producer.join().unwrap();
         assert!(matches!(push_result, Err(SendError(2))));
+    }
+
+    #[test]
+    fn a_sealed_mailbox_takes_barriers_only() {
+        let (tx, mut rx) = channel::<u32>(4);
+        tx.push_last_blocking(1).unwrap();
+
+        assert!(matches!(tx.try_push(2), Err(TryPushError::Closed(2))));
+        assert_eq!(
+            tx.force_push_dropping_oldest(3, |_| true),
+            ForcePush::Closed(3)
+        );
+        assert!(tx.push_blocking(4).is_err());
+        assert!(tx.push_barrier_blocking(5).is_ok());
+        assert_eq!(
+            [rx.try_next(), rx.try_next(), rx.try_next()],
+            [Some(1), Some(5), None]
+        );
+    }
+
+    #[test]
+    fn a_producer_parked_when_the_mailbox_is_sealed_is_refused() {
+        let (tx, mut rx) = channel::<u32>(1);
+        tx.try_push(1).unwrap();
+        let tx = Arc::new(tx);
+        let park = |msg: u32, last: bool| {
+            let tx = Arc::clone(&tx);
+            let handle = std::thread::spawn(move || match last {
+                true => tx.push_last_blocking(msg).is_ok(),
+                false => tx.push_blocking(msg).is_ok(),
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            handle
+        };
+        let sealer = park(2, true);
+        let late = park(3, false);
+
+        // Whichever wakes first, the entry is queued before the seal or refused.
+        let mut received = Vec::new();
+        while received.last() != Some(&2) {
+            received.extend(rx.try_next());
+        }
+        assert!(sealer.join().unwrap());
+        let late_was_accepted = late.join().unwrap();
+        assert_eq!(late_was_accepted, received.contains(&3));
+        assert_eq!(rx.try_next(), None);
     }
 
     #[test]
