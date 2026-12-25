@@ -4,7 +4,10 @@ use common::MockTransport;
 use logform::{FinalizeExt, LogInfo};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use winston::Logger;
+use winston::{default_spawner, Logger, OverflowPolicy, Queued, Sink};
+use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};
+
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[test]
 fn test_concurrent_logging() {
@@ -48,7 +51,6 @@ fn test_concurrent_logging() {
 }
 
 #[test]
-#[ignore = "This test is flaky and needs further investigation to stabilize. It may be related to the way transports are added and removed concurrently. It can stuck the process"]
 fn test_concurrent_add_remove_transport() {
     let logger = Arc::new(Logger::builder().build());
     let num_threads = 5;
@@ -219,4 +221,53 @@ fn test_concurrent_query() {
         let results = handle.join().unwrap();
         assert_eq!(results.len(), 20);
     }
+}
+
+/// A transport whose `close` waits, to hold a queue in the middle of closing.
+struct SlowClose {
+    closing: std::sync::mpsc::Sender<()>,
+    release: futures::channel::oneshot::Receiver<()>,
+}
+
+impl Transport for SlowClose {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, _entry: FormattedEntry) -> TransportResult<()> {
+        Ok(())
+    }
+
+    async fn close(self) -> TransportResult<()> {
+        self.closing.send(()).unwrap();
+        let _ = self.release.await;
+        Ok(())
+    }
+}
+
+/// A logger flush can still hold a transport that is being removed.
+#[test]
+fn a_flush_during_a_close_returns() {
+    let (closing, is_closing) = std::sync::mpsc::channel();
+    let (release, released) = futures::channel::oneshot::channel();
+    let transport = SlowClose {
+        closing,
+        release: released,
+    };
+    let queue = Queued::new(transport, &default_spawner(), 8, OverflowPolicy::Block);
+
+    let closer = queue.clone();
+    let close = thread::spawn(move || futures::executor::block_on(closer.close()));
+    is_closing.recv_timeout(TIMEOUT).expect("close started");
+
+    let (done, flushed) = std::sync::mpsc::channel();
+    let flusher = queue.clone();
+    thread::spawn(move || {
+        futures::executor::block_on(flusher.flush());
+        done.send(()).unwrap();
+    });
+    // Lets the flush reach the queue while the worker is still inside `close`.
+    thread::sleep(std::time::Duration::from_millis(100));
+    release.send(()).unwrap();
+
+    flushed.recv_timeout(TIMEOUT).expect("flush returned");
+    close.join().unwrap();
 }
