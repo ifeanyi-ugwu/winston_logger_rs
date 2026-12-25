@@ -879,7 +879,7 @@ mod tests {
         let lines = ["a", "b", "c", "d", "e"]
             .map(|m| format!(r#"{{"level":"info","message":"{m}"}}"#))
             .join("\n");
-        let newest = || LogQuery::all().order("desc");
+        let newest = || LogQuery::all().order(Order::Descending);
 
         assert_eq!(messages(&lines, newest()), ["e", "d", "c", "b", "a"]);
         assert_eq!(messages(&lines, newest().limit(2)), ["e", "d"]);

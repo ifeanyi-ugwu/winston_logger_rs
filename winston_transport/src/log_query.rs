@@ -24,95 +24,26 @@ pub enum Order {
     Descending,
 }
 
+/// Accepts `asc`, `ascending`, `desc` or `descending`, in any case.
 impl FromStr for Order {
-    type Err = String;
+    type Err = QueryError;
 
     fn from_str(input: &str) -> Result<Order, Self::Err> {
         match input.to_lowercase().as_str() {
             "asc" | "ascending" => Ok(Order::Ascending),
             "desc" | "descending" => Ok(Order::Descending),
-            _ => Err(format!("Invalid order: {}", input)),
+            _ => Err(QueryError::Order(input.to_owned())),
         }
     }
 }
 
-impl From<&str> for Order {
-    fn from(s: &str) -> Self {
-        Order::from_str(s).unwrap_or(Order::Descending)
-    }
-}
-
-impl From<String> for Order {
-    fn from(s: String) -> Self {
-        Order::from_str(&s).unwrap_or(Order::Descending)
-    }
-}
-
-impl From<i8> for Order {
-    fn from(n: i8) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-impl From<i16> for Order {
-    fn from(n: i16) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-
-impl From<i32> for Order {
-    fn from(n: i32) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-
-impl From<i64> for Order {
-    fn from(n: i64) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-
-impl From<i128> for Order {
-    fn from(n: i128) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-
-impl From<isize> for Order {
-    fn from(n: isize) -> Self {
-        if n == 1 {
-            Order::Ascending
-        } else {
-            Order::Descending
-        }
-    }
-}
-
-/// A `from`, `until` or `search_term` that does not parse.
+/// Text given for part of a query that does not parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueryError {
     Time(String),
     SearchTerm(String),
+    Order(String),
 }
 
 impl fmt::Display for QueryError {
@@ -120,6 +51,7 @@ impl fmt::Display for QueryError {
         match self {
             QueryError::Time(input) => write!(f, "`{input}` is not a time"),
             QueryError::SearchTerm(reason) => write!(f, "invalid search term: {reason}"),
+            QueryError::Order(input) => write!(f, "`{input}` is not an order"),
         }
     }
 }
@@ -205,8 +137,8 @@ impl LogQuery {
         self
     }
 
-    pub fn order<S: Into<Order>>(mut self, order: S) -> Self {
-        self.order = order.into();
+    pub fn order(mut self, order: Order) -> Self {
+        self.order = order;
         self
     }
 
@@ -284,6 +216,20 @@ mod test {
         assert!(LogQuery::all()
             .predicate()
             .matches(&crate::EntryView(&logform::LogInfo::new("x", "y"))));
+    }
+
+    #[test]
+    fn an_order_parses_from_its_names_only() {
+        for name in ["asc", "Ascending"] {
+            assert!(matches!(name.parse(), Ok(Order::Ascending)), "{name}");
+        }
+        for name in ["desc", "DESCENDING"] {
+            assert!(matches!(name.parse(), Ok(Order::Descending)), "{name}");
+        }
+        assert_eq!(
+            "ascc".parse::<Order>().unwrap_err(),
+            QueryError::Order("ascc".into())
+        );
     }
 
     #[test]
