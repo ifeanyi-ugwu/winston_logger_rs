@@ -57,6 +57,11 @@ fn test_global_remove_transport() {
         winston::init(Logger::new(None));
     }
 
+    // An entry logged while the logger has no transport is held for the next
+    // one added, which would be another test's.
+    let kept = MockTransport::new();
+    winston::add_transport(kept.clone());
+
     let transport = MockTransport::new();
     let transport_handle = winston::add_transport(transport.clone());
 
@@ -66,6 +71,7 @@ fn test_global_remove_transport() {
     winston::flush().unwrap();
 
     assert_eq!(transport.log_count(), 0);
+    assert!(kept.has_message("After removal"));
 }
 
 #[test]
