@@ -100,9 +100,8 @@ protects against a power loss and can take milliseconds.
 
 If the disk fills up in the middle of a write, the rest of that write is held in memory
 and goes out first once there is room. A crash before that loses it, although `log`
-succeeded.
-An ingest through `ingest_handle` returns an error instead and
-holds none of the batch, though part of it may be in the files.
+succeeded. An ingest through `ingest_handle` returns an error instead and holds none of
+the batch, though part of it may be in the files.
 
 **Failures.** If a new file cannot be created, entries keep going to the current one,
 which grows past `max_size` for as long as that lasts. The rotation is tried again once a
@@ -132,7 +131,8 @@ sends all of it again.
 Lines that are not entries never hold a file up. They are saved in `<file>.torn` (or
 `<file>.torn.<n>` if that name is taken), which `max_files` does not count, and the rest
 ships. That covers a line a crash cut short, one in another format, and any line longer
-than 16 MiB, even a valid entry.
+than 16 MiB, even a valid entry. A crash while they are saved can leave a
+`<file>.torn.<pid>-<n>.tmp` file, which nothing reads or deletes.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).
 Licensed under MIT.

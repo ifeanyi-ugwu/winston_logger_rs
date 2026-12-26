@@ -66,14 +66,15 @@ for the disk, which protects against a power loss and can take milliseconds.
 
 If the disk fills up in the middle of a write, the rest of that write is held in memory
 and goes out first once there is room. A crash before that loses it, although `log`
-succeeded.
-An ingest through `ingest_handle` returns an error instead and
-holds none of the batch, though part of it may be in the file.
+succeeded. An ingest through `ingest_handle` returns an error instead and holds none of
+the batch, though part of it may be in the file.
 
 **A line cut short.** A crash can leave the file without a final newline. Opening it again
 ends that line in place and changes nothing else. Queries skip lines that are not
 entries. A drain saves them beside the renamed file, in `<renamed file>.torn` (or
 `<renamed file>.torn.<n>` if that name is taken), and yields the rest. A line longer than 16 MiB is treated as not an entry.
+A crash while they are saved can leave a `<renamed file>.torn.<pid>-<n>.tmp` file, which
+nothing reads or deletes.
 
 **Several processes.** They can append to one file, with two limits.
 
