@@ -9,30 +9,31 @@
 //! `WritableStream` task runs inside a tokio runtime.
 
 mod backend;
+mod connection;
 mod document;
 
-use std::{
-    collections::HashMap,
-    fmt,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
-
+use crate::connection::{Connection, Source};
 pub use backend::MongoBackend;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use logform::{FormattedEntry, LogInfo};
 use mongodb::{
-    bson::{self, doc, Bson, Document, RawDocumentBuf},
-    options::{FindOptions, IndexOptions},
-    Client, Collection, IndexModel,
+    bson::doc,
+    bson::Bson,
+    bson::Document,
+    bson::RawDocumentBuf,
+    bson::{self},
+    options::FindOptions,
+    options::IndexOptions,
+    Collection, IndexModel,
 };
 use serde::{Deserialize, Serialize};
-use winston_transport::{record_filter::Filter, EntryView};
+use std::{collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex};
+use tokio::sync::OnceCell;
 use winston_transport::{
-    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium,
-    Order, QuerySource, Queryable, Transport, TransportError, TransportResult,
+    content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
+    DynQuerySource, EntryView, Ingestible, LogQuery, Medium, Order, QuerySource, Queryable,
+    Transport, TransportError, TransportResult,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,23 +97,27 @@ impl fmt::Debug for MongoDBOptions {
     }
 }
 
-/// MongoDB-backed `Transport`.
+/// Stores each entry as a document. The entry's meta is flattened beside
+/// `timestamp`, `level` and `message`.
 ///
-/// `start()` opens a client and ensures the standard indexes exist; subsequent
-/// `write()` calls insert one document per log entry. `query_handle()` returns
-/// a handle that opens a fresh source per query — see [`MongoDBQueryHandle`].
+/// The first write connects. A failed attempt is not remembered, and the next
+/// write tries again. The handles from [`query_handle`](Queryable::query_handle)
+/// and the other handle methods share the transport's client.
+///
+/// Entries that queue up during a write go out as one `insert_many`.
 pub struct MongoDBTransport {
-    options: MongoDBOptions,
-    /// Opened by the first `log`. None until a connection succeeds.
-    collection: Option<Collection<LogDocument>>,
+    connection: Arc<Connection>,
+    indexed: bool,
 }
 
 impl MongoDBTransport {
     pub fn new(options: MongoDBOptions) -> Self {
-        Self {
-            options,
-            collection: None,
-        }
+        Self::builder(
+            options.connection_string,
+            options.database,
+            options.collection,
+        )
+        .build()
     }
 
     pub fn builder(
@@ -120,42 +125,56 @@ impl MongoDBTransport {
         database: impl Into<String>,
         collection: impl Into<String>,
     ) -> MongoDBTransportBuilder {
-        MongoDBTransportBuilder {
-            options: MongoDBOptions {
-                connection_string: connection_string.into(),
-                database: database.into(),
-                collection: collection.into(),
-            },
+        let source = Source::Uri {
+            uri: connection_string.into(),
+            opened: OnceCell::new(),
+        };
+        MongoDBTransportBuilder::new(source, database.into(), collection.into())
+    }
+
+    /// The query handle with [`query_consuming`](MongoDBQueryHandle::query_consuming),
+    /// for moving entries out of MongoDB.
+    pub fn consume_handle(&self) -> MongoDBQueryHandle {
+        MongoDBQueryHandle {
+            connection: Arc::clone(&self.connection),
         }
+    }
+
+    /// Like [`ingest_handle`](Ingestible::ingest_handle), but each document has
+    /// the entry's [`content_id`] as its `_id`. Ingesting an entry again then
+    /// stores nothing, so shipping a source again after a crash does not
+    /// duplicate it.
+    ///
+    /// Documents from this handle have a string `_id` and those from other
+    /// writes an `ObjectId`. The two do not deduplicate against each other.
+    pub fn idempotent_ingest_handle(&self) -> Box<dyn DynIngestHandle> {
+        Box::new(MongoDBIngestHandle {
+            connection: Arc::clone(&self.connection),
+            idempotent: true,
+        })
     }
 }
 
 pub struct MongoDBTransportBuilder {
-    options: MongoDBOptions,
+    connection: Connection,
 }
 
 impl MongoDBTransportBuilder {
-    pub fn build(self) -> MongoDBTransport {
-        MongoDBTransport::new(self.options)
-    }
-}
-
-impl MongoDBTransport {
-    /// Connects on first use. A failed attempt leaves `collection` unset, so
-    /// the next write retries.
-    async fn connected(&mut self) -> TransportResult<&Collection<LogDocument>> {
-        if self.collection.is_none() {
-            let client = Client::with_uri_str(&self.options.connection_string)
-                .await
-                .map_err(TransportError::other)?;
-            let db = client.database(&self.options.database);
-            let collection: Collection<LogDocument> = db.collection(&self.options.collection);
-            create_indexes(&collection)
-                .await
-                .map_err(TransportError::other)?;
-            self.collection = Some(collection);
+    fn new(source: Source, database: String, collection: String) -> Self {
+        Self {
+            connection: Connection {
+                source,
+                database,
+                collection,
+            },
         }
-        Ok(self.collection.as_ref().expect("set above"))
+    }
+
+    pub fn build(self) -> MongoDBTransport {
+        MongoDBTransport {
+            connection: Arc::new(self.connection),
+            indexed: false,
+        }
     }
 }
 
@@ -167,17 +186,27 @@ impl Transport for MongoDBTransport {
         self.log_batch(vec![entry]).await
     }
 
-    /// One `insert_many` for the entries that queued while the last write ran.
     async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
-        let collection = self.connected().await?;
+        if entries.is_empty() {
+            return Ok(());
+        }
         let docs: Vec<LogDocument> = entries
             .into_iter()
             .map(|entry| LogDocument::from_entry(entry.info))
             .collect();
+        let connection = Arc::clone(&self.connection);
+        let collection = connection.collection().await?;
+        if !self.indexed {
+            create_indexes(&collection)
+                .await
+                .map_err(TransportError::other)?;
+        }
         collection
             .insert_many(docs)
             .await
             .map_err(TransportError::other)?;
+
+        self.indexed = true;
         Ok(())
     }
 }
@@ -191,51 +220,19 @@ impl Queryable for MongoDBTransport {
 impl Ingestible for MongoDBTransport {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         Box::new(MongoDBIngestHandle {
-            options: self.options.clone(),
+            connection: Arc::clone(&self.connection),
             idempotent: false,
         })
     }
 }
 
-impl MongoDBTransport {
-    /// The query handle with [`query_consuming`](MongoDBQueryHandle::query_consuming),
-    /// for moving entries out of MongoDB.
-    pub fn consume_handle(&self) -> MongoDBQueryHandle {
-        MongoDBQueryHandle {
-            options: self.options.clone(),
-        }
-    }
-
-    /// Like [`Transport::ingest_handle`], but each document is keyed on its
-    /// [`winston_transport::content_id`] as `_id`. Re-ingesting the same
-    /// logical entry then collides on `_id` and is a no-op — so a re-ship
-    /// after a crash converges instead of duplicating. This is the target
-    /// half of the exactly-once-ish proxy recipe.
-    ///
-    /// Note: this changes the `_id` scheme for documents written through this
-    /// handle (string content-hash, not the auto-generated `ObjectId` the
-    /// live `write` path uses). Don't mix idempotent-ingest and live-write
-    /// against the same collection unless you're fine with two `_id` schemes
-    /// coexisting; for a dedicated archive collection it's exactly what you
-    /// want.
-    pub fn idempotent_ingest_handle(&self) -> Box<dyn DynIngestHandle> {
-        Box::new(MongoDBIngestHandle {
-            options: self.options.clone(),
-            idempotent: true,
-        })
-    }
-}
-
-/// Out-of-band ingest target. Each call opens a fresh client + collection and
-/// inserts the batch — independent of the live transport's client. Suitable
-/// for low/medium-frequency proxy flows; for high-frequency proxying you'd
-/// want to cache the client across calls.
+/// Stores batches produced elsewhere, one `insert_many` per batch.
 ///
 /// When `idempotent`, documents are keyed on `content_id` as `_id` and
 /// duplicate-key errors on re-insert are swallowed (the doc is already
 /// there). Otherwise it's a plain `insert_many` with auto-generated `_id`s.
 pub struct MongoDBIngestHandle {
-    options: MongoDBOptions,
+    connection: Arc<Connection>,
     idempotent: bool,
 }
 
@@ -248,18 +245,13 @@ impl DynIngestHandle for MongoDBIngestHandle {
             if logs.is_empty() {
                 return Ok(());
             }
-            let client = Client::with_uri_str(&self.options.connection_string)
-                .await
-                .map_err(TransportError::other)?;
-            let db = client.database(&self.options.database);
-
             if self.idempotent {
                 let collection: Collection<LogDocumentWithId> =
-                    db.collection(&self.options.collection);
+                    self.connection.collection().await?;
                 let docs: Vec<LogDocumentWithId> = logs
                     .into_iter()
                     .map(|info| {
-                        let id = winston_transport::content_id(&info);
+                        let id = content_id(&info);
                         let LogDocument {
                             timestamp,
                             level,
@@ -295,7 +287,7 @@ impl DynIngestHandle for MongoDBIngestHandle {
                     Err(e) => Err(TransportError::other(e)),
                 }
             } else {
-                let collection: Collection<LogDocument> = db.collection(&self.options.collection);
+                let collection: Collection<LogDocument> = self.connection.collection().await?;
                 let docs: Vec<LogDocument> =
                     logs.into_iter().map(LogDocument::from_entry).collect();
                 collection
@@ -326,18 +318,18 @@ fn is_all_duplicate_key(e: &mongodb::error::Error) -> bool {
     }
 }
 
-/// Long-lived handle the Logger keeps after `MongoDBTransport` itself is
-/// consumed by the `WritableStream`. Opens a fresh `MongoDBSource` per query.
+/// Reads entries back. It outlives the transport, which the Logger consumes.
 pub struct MongoDBQueryHandle {
-    options: MongoDBOptions,
+    connection: Arc<Connection>,
 }
 
 impl DynQueryHandle for MongoDBQueryHandle {
     fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
-        Ok(Box::new(MongoDBSource::new(
-            self.options.clone(),
-            options.clone(),
-        )))
+        Ok(Box::new(MongoDBSource {
+            connection: Arc::clone(&self.connection),
+            query: options.clone(),
+            selection: None,
+        }))
     }
 }
 
@@ -347,7 +339,7 @@ impl MongoDBQueryHandle {
     ///
     /// Returns the source plus a [`MongoDBConsumeToken`]. Drain the source
     /// fully, then call [`MongoDBConsumeToken::delete_consumed`] to remove
-    /// exactly the documents that were read — documents inserted after the
+    /// exactly the documents that were read. Documents inserted after the
     /// cursor opened, or skipped by `start`/`limit`, are untouched. This is
     /// the precise way to "move" logs out of MongoDB into another transport.
     ///
@@ -359,24 +351,33 @@ impl MongoDBQueryHandle {
     ) -> (Box<dyn DynQuerySource>, MongoDBConsumeToken) {
         let consumed: Arc<Mutex<Vec<Bson>>> = Arc::new(Mutex::new(Vec::new()));
         let source = MongoDBConsumingSource {
-            options: self.options.clone(),
-            query: options.clone(),
-            selection: None,
+            source: MongoDBSource {
+                connection: Arc::clone(&self.connection),
+                query: options.clone(),
+                selection: None,
+            },
             consumed: Arc::clone(&consumed),
         };
         let token = MongoDBConsumeToken {
-            options: self.options.clone(),
+            connection: Arc::clone(&self.connection),
             consumed,
         };
         (Box::new(source), token)
     }
 }
 
+fn refused(reason: impl Into<String>) -> TransportError {
+    TransportError::permanent(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        reason.into(),
+    ))
+}
+
 /// Companion to [`MongoDBQueryHandle::query_consuming`]. Holds the `_id`s of
 /// every document the paired source emitted; [`Self::delete_consumed`]
 /// removes exactly those documents.
 pub struct MongoDBConsumeToken {
-    options: MongoDBOptions,
+    connection: Arc<Connection>,
     consumed: Arc<Mutex<Vec<Bson>>>,
 }
 
@@ -384,27 +385,23 @@ impl MongoDBConsumeToken {
     /// Delete the documents the paired source emitted. Returns the count
     /// actually deleted.
     ///
-    /// Requires the [`DrainReceipt`] produced by the drain that shipped this
-    /// source's data — `pipe_to_ingest`'s return value, or
-    /// `FanOutStats::into_drain_receipt()` for the fan-out case. Demanding the
-    /// receipt makes "delete the source before the ship actually completed"
-    /// a type error rather than silent data loss. The receipt is consumed.
+    /// Requires the [`DrainReceipt`] of the drain that shipped this source's
+    /// data: the return value of `pipe_to_ingest`, or
+    /// `FanOutStats::into_drain_receipt()` for the fan-out case. The receipt is
+    /// consumed.
     ///
     /// As a sanity check, the receipt's `entries_shipped()` must equal the
     /// number of documents this source emitted; a mismatch (usually a receipt
     /// from a *different* drain) is rejected without touching the database.
-    /// This isn't airtight — two equal-sized drains would pass — but it
+    /// This isn't airtight, since two equal-sized drains would pass, but it
     /// catches the common mistake.
     ///
     /// If the source emitted nothing, this is `Ok(0)` without hitting the
     /// server (and the receipt's count must be 0 too).
     pub async fn delete_consumed(self, receipt: DrainReceipt) -> TransportResult<u64> {
-        let ids: Vec<Bson> = {
-            let guard = self.consumed.lock().unwrap();
-            guard.clone()
-        };
+        let ids = std::mem::take(&mut *self.consumed.lock().unwrap());
         if receipt.entries_shipped() != ids.len() {
-            return Err(TransportError::from(format!(
+            return Err(refused(format!(
                 "delete_consumed: receipt reports {} shipped but this source \
                  emitted {} — did you pass a receipt from a different drain?",
                 receipt.entries_shipped(),
@@ -414,17 +411,10 @@ impl MongoDBConsumeToken {
         if ids.is_empty() {
             return Ok(0);
         }
-        let client = Client::with_uri_str(&self.options.connection_string)
-            .await
-            .map_err(TransportError::other)?;
-        let collection: Collection<LogDocument> = client
-            .database(&self.options.database)
-            .collection(&self.options.collection);
-        let result = collection
-            .delete_many(doc! { "_id": { "$in": ids } })
-            .await
-            .map_err(TransportError::other)?;
-        Ok(result.deleted_count)
+        let collection = self.connection.collection::<Document>().await?;
+        let filter = doc! { "_id": { "$in": ids } };
+        let result = collection.delete_many(filter).await;
+        Ok(result.map_err(TransportError::other)?.deleted_count)
     }
 }
 
@@ -440,13 +430,8 @@ struct Selection {
 }
 
 impl Selection {
-    async fn open(options: &MongoDBOptions, query: &LogQuery) -> TransportResult<Self> {
-        let client = Client::with_uri_str(&options.connection_string)
-            .await
-            .map_err(TransportError::other)?;
-        let collection: Collection<RawDocumentBuf> = client
-            .database(&options.database)
-            .collection(&options.collection);
+    async fn open(connection: &Connection, query: &LogQuery) -> TransportResult<Self> {
+        let collection: Collection<RawDocumentBuf> = connection.collection().await?;
 
         let (filter, residual) = build_filter(query);
         let mut find = build_find_options(query);
@@ -511,55 +496,46 @@ impl Selection {
     }
 }
 
-/// Like [`MongoDBSource`] but records the `_id` of each document it emits.
-struct MongoDBConsumingSource {
-    options: MongoDBOptions,
-    query: LogQuery,
-    selection: Option<Selection>,
-    consumed: Arc<Mutex<Vec<Bson>>>,
-}
-
-impl QuerySource for MongoDBConsumingSource {
-    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
-        if self.selection.is_none() {
-            self.selection = Some(Selection::open(&self.options, &self.query).await?);
-        }
-        let selection = self.selection.as_mut().expect("set above");
-        let Some((id, entry)) = selection.next().await? else {
-            return Ok(None);
-        };
-        if let Some(id) = id {
-            self.consumed.lock().unwrap().push(id);
-        }
-        Ok(Some(entry))
-    }
-}
-
-/// Streaming source: opens client + cursor lazily on first `next`, then
-/// emits one document per `next` call until the cursor is exhausted.
+/// The entries a query selects. The first `next` opens the cursor.
 pub struct MongoDBSource {
-    options: MongoDBOptions,
+    connection: Arc<Connection>,
     query: LogQuery,
     selection: Option<Selection>,
 }
 
 impl MongoDBSource {
-    fn new(options: MongoDBOptions, query: LogQuery) -> Self {
-        Self {
-            options,
+    async fn advance(&mut self) -> TransportResult<Option<(Option<Bson>, LogInfo)>> {
+        let Self {
+            connection,
             query,
-            selection: None,
+            selection,
+        } = self;
+        if selection.is_none() {
+            *selection = Some(Selection::open(connection, query).await?);
         }
+        selection.as_mut().expect("set above").next().await
     }
 }
 
 impl QuerySource for MongoDBSource {
     async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
-        if self.selection.is_none() {
-            self.selection = Some(Selection::open(&self.options, &self.query).await?);
-        }
-        let selection = self.selection.as_mut().expect("set above");
-        Ok(selection.next().await?.map(|(_, entry)| entry))
+        Ok(self.advance().await?.map(|(_, entry)| entry))
+    }
+}
+
+/// Records the `_id` of each document it emits.
+struct MongoDBConsumingSource {
+    source: MongoDBSource,
+    consumed: Arc<Mutex<Vec<Bson>>>,
+}
+
+impl QuerySource for MongoDBConsumingSource {
+    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+        let Some((id, entry)) = self.source.advance().await? else {
+            return Ok(None);
+        };
+        self.consumed.lock().unwrap().extend(id);
+        Ok(Some(entry))
     }
 }
 
@@ -681,7 +657,7 @@ pub fn tokio_spawner() -> TokioSpawner {
 #[cfg(all(test, feature = "container-tests"))]
 mod tests {
     use super::*;
-    use mongodb::bson::doc;
+    use mongodb::{bson::doc, Client};
     use std::env;
     use testcontainers_modules::{
         mongo::Mongo,
