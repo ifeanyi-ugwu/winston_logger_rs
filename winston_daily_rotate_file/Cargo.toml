@@ -5,7 +5,7 @@ edition = "2021"
 description = "winston-daily-rotate-file for rust"
 license = "MIT"
 documentation = "https://docs.rs/winston_daily_rotate_file"
-repository = "https://github.com/ifeanyi-ugwu/winston_daily_rotate_file_rs"
+repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
 authors = ["ifeanyi ugwu"]
 
 [dependencies]
