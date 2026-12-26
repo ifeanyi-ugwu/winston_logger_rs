@@ -300,6 +300,31 @@ fn async_level_macro_takes_a_literal_message_and_metadata_for_the_global_logger(
     assert_one_entry_with_id(&transport, "literal");
 }
 
+winston::create_level_macros!(info);
+
+#[test]
+#[serial]
+fn level_macros_without_metadata_are_expressions() {
+    let global = global_transport();
+    let transport = MockTransport::new();
+    let logger = Logger::builder().transport(transport.clone()).build();
+
+    // The arms stay bare: braces or semicolons would make them statements.
+    for explicit in [true, false] {
+        match explicit {
+            true => info!(logger, "to the logger"),
+            false => info!("to the global logger"),
+        }
+    }
+    logger.flush().unwrap();
+    winston::flush().unwrap();
+
+    assert_eq!(transport.log_count(), 1);
+    assert!(transport.has_message("to the logger"));
+    assert_eq!(global.log_count(), 1);
+    assert!(global.has_message("to the global logger"));
+}
+
 mod caller_without_serde_json {
     use super::common::MockTransport;
     use winston::Logger;

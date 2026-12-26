@@ -358,7 +358,7 @@ macro_rules! create_level_macros {
 
                 // First arm: Log without metadata
                 ($logger:expr, $message:expr) => {
-                    $crate::log!($logger, $level, $message);
+                    $crate::log!($logger, $level, $message)
                 };
 
                 // Second arm: Log with metadata
@@ -374,7 +374,7 @@ macro_rules! create_level_macros {
 
                 // Third arm: Log without metadata using the global logger
                 ($message:expr) => {
-                    $crate::log!($level, $message);
+                    $crate::log!($level, $message)
                 };
 
                 // Fourth arm: Log with metadata using the global logger
