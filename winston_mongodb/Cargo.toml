@@ -2,6 +2,7 @@
 name = "winston_mongodb"
 version = "0.6.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "winston-mongodb for rust"
 license = "MIT"
 authors = ["ifeanyi ugwu"]

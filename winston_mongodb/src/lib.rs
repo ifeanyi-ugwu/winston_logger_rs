@@ -1,40 +1,36 @@
-//! MongoDB transport for winston.
-//!
-//! # Runtime requirement
-//!
-//! The `mongodb` driver runs on tokio. Build the transport inside a tokio
-//! runtime with its I/O and time drivers enabled. The transport remembers that
-//! runtime, so the Logger needs no particular spawner. A transport built outside
-//! one uses the runtime it is called in, and where there is none, every call
-//! returns a permanent error.
-//!
-//! The runtime has to keep running while the Logger does. On a current-thread
-//! runtime, use `flush_async` and `close_async`: the blocking `flush` and `close`
-//! hold the one thread the driver needs.
+#![doc = include_str!("../README.md")]
 
 mod backend;
 mod connection;
 mod document;
 mod insert;
 
-use crate::connection::{Connection, Source};
-use crate::insert::{driver_error, Batch};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
 pub use backend::MongoBackend;
 use chrono::{DateTime, Utc};
+use connection::{Connection, Source};
 use futures::StreamExt;
+use insert::{driver_error, Batch};
 pub use insert::{RejectedEntries, RejectedEntry};
 use logform::{FormattedEntry, LogInfo};
 pub use mongodb;
 use mongodb::{
-    bson::doc, bson::oid::ObjectId, bson::Bson, bson::Document, bson::RawDocumentBuf,
-    options::FindOptions, Client, Collection,
+    bson::{doc, oid::ObjectId, Bson, Document, RawDocumentBuf},
+    options::FindOptions,
+    Client, Collection,
 };
-use std::{fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration, time::Instant};
 use tokio::{runtime::Handle, sync::OnceCell};
+use winston_transport::{content_id, record_filter::Filter, EntryView};
 use winston_transport::{
-    content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
-    DynQuerySource, EntryView, Ingestible, LogQuery, Medium, Order, QuerySource, Queryable,
-    Transport, TransportError, TransportResult,
+    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, Ingestible, LogQuery, Medium,
+    Order, QuerySource, Queryable, Transport, TransportError, TransportResult,
 };
 
 /// Where to store entries. Its `Debug` output leaves the connection string out,
