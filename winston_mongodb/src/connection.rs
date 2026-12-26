@@ -1,7 +1,7 @@
 use crate::insert::driver_error;
 use mongodb::{
-    bson::doc, bson::Document, options::ClientOptions, options::IndexOptions, Client, Collection,
-    IndexModel,
+    bson::doc, bson::Document, error::ErrorKind, options::ClientOptions, options::IndexOptions,
+    Client, Collection, IndexModel,
 };
 use std::{future::Future, io, pin::Pin, task::Context, task::Poll, time::Duration};
 use tokio::{runtime::Handle, sync::OnceCell, time::timeout};
@@ -43,7 +43,7 @@ impl Connection {
             Source::Uri { uri, opened } => {
                 opened
                     .get_or_try_init(|| async {
-                        let mut options = ClientOptions::parse(uri).await.map_err(driver_error)?;
+                        let mut options = ClientOptions::parse(uri).await.map_err(unreadable)?;
                         options
                             .server_selection_timeout
                             .get_or_insert(SERVER_SELECTION_TIMEOUT);
@@ -125,6 +125,21 @@ impl Connection {
             indexes.push(index(doc! { "message": "text" }, text));
         }
         indexes
+    }
+}
+
+/// The driver quotes the part of the connection string it stopped at. After an
+/// unescaped `?` or `/` in a password, that part is the password.
+fn unreadable(error: mongodb::error::Error) -> TransportError {
+    match &*error.kind {
+        ErrorKind::DnsResolve { .. } => TransportError::other(io::Error::other(
+            "the host in the connection string could not be resolved",
+        )),
+        _ => TransportError::permanent(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the connection string is not valid; reserved characters in a user name or \
+             password must be percent-encoded",
+        )),
     }
 }
 
