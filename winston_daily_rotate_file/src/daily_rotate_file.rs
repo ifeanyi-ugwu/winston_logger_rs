@@ -51,7 +51,8 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 ///
 /// Give each logger its own filename, and each process too if `max_files` is set
 /// or files are shipped. Retention and shipping treat a file that another logger
-/// or process is writing to as rotated, and can delete it.
+/// or process is writing to as rotated, and can delete it. An empty file is
+/// spared until its date has passed.
 pub struct DailyRotateFile {
     active: Arc<Mutex<ActiveFile>>,
     files: Arc<LogFiles>,
@@ -297,7 +298,8 @@ impl DailyRotateRotationHandle {
     /// Paths of the rotated files, plain or `.gz`, oldest first by the date and
     /// index in their name. The active file is left out, and so is one that is
     /// being compressed, pruned or shipped at the moment. A file that another
-    /// process with the same filename is writing to is listed like any other.
+    /// process with the same filename is writing to is listed like any other,
+    /// unless it is empty: an empty file is left out until its date has passed.
     ///
     /// A listed file can still be compressed or pruned before the caller opens
     /// it. `ship_rotated_files` reserves each file against that.

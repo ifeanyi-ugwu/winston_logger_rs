@@ -83,7 +83,8 @@ different names or separate directories.
 **One process per filename.** Processes that log to the same filename and directory
 each write a file of their own, and compression leaves the others' alone until their
 date has passed. Retention and shipping do not: they treat another process's current
-file as rotated, and can delete it while that process writes.
+file as rotated, and can delete it while that process writes. They spare an empty file
+until its date has passed.
 
 On Unix a process whose file was deleted notices on its next write and starts a new one.
 `log` returns `Ok` for an entry that is lost in these moments:

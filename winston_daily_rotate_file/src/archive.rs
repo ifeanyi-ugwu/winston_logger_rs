@@ -26,7 +26,8 @@ use crate::DailyRotateRotationHandle;
 ///
 /// Files go out oldest first. A file that is being compressed, or that another
 /// pass is shipping, is left for the next pass. A file that another process with
-/// the same filename is writing to is shipped and deleted like any other.
+/// the same filename is writing to is shipped and deleted like any other, except
+/// that an empty one is spared until its date has passed.
 ///
 /// On a per-file failure, the file is left in place — no delete. The function
 /// continues with the remaining files. Counts of successes and failures are

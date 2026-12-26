@@ -4,7 +4,7 @@ use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use parking_lot::Mutex;
 use winston_file::{create_beside, is_at, report};
@@ -72,10 +72,16 @@ impl LogFiles {
         Ok(file)
     }
 
-    /// Every rotated file nobody has claimed, oldest first.
+    /// The rotated files nobody has claimed, oldest first, without the empty
+    /// ones that [`may_be_unused_yet`].
     pub fn rotated(&self) -> io::Result<Vec<PathBuf>> {
+        let current = self.names.period(&Utc::now());
         let files = self.rotated_by_name()?;
-        Ok(files.into_iter().map(|(path, _)| path).collect())
+        Ok(files
+            .into_iter()
+            .filter(|(path, name)| !may_be_unused_yet(path, name, current))
+            .map(|(path, _)| path)
+            .collect())
     }
 
     fn rotated_by_name(&self) -> io::Result<Vec<(PathBuf, GeneratedName)>> {
@@ -106,8 +112,7 @@ impl LogFiles {
     ///
     /// Empty files do not count: a process that starts and logs nothing leaves
     /// one, and must not push out a file with entries. They are deleted once
-    /// their date has passed. Until then one can be the file of another transport
-    /// that has yet to log.
+    /// their date has passed, see [`may_be_unused_yet`].
     pub fn prune(self: &Arc<Self>, max_files: u32, now: &DateTime<Utc>) {
         let rotated = match self.rotated_by_name() {
             Ok(rotated) => rotated,
@@ -118,7 +123,7 @@ impl LogFiles {
             rotated.into_iter().partition(|(path, _)| is_empty(path));
         let empty = empty
             .into_iter()
-            .filter(|(_, name)| Some(name.date) < current);
+            .filter(|(path, name)| !may_be_unused_yet(path, name, current));
         let kept = (max_files as usize).saturating_sub(1);
         for (path, _) in filled.into_iter().rev().skip(kept).chain(empty) {
             let Some(_claim) = self.claim(&path) else {
@@ -174,7 +179,7 @@ impl LogFiles {
                 remove_if_present(&entry.path())?;
             }
         }
-        for path in self.rotated()? {
+        for (path, _) in self.rotated_by_name()? {
             if path != key(&path) {
                 continue;
             }
@@ -225,6 +230,12 @@ fn create_file(names: &FileNames, now: &DateTime<Utc>) -> io::Result<(File, Path
             Err(e) => return Err(e),
         }
     }
+}
+
+/// An empty file whose date has not passed can be the one of another transport
+/// that has yet to log.
+fn may_be_unused_yet(path: &Path, name: &GeneratedName, current: Option<NaiveDateTime>) -> bool {
+    is_empty(path) && !(Some(name.date) < current)
 }
 
 fn is_empty(path: &Path) -> bool {
