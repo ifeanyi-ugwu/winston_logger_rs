@@ -88,10 +88,14 @@ impl Colorizer {
 
     fn set(&mut self, level: String, spec: &str) {
         let (style, unknown) = Style::parse(spec);
-        for name in unknown {
+        for name in &unknown {
             eprintln!("[logform::colorize] unknown color '{name}' for level '{level}'. Skipping.");
         }
-        self.all_colors.insert(level, style);
+        // An empty spec removes the colour; one that only names unknown colours
+        // does not.
+        if unknown.is_empty() || style != Style::default() {
+            self.all_colors.insert(level, style);
+        }
     }
 
     fn colorize(&self, level: &str, text: &str) -> String {
@@ -134,7 +138,8 @@ impl Format<LogInfo> for Colorizer {
 /// converts into a `serde_json::Value`, so plain strings and the
 /// [`config`](crate::config) colour tables can be passed as they are. Colour names are case-insensitive, and the
 /// [crate root](crate) lists them. An unknown name is reported on stderr when it
-/// is set.
+/// is set and skipped, and a colour with no usable name leaves the level's colour
+/// as it was. An empty string or array removes the level's colour.
 ///
 /// The level lookup is case-sensitive: `ERROR` is not coloured by default. A
 /// level with no colour is left unchanged. The message takes the level's colour.
@@ -236,5 +241,36 @@ mod tests {
             c.transform(LogInfo::new("audit", "")).unwrap().level,
             "\x1b[1maudit\x1b[0m"
         );
+    }
+
+    fn painted_info(colorizer: Colorizer) -> String {
+        colorizer.transform(LogInfo::new("info", "")).unwrap().level
+    }
+
+    #[test]
+    fn a_colour_with_no_usable_name_keeps_the_current_one() {
+        for bad in [
+            json!("mauve"),
+            json!("mauve puce"),
+            json!(["mauve"]),
+            json!(5),
+        ] {
+            let level = painted_info(colorize().with_color("info", bad.clone()));
+            assert_eq!(level, "\x1b[32minfo\x1b[0m", "{bad}");
+        }
+        let custom = colorize()
+            .with_color("info", "blue")
+            .with_color("info", "mauve");
+        assert_eq!(painted_info(custom), "\x1b[34minfo\x1b[0m");
+        let partly = colorize().with_color("info", "bold mauve");
+        assert_eq!(painted_info(partly), "\x1b[1minfo\x1b[0m");
+    }
+
+    #[test]
+    fn an_empty_colour_removes_the_level_colour() {
+        for empty in [json!([]), json!("")] {
+            let level = painted_info(colorize().with_color("info", empty.clone()));
+            assert_eq!(level, "info", "{empty}");
+        }
     }
 }
