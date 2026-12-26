@@ -25,9 +25,17 @@
 //! a write aborts its request. Construct the Logger with [`tokio_spawner`] to run
 //! its per-transport task on tokio too:
 //!
-//! ```ignore
-//! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-//! logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
+//! ```no_run
+//! use winston::Logger;
+//! use winston_http::HttpTransport;
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
+//!     logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
+//!     logger.close_async().await;
+//!     Ok(())
+//! }
 //! ```
 //!
 //! A current-thread runtime runs a request only while its thread is driving the
@@ -580,9 +588,17 @@ pub type TokioSpawner =
 ///
 /// Construct your `Logger` with this when registering an `HttpTransport`:
 ///
-/// ```ignore
-/// let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-/// logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
+/// ```no_run
+/// use winston::Logger;
+/// use winston_http::HttpTransport;
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
+///     logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
+///     logger.close_async().await;
+///     Ok(())
+/// }
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
