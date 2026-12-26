@@ -1,25 +1,25 @@
-//! Waiting for a close while other calls still use the logger.
+//! Waiting for a close while other calls still use the logger, and from inside
+//! the close itself.
 
 mod common;
 
 use common::finishes;
 use futures::executor::block_on;
+use futures::future::BoxFuture;
 use logform::{FormattedEntry, LogInfo};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(feature = "async-log")]
-use std::sync::mpsc;
-use std::sync::{Arc, Barrier, OnceLock};
-use winston::Logger;
-#[cfg(feature = "async-log")]
-use winston::LoggerTransport;
+use std::sync::{mpsc, Arc, Barrier, OnceLock};
+use std::task::Poll;
+use winston::{FlushError, Logger, LoggerTransport, Offer, Sink};
 use winston_transport::{Medium, Transport, TransportResult};
 
 type Action = Box<dyn FnOnce() + Send>;
 
-/// Runs `on_log` before it writes its first entry, and reports its `close`.
+/// Runs `on_log` before it writes its first entry, and `on_close` in `close`.
 #[derive(Default)]
 struct Acting {
     on_log: Option<Action>,
+    on_close: Option<Action>,
     written: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
 }
@@ -35,7 +35,10 @@ impl Transport for Acting {
         Ok(())
     }
 
-    async fn close(self) -> TransportResult<()> {
+    async fn close(mut self) -> TransportResult<()> {
+        if let Some(action) = self.on_close.take() {
+            action();
+        }
         self.closed.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -155,4 +158,144 @@ fn close_async_returns_while_a_log_async_is_suspended() {
 fn flush_writes_accepted_entries_while_a_log_async_is_suspended() {
     let (written, _) = returns_with_a_suspended_log_async(|logger| logger.flush().unwrap());
     assert_eq!(written, 2);
+}
+
+/// Runs `on_close` in the second poll of `close`.
+struct TwoPolls<F> {
+    on_close: F,
+}
+
+impl<F> Sink<FormattedEntry> for TwoPolls<F>
+where
+    F: Fn() -> BoxFuture<'static, ()> + Send + Sync,
+{
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        Offer::Accepted
+    }
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let mut polled = false;
+            futures::future::poll_fn(|cx| {
+                if std::mem::replace(&mut polled, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            (self.on_close)().await;
+        })
+    }
+}
+
+/// Lets a worker close a logger that has `transport` and `extra`, then closes
+/// it from this thread.
+fn close_after_a_worker(on_close: Option<Action>, extra: Option<LoggerTransport>) {
+    let (hand_over, handed_over) = mpsc::channel::<Logger>();
+    let (ended_tx, ended) = mpsc::channel();
+    let logger = Logger::builder().build();
+    logger.add_transport(Acting {
+        on_log: Some(Box::new(move || {
+            handed_over.recv().unwrap().close();
+            ended_tx.send(()).unwrap();
+        })),
+        on_close,
+        ..Default::default()
+    });
+    if let Some(extra) = extra {
+        logger.add_transport(extra);
+    }
+    logger.log(entry());
+    hand_over.send(logger.clone()).unwrap();
+    ended.recv().unwrap();
+    logger.close();
+}
+
+#[test]
+fn a_transport_that_panics_in_close_does_not_hold_up_the_waiter() {
+    finishes(|| close_after_a_worker(Some(Box::new(|| panic!("transport close"))), None));
+}
+
+#[test]
+fn a_direct_sink_that_panics_in_close_does_not_hold_up_the_waiter() {
+    finishes(|| {
+        let sink = TwoPolls {
+            on_close: || panic!("sink close"),
+        };
+        close_after_a_worker(None, Some(LoggerTransport::from_sink(sink)));
+    });
+}
+
+/// Closes its own logger from the worker, then awaits it.
+struct ClosesAndAwaits(Arc<OnceLock<Logger>>, Arc<AtomicUsize>);
+
+impl Transport for ClosesAndAwaits {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+        let logger = self.0.get().unwrap();
+        logger.close();
+        logger.flush_async().await;
+        logger.close_async().await;
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_transport_that_awaits_its_own_closing_logger_goes_on() {
+    finishes(|| {
+        let own = Arc::new(OnceLock::new());
+        let written = Arc::new(AtomicUsize::new(0));
+        let transport = ClosesAndAwaits(Arc::clone(&own), Arc::clone(&written));
+        let logger = Logger::builder().transport(transport).build();
+        let _ = own.set(logger.clone());
+        logger.log(entry());
+        logger.close();
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Closes a logger whose sink runs `inside` in its own `close`.
+fn from_inside_a_sinks_close(inside: fn(Logger) -> BoxFuture<'static, ()>) {
+    finishes(move || {
+        let own = Arc::new(OnceLock::<Logger>::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let (logger_of, done) = (Arc::clone(&own), Arc::clone(&finished));
+        let sink = TwoPolls {
+            on_close: move || -> BoxFuture<'static, ()> {
+                let (logger, done) = (logger_of.get().unwrap().clone(), Arc::clone(&done));
+                Box::pin(async move {
+                    inside(logger).await;
+                    done.store(true, Ordering::SeqCst);
+                })
+            },
+        };
+        let logger = Logger::builder()
+            .transport(LoggerTransport::from_sink(sink))
+            .build();
+        let _ = own.set(logger.clone());
+        logger.close();
+        assert!(finished.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn a_sink_that_awaits_its_logger_from_close_does_not_wait_for_itself() {
+    from_inside_a_sinks_close(|logger| {
+        Box::pin(async move {
+            logger.flush_async().await;
+            logger.close_async().await;
+        })
+    });
+}
+
+#[test]
+fn a_sink_that_flushes_its_logger_from_close_is_refused() {
+    from_inside_a_sinks_close(|logger| {
+        Box::pin(async move { assert_eq!(logger.flush(), Err(FlushError::Delivering)) })
+    });
 }
