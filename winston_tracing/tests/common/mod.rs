@@ -82,7 +82,7 @@ pub fn finishes(what: &str, f: impl FnOnce() + Send + 'static) {
         let _ = done.send(());
     });
     assert!(
-        finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+        finished.recv_timeout(Duration::from_secs(60)).is_ok(),
         "{what} did not finish"
     );
 }

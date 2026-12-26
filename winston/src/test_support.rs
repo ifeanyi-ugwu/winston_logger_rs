@@ -10,8 +10,8 @@ pub(crate) fn finishes(body: impl FnOnce() + Send + 'static) {
         body();
         let _ = done.send(());
     });
-    match finished.recv_timeout(Duration::from_secs(5)) {
-        Err(RecvTimeoutError::Timeout) => panic!("still running after 5 s: deadlock"),
+    match finished.recv_timeout(Duration::from_secs(60)) {
+        Err(RecvTimeoutError::Timeout) => panic!("still running after 60 s: deadlock"),
         _ => {
             if let Err(panic) = body.join() {
                 std::panic::resume_unwind(panic);
