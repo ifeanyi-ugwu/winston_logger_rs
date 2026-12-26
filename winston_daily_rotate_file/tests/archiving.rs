@@ -358,6 +358,50 @@ mod unix {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn logging_goes_on_when_another_file_took_the_name_of_the_current_one() {
+        let temp = TempDir::new().unwrap();
+        let mut transport = DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .zipped_archive(true)
+            .build()
+            .unwrap();
+        let current = temp.path().join(today("app.log"));
+        block_on(transport.log(entry("deleted"))).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        std::fs::write(&current, line("of another process")).unwrap();
+        for message in ["a", "b", "c"] {
+            block_on(transport.log(entry(message))).unwrap();
+        }
+
+        assert_eq!(messages(&current), ["of another process"]);
+        let own = temp.path().join(today("app.log_1"));
+        assert_eq!(messages(&own), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_renamed_file_is_written_to_only_while_a_new_one_cannot_be_created() {
+        let temp = TempDir::new().unwrap();
+        let mut transport = DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .build()
+            .unwrap();
+        let current = temp.path().join(today("app.log"));
+        let renamed = temp.path().join("renamed");
+        block_on(transport.log(entry("a"))).unwrap();
+        std::fs::rename(&current, &renamed).unwrap();
+
+        set_mode(temp.path(), 0o555);
+        let accepted = block_on(transport.log(entry("b")));
+        set_mode(temp.path(), 0o755);
+        accepted.unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        block_on(transport.log(entry("c"))).unwrap();
+
+        assert_eq!(messages(&renamed), ["a", "b"]);
+        assert_eq!(messages(&current), ["c"]);
+    }
+
+    #[test]
     fn logging_goes_on_in_a_new_file_when_the_current_one_was_deleted() {
         let temp = TempDir::new().unwrap();
         let mut transport = DailyRotateFile::builder()

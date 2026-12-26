@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use winston_file::{is_at, report, LineWriter};
+use winston_file::{is_at, is_deleted, report, LineWriter};
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
@@ -34,9 +34,9 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 ///
 /// A new file is started when the rendered date changes, when the entry would
 /// take a file that is not empty to `max_size`, or, on Unix, when the file was
-/// deleted. If the new file cannot be created, entries keep going to the current
-/// one, the failure is reported on stderr, and the rotation is tried again a
-/// second later. With the current one deleted, `log` fails until then.
+/// deleted or renamed. If the new file cannot be created, entries keep going to
+/// the current one, the failure is reported on stderr, and the rotation is tried
+/// again a second later. With the current one deleted, `log` fails until then.
 /// Compression and `max_files` retention run as part of a rotation, and retention
 /// also when the transport is built.
 ///
@@ -105,7 +105,10 @@ impl ActiveFile {
     fn write(&mut self, lines: impl IntoIterator<Item = String>) -> std::io::Result<()> {
         let now = Utc::now();
         let date = self.files.names().date(&now);
-        if self.is_deleted()? && !self.rotate(&now) {
+        // The retention of another process can delete the file, and a later one
+        // can take its name. Writes to it would still succeed.
+        let in_place = is_at(self.writer.get_ref(), &self.files.active()).unwrap_or(true);
+        if !in_place && !self.rotate(&now) && is_deleted(self.writer.get_ref())? {
             return Err(std::io::Error::other(
                 "the log file was deleted and a new one could not be created",
             ));
@@ -133,22 +136,6 @@ impl ActiveFile {
         }
         self.write_chunk(&mut chunk, &mut delivered)?;
         Ok(())
-    }
-
-    /// Whether the open file has lost its name, for example to the retention of
-    /// another transport. Writes to it succeed, and nobody can read them.
-    #[cfg(unix)]
-    fn is_deleted(&self) -> std::io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-
-        // Some network filesystems have no link count and report 0.
-        let links = self.writer.get_ref().metadata()?.nlink();
-        Ok(links == 0 && !self.files.active().exists())
-    }
-
-    #[cfg(not(unix))]
-    fn is_deleted(&self) -> std::io::Result<bool> {
-        Ok(false)
     }
 
     /// Move `chunk` to the file and return whether the file has all of it.

@@ -60,6 +60,22 @@ pub fn is_at(_file: &File, path: &Path) -> io::Result<bool> {
     path.try_exists()
 }
 
+/// Whether nothing leads to `file` any more, so that what is written to it is
+/// lost.
+#[doc(hidden)]
+#[cfg(unix)]
+pub fn is_deleted(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(file.metadata()?.nlink() == 0)
+}
+
+#[doc(hidden)]
+#[cfg(not(unix))]
+pub fn is_deleted(_file: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 pub struct FileTransportOptions {
     pub filename: PathBuf,
 }
