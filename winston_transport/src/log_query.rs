@@ -121,10 +121,13 @@ pub trait IntoQueryTime {
     ///   minus sign, `last` or `ago` it points to the future: `1 hour` is an hour
     ///   ahead. Units are fixed lengths: a day is 24 hours, a month 30 days and a
     ///   year 365.
-    /// - `yesterday` is exactly 24 hours ago. `today` is the current instant, as `now`
-    ///   is. Neither is midnight.
-    /// - A weekday name is the midnight that starts today, if today is that day, or
-    ///   else the next such day. `monday` does not reach back to last Monday.
+    /// - `today`, `yesterday` and `tomorrow` are the midnight that starts that day.
+    ///   `now` is the current instant, and `1 day ago` is 24 hours before it.
+    /// - A weekday name is the midnight that starts the most recent such day, today
+    ///   included: `monday` on a Monday is this morning's midnight.
+    /// - A named day used as `until` leaves that day out, apart from an entry stamped
+    ///   exactly at midnight. `from("yesterday").until("today")` is the whole of
+    ///   yesterday.
     /// - A time alone, such as `12:30`, is that time today.
     /// - A date alone means midnight. It depends on the machine's local time zone, as
     ///   a date and time without an offset does; neither is read as UTC. The offset is
@@ -349,6 +352,22 @@ mod test {
             LogQuery::all().search_term("(").unwrap_err(),
             QueryError::SearchTerm(_)
         ));
+    }
+
+    #[test]
+    fn a_weekday_name_does_not_point_to_the_future() {
+        for name in [
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        ] {
+            let from = LogQuery::all().from(name).unwrap().from.unwrap();
+            assert!(from <= Utc::now(), "{name}: {from}");
+        }
     }
 
     #[test]

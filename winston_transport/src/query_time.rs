@@ -52,17 +52,12 @@ pub(crate) fn resolve<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<Da
     }
 
     let word = text.to_lowercase();
-    let utc = now.with_timezone(&Utc);
-    match word.as_str() {
-        "now" | "today" => return Some(utc),
-        "yesterday" => return utc.checked_sub_days(Days::new(1)),
-        "tomorrow" => return utc.checked_add_days(Days::new(1)),
-        _ => {}
-    }
-    if let Some(weekday) = weekday(&word) {
-        let ahead = weekday.days_since(today.weekday());
-        let day = today.checked_add_days(Days::new(ahead.into()))?;
+    if let Some(day) = named_day(&word, today) {
         return from_local(midnight(day), &zone);
+    }
+    let utc = now.with_timezone(&Utc);
+    if word == "now" {
+        return Some(utc);
     }
     utc.checked_add_signed(relative(&word)?)
 }
@@ -71,8 +66,13 @@ fn midnight(day: NaiveDate) -> NaiveDateTime {
     day.and_time(NaiveTime::MIN)
 }
 
-fn weekday(word: &str) -> Option<Weekday> {
-    Some(match word {
+/// A weekday name is the latest such day up to `today`: stored entries lie in
+/// the past.
+fn named_day(word: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let weekday = match word {
+        "today" => return Some(today),
+        "yesterday" => return today.pred_opt(),
+        "tomorrow" => return today.succ_opt(),
         "monday" | "mon" => Weekday::Mon,
         "tuesday" | "tues" | "tue" => Weekday::Tue,
         "wednesday" | "wednes" | "wed" => Weekday::Wed,
@@ -81,7 +81,8 @@ fn weekday(word: &str) -> Option<Weekday> {
         "saturday" | "sat" => Weekday::Sat,
         "sunday" | "sun" => Weekday::Sun,
         _ => return None,
-    })
+    };
+    today.checked_sub_days(Days::new(today.weekday().days_since(weekday).into()))
 }
 
 /// A repeated local time is its earlier instant. A local time that the clocks
@@ -208,6 +209,42 @@ mod tests {
                 ("2024-07-01T12:00:00.5", "2024-07-01T16:00:00.500Z"),
                 ("202407011200", "2024-07-01T16:00:00Z"),
                 ("Mon Jul  1 12:00:00 2024", "2024-07-01T16:00:00Z"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_named_day_is_the_midnight_that_starts_it() {
+        assert_resolves(
+            New_York,
+            NOW,
+            &[
+                ("today", "2026-12-26T05:00:00Z"),
+                ("Yesterday", "2026-12-25T05:00:00Z"),
+                ("tomorrow", "2026-12-27T05:00:00Z"),
+                ("now", NOW),
+            ],
+        );
+        // The offset is the one at midnight, before the clocks went forward.
+        assert_resolves(
+            New_York,
+            "2024-03-10T16:00:00Z",
+            &[("today", "2024-03-10T05:00:00Z")],
+        );
+    }
+
+    #[test]
+    fn a_weekday_is_the_most_recent_one() {
+        assert_resolves(
+            New_York,
+            NOW,
+            &[
+                ("saturday", "2026-12-26T05:00:00Z"),
+                ("monday", "2026-12-21T05:00:00Z"),
+                ("sun", "2026-12-20T05:00:00Z"),
+                ("tues", "2026-12-22T05:00:00Z"),
+                ("wednes", "2026-12-23T05:00:00Z"),
+                ("thurs", "2026-12-24T05:00:00Z"),
             ],
         );
     }
