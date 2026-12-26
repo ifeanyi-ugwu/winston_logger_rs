@@ -234,6 +234,9 @@ impl Core {
             if !closed {
                 routing.flush_all().await;
             }
+            // A route in it can be one that is closing, whose worker ends only
+            // when nothing can send to it.
+            drop(routing);
             futures::future::join_all(unfinished).await;
         });
         Ok(())
@@ -313,8 +316,11 @@ impl Core {
     }
 
     async fn query(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
-        let routing = self.routing.load_full();
-        let asked: Vec<_> = routing
+        // The routing is released here: held through a long query, it would keep
+        // the worker of a closed route from ending.
+        let asked: Vec<_> = self
+            .routing
+            .load()
             .routes
             .iter()
             .filter_map(|r| r.query_handle.clone().map(|h| (r.handle, h)))
