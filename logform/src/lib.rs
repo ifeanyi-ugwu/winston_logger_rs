@@ -17,5 +17,11 @@ pub use formats::{
     pretty_print::pretty_print, printf::printf, simple::simple, timestamp::timestamp,
     uncolorize::uncolorize, Format,
 };
+pub use formats::{
+    align::AlignFormat, cli::CliFormat, colorize::Colorizer, json::JsonFormat, label::LabelFormat,
+    logstash::LogstashFormat, metadata::MetadataFormat, ms::MsFormat, pad_levels::Padder,
+    passthrough::PassthroughFormat, pretty_print::PrettyPrinter, printf::Printf,
+    simple::SimpleFormat, uncolorize::Uncolorize, ChainedFormat,
+};
 pub use log_info::LogInfo;
 pub use meta::{Meta, MetaKey};

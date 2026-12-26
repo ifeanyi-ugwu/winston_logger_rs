@@ -14,7 +14,7 @@ pub mod printf;
 pub mod simple;
 pub mod timestamp;
 pub mod uncolorize;
-pub use format::Format;
+pub use format::{ChainedFormat, Format};
 pub mod passthrough;
 /* chaining of formats can be achieved by the `.chain` method on the `Format`
 instance hence the `combine` format is not needed  */

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::Format;
 
+/// The message-padding transform, created by [`pad_levels`](crate::pad_levels()).
 #[derive(Clone)]
 pub struct Padder {
     levels: HashSet<String>,
@@ -19,6 +20,7 @@ impl Default for Padder {
 }
 
 impl Padder {
+    /// Same as [`pad_levels`](crate::pad_levels()).
     pub fn new() -> Self {
         let levels: HashSet<String> = crate::config::common_levels().into_keys().collect();
         let filler = " ".to_string();
@@ -31,12 +33,15 @@ impl Padder {
         }
     }
 
+    /// Replaces the set of known levels. The longest one sets the column.
     pub fn with_levels(mut self, levels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.levels = levels.into_iter().map(Into::into).collect();
         self.paddings = Self::padding_for_levels(&self.levels, &self.filler);
         self
     }
 
+    /// Replaces the default single space. A longer filler is repeated and cut to the
+    /// width, and an empty one pads nothing.
     pub fn with_filler(mut self, filler: impl Into<String>) -> Self {
         self.filler = filler.into();
         self.paddings = Self::padding_for_levels(&self.levels, &self.filler);
@@ -93,11 +98,8 @@ impl Format<LogInfo> for Padder {
 ///
 /// The column is set by the longest known level: that level gets one filler
 /// character and shorter ones get more. By default the known levels are those of
-/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
-///
-/// - `with_levels(levels)` replaces the set of known levels.
-/// - `with_filler(filler)` replaces the default single space. A longer filler is
-///   repeated and cut to the width, and an empty one pads nothing.
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets. The
+/// methods of [`Padder`] replace the levels and the filler.
 ///
 /// A level outside the set is padded to the same column, with at least one filler
 /// character. Colour on the level is ignored when measuring it.

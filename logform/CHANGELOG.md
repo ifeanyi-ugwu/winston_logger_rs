@@ -15,6 +15,7 @@ Releases before this file are recorded in the git tags and history.
 - `Option<F>` and `Arc<F>` can be used as formats.
 - `TimeZone` and `Timestamp::with_timezone`, for timestamps in local time.
 - `LogInfo::from_parts` and `LogInfo::extra_meta`.
+- The types behind the format functions, such as `Colorizer`, `Padder` and `CliFormat`, and `ChainedFormat` are exported, so they can be named and their methods are documented.
 
 ### Changed
 

@@ -3,6 +3,8 @@ use serde_json::{json, Map, Value};
 
 use crate::{Finalizer, LogInfo};
 
+/// The Logstash terminal format, created by [`logstash`](crate::logstash()).
+#[non_exhaustive]
 pub struct LogstashFormat;
 
 /// Epoch values at or above this are milliseconds, below it seconds. As

@@ -3,17 +3,7 @@ use crate::utils::ansi::{self, Style};
 use crate::{config, LogInfo};
 use std::collections::HashMap;
 
-/// Colours the level and, optionally, the message by level name.
-///
-/// Escape sequences are always emitted, whether or not stdout is a terminal and
-/// regardless of `NO_COLOR`; wrap the format in a condition of your own, or
-/// follow it with [`uncolorize`](crate::uncolorize), to drop them. Nothing
-/// process-wide is touched.
-///
-/// A colour is a whitespace-separated list of names, such as `"bold red"`, or a
-/// JSON array of such strings. The level is looked up with any colour already
-/// on it removed, so a second `colorize` or a following `pad_levels` still
-/// finds the original name.
+/// The colouring transform, created by [`colorize`](crate::colorize()).
 #[derive(Clone)]
 pub struct Colorizer {
     all_colors: HashMap<String, Style>,
@@ -29,6 +19,8 @@ impl Default for Colorizer {
 }
 
 impl Colorizer {
+    /// Colours the level only, with the default colours of
+    /// [`colorize`](crate::colorize()).
     pub fn new() -> Self {
         let mut colorizer = Self {
             all_colors: HashMap::new(),
@@ -42,21 +34,28 @@ impl Colorizer {
         colorizer
     }
 
+    /// `true` colours the level and the message, whatever [`with_level`](Self::with_level)
+    /// and [`with_message`](Self::with_message) say.
     pub fn with_all(mut self, all: bool) -> Self {
         self.all = all;
         self
     }
 
+    /// Whether the level is coloured. It is by default.
     pub fn with_level(mut self, level: bool) -> Self {
         self.level = level;
         self
     }
 
+    /// Whether the message is coloured, with the level's colour. It is not by default.
     pub fn with_message(mut self, message: bool) -> Self {
         self.message = message;
         self
     }
 
+    /// Adds or replaces the colours of several levels, as
+    /// [`with_color`](Self::with_color) does for one, and keeps the other defaults.
+    /// The [`config`](crate::config) colour tables can be passed as they are.
     pub fn with_colors<L, C>(mut self, colors: impl IntoIterator<Item = (L, C)>) -> Self
     where
         L: Into<String>,
@@ -68,6 +67,13 @@ impl Colorizer {
         self
     }
 
+    /// Adds or replaces the colour of one level and keeps the other defaults.
+    ///
+    /// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
+    /// JSON array of such strings. Names are case-insensitive, and the
+    /// [crate root](crate) lists them. An unknown name is reported on stderr and
+    /// skipped, and a colour with no usable name leaves the level's colour as it was.
+    /// An empty string or array removes the level's colour.
     pub fn with_color(mut self, level: &str, color: impl Into<serde_json::Value>) -> Self {
         self.add(level.to_string(), color.into());
         self
@@ -143,30 +149,19 @@ impl Format<LogInfo> for Colorizer {
 /// the level name.
 ///
 /// By default the level is coloured and the message is not, using the colours of
-/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
-/// Configure it with these methods:
-///
-/// - `with_level(bool)` and `with_message(bool)` select what is coloured.
-/// - `with_all(true)` colours both, whatever the other two say.
-/// - `with_color(level, value)` and `with_colors(iter)` add or replace the
-///   colours of individual levels and keep the other defaults.
-///
-/// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
-/// JSON array of strings. `with_color` and `with_colors` take anything that
-/// converts into a `serde_json::Value`, so plain strings and the
-/// [`config`](crate::config) colour tables can be passed as they are. Colour names are case-insensitive, and the
-/// [crate root](crate) lists them. An unknown name is reported on stderr when it
-/// is set and skipped, and a colour with no usable name leaves the level's colour
-/// as it was. An empty string or array removes the level's colour.
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets. The
+/// methods of [`Colorizer`] select what is coloured and change the colours.
 ///
 /// The level lookup is case-sensitive: `ERROR` is not coloured by default. A
-/// level with no colour is left unchanged. The message takes the level's colour.
-/// Colour already on the level is ignored for the lookup.
+/// level with no colour is left unchanged. Colour already on the level is ignored
+/// for the lookup, so a second `colorize` or a following
+/// [`pad_levels`](crate::pad_levels()) still finds the name.
 ///
-/// Escape sequences are always emitted, whether or not the output is a terminal
-/// and regardless of `NO_COLOR`. The entry's own level and message are
-/// rewritten, so a later [`json`](crate::json) writes the escapes into its
-/// output. [`cli`](crate::cli) colours its rendered line only.
+/// No process-wide state is touched. Escape sequences are always emitted,
+/// whether or not the output is a terminal and regardless of `NO_COLOR`; follow the format with
+/// [`uncolorize`](crate::uncolorize()) to drop them. The entry's own level and
+/// message are rewritten, so a later [`json`](crate::json()) writes the escapes
+/// into its output. [`cli`](crate::cli()) colours its rendered line only.
 pub fn colorize() -> Colorizer {
     Colorizer::new()
 }

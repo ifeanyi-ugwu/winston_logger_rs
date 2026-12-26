@@ -2,6 +2,7 @@ use super::Format;
 use crate::LogInfo;
 use serde_json::json;
 
+/// The labelling transform, created by [`label`](crate::label()).
 pub struct LabelFormat {
     label: String,
     message: bool,
@@ -14,6 +15,7 @@ impl Default for LabelFormat {
 }
 
 impl LabelFormat {
+    /// Same as [`label`](crate::label()).
     pub fn new() -> Self {
         Self {
             label: String::new(),
@@ -21,11 +23,14 @@ impl LabelFormat {
         }
     }
 
+    /// Sets the label, which is empty until then.
     pub fn with_label(mut self, label: &str) -> Self {
         self.label = label.to_string();
         self
     }
 
+    /// `true` prefixes the message with `[label] ` and adds no metadata. By default
+    /// the label is stored in the metadata under `label`, replacing an existing entry.
     pub fn with_message(mut self, apply: bool) -> Self {
         self.message = apply;
         self
@@ -47,9 +52,7 @@ impl Format<LogInfo> for LabelFormat {
 
 /// Tags entries with a fixed label, such as a component name.
 ///
-/// The label is empty until `with_label` sets it. By default it is stored in the
-/// metadata under `label`, replacing an existing entry. `with_message(true)`
-/// prefixes the message with `[label] ` instead and adds no metadata.
+/// The methods of [`LabelFormat`] set the label and where it goes.
 pub fn label() -> LabelFormat {
     LabelFormat::new()
 }

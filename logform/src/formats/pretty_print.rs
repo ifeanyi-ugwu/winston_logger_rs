@@ -1,6 +1,8 @@
 use crate::{utils::format_json::format_json, Finalizer, LogInfo};
 use serde_json::{Map, Value};
 
+/// The multi-line terminal format, created by
+/// [`pretty_print`](crate::pretty_print()).
 #[derive(Clone)]
 pub struct PrettyPrinter {
     colorize: bool,
@@ -13,10 +15,13 @@ impl Default for PrettyPrinter {
 }
 
 impl PrettyPrinter {
+    /// Same as [`pretty_print`](crate::pretty_print()).
     pub fn new() -> Self {
         PrettyPrinter { colorize: false }
     }
 
+    /// `true` colours values by type: strings green, numbers blue, booleans yellow
+    /// and `null` red. It is off by default.
     pub fn with_colorize(mut self, colorize: bool) -> Self {
         self.colorize = colorize;
         self
@@ -46,12 +51,11 @@ impl Finalizer for PrettyPrinter {
 /// for people to read. The output is not JSON: strings are in single quotes and
 /// plain keys are unquoted.
 ///
-/// `with_colorize(true)` colours values by type: strings green, numbers blue,
-/// booleans yellow and `null` red. It is off by default. Metadata entries named
+/// [`PrettyPrinter::with_colorize`] turns on colour. Metadata entries named
 /// `level` or `message` are omitted.
 ///
 /// Control, invisible and bidirectional characters are escaped, so a value cannot
-/// add a line. Colour that [`colorize`](crate::colorize) wrote passes through in
+/// add a line. Colour that [`colorize`](crate::colorize()) wrote passes through in
 /// the level and message only. The [crate root](crate) has the escaping rules.
 pub fn pretty_print() -> PrettyPrinter {
     PrettyPrinter::new()

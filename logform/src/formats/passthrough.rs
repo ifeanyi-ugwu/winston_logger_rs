@@ -1,11 +1,13 @@
 use crate::{Format, LogInfo};
 
-/// A format that passes through LogInfo unchanged.
-/// Useful for testing or when you want raw log objects.
+/// The transform that changes nothing, created by
+/// [`passthrough`](crate::passthrough()).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PassthroughFormat;
 
 impl PassthroughFormat {
+    /// Same as [`passthrough`](crate::passthrough()).
     pub fn new() -> Self {
         Self
     }

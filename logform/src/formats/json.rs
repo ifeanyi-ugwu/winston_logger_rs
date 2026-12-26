@@ -3,6 +3,8 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use smallvec::SmallVec;
 
+/// The JSON terminal format, created by [`json`](crate::json()).
+#[non_exhaustive]
 pub struct JsonFormat;
 
 impl Finalizer for JsonFormat {
