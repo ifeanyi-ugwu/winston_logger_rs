@@ -22,7 +22,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `builder(..).build()` returns a `TransportResult<MongoDBTransport>` with no background task to spawn, and `new` returns the transport without a `Result`.
 - **Breaking:** `MongoDBTransportBuilder::new` is removed. Use `MongoDBTransport::builder`.
 - **Breaking:** The `text` index on `message` is no longer created by default. Call `text_index(true)` if your own `$text` searches need it. An existing index stays.
-- **Breaking:** Metadata named `timestamp`, `level`, `message` or `_id` is stored with a `meta_` prefix.
+- **Breaking:** Metadata named `level`, `message` or `_id` is stored with a `meta_` prefix, and a `timestamp` that is not RFC 3339 as `original_timestamp`. The prefix is repeated if the metadata already has that name.
 - **Breaking:** A query returns `_id` only when `fields` names it.
 - A document's `timestamp` is taken from the entry's RFC 3339 `timestamp`, if it has one, instead of the time of the write.
 - When the queue is full, the newest entry is dropped.

@@ -132,8 +132,10 @@ index first with `db.logs.dropIndex("timestamp_1")`.
 `message`. Metadata named `level`, `message` or `_id` gets a prefix: `meta_level`,
 `meta_message`, `meta__id`. An RFC 3339 `timestamp` in the metadata dates the entry, to
 the millisecond, and reads back in UTC. Any other `timestamp` is kept as
-`original_timestamp`, and the entry is dated by the write. An integer beyond `i64` is
-stored as a `Decimal128` and read back as an integer.
+`original_timestamp`, and the entry is dated by the write. If the metadata already has
+the new name, the prefix is repeated, as in `meta_meta_level` or
+`original_original_timestamp`. An integer beyond `i64` is stored as a `Decimal128` and
+read back as an integer.
 
 **Metadata keys are sent unchanged.** Servers before 5.0 reject an entry with a
 top-level key that starts with `$`, and it is reported as above. The names `$ref` and
