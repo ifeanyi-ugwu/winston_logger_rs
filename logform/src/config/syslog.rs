@@ -29,17 +29,13 @@ pub fn levels() -> HashMap<String, u8> {
 /// A colour name for each level of [`levels`]: `emerg`, `crit`, `error` and
 /// `warning` red, `alert` and `notice` yellow, `info` green, `debug` blue.
 ///
-/// The `with_colors` method of [`colorize`](crate::colorize) and
-/// [`cli`](crate::cli) takes `serde_json::Value` colours, so convert each one:
+/// Pass the table to the `with_colors` method of [`colorize`](crate::colorize)
+/// or [`cli`](crate::cli):
 ///
 /// ```
 /// use logform::{colorize, config::syslog, Format, LogInfo};
 ///
-/// let format = colorize().with_colors(
-///     syslog::colors()
-///         .into_iter()
-///         .map(|(level, color)| (level, color.into())),
-/// );
+/// let format = colorize().with_colors(syslog::colors());
 ///
 /// let info = format.transform(LogInfo::new("notice", "x")).unwrap();
 /// assert_eq!(info.level, "\x1b[33mnotice\x1b[0m");

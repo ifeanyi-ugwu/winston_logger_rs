@@ -57,18 +57,19 @@ impl Colorizer {
         self
     }
 
-    pub fn with_colors<T: IntoIterator<Item = (String, serde_json::Value)>>(
-        mut self,
-        colors: T,
-    ) -> Self {
+    pub fn with_colors<L, C>(mut self, colors: impl IntoIterator<Item = (L, C)>) -> Self
+    where
+        L: Into<String>,
+        C: Into<serde_json::Value>,
+    {
         for (level, color) in colors {
-            self.add(level, color);
+            self.add(level.into(), color.into());
         }
         self
     }
 
-    pub fn with_color(mut self, level: &str, color: serde_json::Value) -> Self {
-        self.add(level.to_string(), color);
+    pub fn with_color(mut self, level: &str, color: impl Into<serde_json::Value>) -> Self {
+        self.add(level.to_string(), color.into());
         self
     }
 
@@ -129,7 +130,9 @@ impl Format<LogInfo> for Colorizer {
 ///   colours of individual levels and keep the other defaults.
 ///
 /// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
-/// JSON array of strings. Colour names are case-insensitive, and the
+/// JSON array of strings. `with_color` and `with_colors` take anything that
+/// converts into a `serde_json::Value`, so plain strings and the
+/// [`config`](crate::config) colour tables can be passed as they are. Colour names are case-insensitive, and the
 /// [crate root](crate) lists them. An unknown name is reported on stderr when it
 /// is set.
 ///
@@ -218,5 +221,20 @@ mod tests {
         let out = second.transform(info).unwrap();
         assert_eq!(out.message, "\x1b[1mm\x1b[0m");
         assert!(out.level.contains("\x1b[1m"));
+    }
+
+    #[test]
+    fn built_in_colour_tables_are_accepted_as_they_are() {
+        let c = colorize()
+            .with_colors(crate::config::syslog::colors())
+            .with_color("audit", "bold");
+        assert_eq!(
+            c.transform(LogInfo::new("notice", "")).unwrap().level,
+            "\x1b[33mnotice\x1b[0m"
+        );
+        assert_eq!(
+            c.transform(LogInfo::new("audit", "")).unwrap().level,
+            "\x1b[1maudit\x1b[0m"
+        );
     }
 }

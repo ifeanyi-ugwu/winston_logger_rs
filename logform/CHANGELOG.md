@@ -35,6 +35,7 @@ Releases before this file are recorded in the git tags and history.
 - `logstash` writes `@timestamp` with millisecond precision and a `Z` suffix when it generates or converts one.
 - The minimum supported Rust version is 1.88.
 - **Breaking:** `config::*::levels` returns `u8` ranks, the type the level options of `winston` take.
+- `with_color` and `with_colors` of `colorize` and `cli` accept anything that converts into a `serde_json::Value`, such as a plain string or a `config::*::colors` table. A call that names the type parameter of `with_colors`, or passes it an argument ending in `.into()`, no longer compiles.
 
 ### Fixed
 

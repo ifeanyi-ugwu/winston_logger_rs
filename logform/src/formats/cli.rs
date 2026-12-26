@@ -48,15 +48,16 @@ impl CliFormat {
         self
     }
 
-    pub fn with_colors<T: IntoIterator<Item = (String, serde_json::Value)>>(
-        mut self,
-        colors: T,
-    ) -> Self {
+    pub fn with_colors<L, C>(mut self, colors: impl IntoIterator<Item = (L, C)>) -> Self
+    where
+        L: Into<String>,
+        C: Into<serde_json::Value>,
+    {
         self.colorizer = self.colorizer.with_colors(colors);
         self
     }
 
-    pub fn with_color(mut self, level: &str, color: serde_json::Value) -> Self {
+    pub fn with_color(mut self, level: &str, color: impl Into<serde_json::Value>) -> Self {
         self.colorizer = self.colorizer.with_color(level, color);
         self
     }
@@ -159,5 +160,14 @@ mod tests {
             transformed,
             "\x1b[34minfo\x1b[0m:\x1b[34m**Another test message\x1b[0m".to_string()
         );
+    }
+
+    #[test]
+    fn built_in_colour_tables_are_accepted_as_they_are() {
+        let out = cli()
+            .with_colors(crate::config::syslog::colors())
+            .finalize(&LogInfo::new("alert", "m"))
+            .unwrap();
+        assert!(out.contains("\x1b[33malert\x1b[0m"), "{out:?}");
     }
 }
