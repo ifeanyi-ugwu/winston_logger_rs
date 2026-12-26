@@ -1,3 +1,5 @@
+mod completion;
+mod delivery;
 mod global;
 mod log_macros;
 mod logger;
@@ -9,8 +11,11 @@ mod mailbox;
 mod pipeline;
 mod queued;
 mod sink;
+#[cfg(test)]
+mod test_support;
 pub mod transports;
 
+pub use delivery::is_delivering;
 #[cfg(feature = "async-log")]
 pub use global::log_async;
 #[cfg(feature = "log-backend")]
@@ -22,7 +27,7 @@ pub use global::{
 // Re-exported so `create_async_level_macros!` can name-concat via `$crate::paste`
 // in downstream crates.
 pub use logform as format;
-pub use logger::{Logger, TransportHandle, TransportQueryResult};
+pub use logger::{FlushError, Logger, TransportHandle, TransportQueryResult};
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
 #[cfg(feature = "async-log")]
@@ -36,6 +41,6 @@ pub use queued::{Queued, DEFAULT_TRANSPORT_QUEUE_CAPACITY};
 pub use sink::{Fanout, Formatted, Offer, Pending, Sink, WriteSink};
 pub use winston_transport::record_filter;
 pub use winston_transport::{
-    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, FanOutStats, LogQuery, Medium,
-    Order, QueryError, QuerySource, Transport, TransportError, TransportResult,
+    DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, FanOutError, FanOutStats,
+    LogQuery, Medium, Order, QueryError, QuerySource, Transport, TransportError, TransportResult,
 };

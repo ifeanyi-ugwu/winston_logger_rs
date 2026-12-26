@@ -4,7 +4,7 @@
 //!
 //! A `Block` transport with a small mailbox and a deliberately slow sink forces
 //! backpressure. Under sync `log()`, a saturated `Block` slot parks the calling
-//! thread — on an async runtime that means parking a worker (and, if the pump
+//! thread — on an async runtime that means parking a worker (and, if the transport
 //! shared a single-threaded runtime, deadlocking it). `log_async` instead
 //! **yields the task** while it waits for mailbox room, so the worker stays free
 //! and many loggers make progress cooperatively.
@@ -21,7 +21,7 @@ use winston::format::{FormattedEntry, LogInfo};
 use winston::{Logger, LoggerTransport, OverflowPolicy, Transport, TransportResult};
 
 // A deliberately slow sink. The blocking sleep simulates a slow writer; it runs
-// on the transport's own pump thread (the default spawner), so it throttles the
+// on the transport's own worker thread (the default spawner), so it throttles the
 // mailbox without needing an async timer or a runtime context.
 struct SlowSink;
 
@@ -65,13 +65,9 @@ async fn main() {
         task.await.unwrap();
     }
 
-    // flush() is synchronous — run it off the async worker (via spawn_blocking)
-    // so it doesn't block the runtime while the pump drains. This is the same
-    // sync-teardown caveat that log_async exists to avoid on the hot path.
-    let l = Arc::clone(&logger);
-    tokio::task::spawn_blocking(move || l.flush().unwrap())
-        .await
-        .unwrap();
+    // close_async yields while the queue drains; flush() and close() would park
+    // the runtime's only thread.
+    logger.close_async().await;
 
     println!("\nall 40 lines logged, none dropped — the backpressure was cooperative");
 }

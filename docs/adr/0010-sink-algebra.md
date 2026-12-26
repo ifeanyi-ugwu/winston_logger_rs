@@ -159,16 +159,35 @@ enum Offer<'a> { Accepted, Filtered, Dropped, Closed, Pending(Box<dyn Pending + 
 trait Pending { fn block(self: Box<Self>); fn wait<'a>(self: Box<Self>) -> BoxFuture<'a, ()> where Self: 'a; }
 ```
 
+`flush` and `close` never park the calling thread. `Queued` puts its flush and close
+messages in the mailbox without waiting for room, so both finish when the worker shares the
+caller's thread, and a full queue does not delay its siblings' flush. The mailbox exceeds
+its capacity by at most one message per waiting caller, and a flush that a caller gave up on
+is removed by the next one.
+
 `Pending` lets one dispatch function serve `log` and `log_async`. It allocates only when a
 queue is saturated, and dispatch is two-phase: offer to every sink, then wait on the
 pending ones, so a slow `Block` sink does not delay the others.
+
+A thread that is delivering an entry never waits to log another. Workers and `WriteSink`
+writers are marked with a thread-local flag (`is_delivering`), and while it is set `block`
+drops an entry that finds a full queue. Comparing the target with the transport's own queue
+is not enough: workers can share a thread, and two transports can log into each other.
+There, `Logger::flush` and `query_blocking` return an error, and `close`,
+`remove_transport`, `configure` and the drop of the last handle return at once: each worker
+drains its queue and closes its transport when its route is dropped, and a direct sink's
+unfinished `close` moves to the spawner. The logger tracks these closes, and the next
+`flush` or `close` that can wait does. That `close` seals the queue, so a
+suspended `log_async` cannot keep the worker alive. Dropping the last handle does not wait,
+so a caller that gave up on a hung transport is not held.
 
 Combinators:
 
 - `Queued<E>`: transport, queue and one worker task. The only combinator that spawns. The
   worker takes whatever is waiting, up to a batch limit, with no timer.
 - `WriteSink<W: io::Write>`: a mutex around a writer, implementing `Sink<FormattedEntry>`
-  directly. No queue, no task, no async.
+  directly. No queue, no task, no async. A thread already inside a writer only tries the
+  lock, and the entry is dropped and counted when it is taken.
 - `Formatted<F, S>`, `LevelFilter<S>`, `Fanout<R>`, `Observed<S>` (stats and events).
 
 `LevelFilter` and `Fanout` require `E: Leveled`. `Queue` and `Transport` do not.

@@ -10,16 +10,18 @@ use std::{
 
 use futures::channel::mpsc as fmpsc;
 use futures::future::BoxFuture;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
 use winston_transport::{DynQueryHandle, TransportError};
 
 use crate::{
+    completion::{self, Completion, Reporter},
+    delivery::{is_delivering, mark_close},
     logger::TransportHandle,
     logger_levels::LoggerLevels,
     logger_transport::Backend,
     logger_transport::LoggerTransport,
-    queued::Queued,
+    queued::{Queued, WatchedQueue},
     sink::{Fanout, Offer, Sink},
 };
 
@@ -33,7 +35,9 @@ pub struct TransportStats {
     /// Entries successfully handed to the transport's mailbox.
     pub dispatched_total: u64,
     /// Entries dropped at the mailbox boundary because the mailbox was
-    /// full and the slot's [`OverflowPolicy`] selected a drop variant.
+    /// full and the slot's [`OverflowPolicy`](crate::OverflowPolicy) selected a
+    /// drop variant, or because the entry was logged by a thread that
+    /// [is delivering](crate::is_delivering) another and so cannot wait.
     pub dropped_total: u64,
     /// Entries lost when a `log_async` future was cancelled while this slot
     /// was backpressured — the awaiting `send` dropped before it enqueued
@@ -41,9 +45,12 @@ pub struct TransportStats {
     /// (policy drops); always 0 for sync `log` and when the `async-log`
     /// feature is off.
     pub cancelled_total: u64,
-    /// `log`, `flush` or `close` calls on the transport that returned
-    /// an error. The failed entry is not retried, and the transport keeps
-    /// receiving later entries.
+    /// Entries that reached the transport and were lost because the write
+    /// failed. A failed batch counts every entry in it. A failed `flush` or
+    /// `close` adds one, because the transport does not report how many entries
+    /// it affected. Failed entries are not retried, and the transport keeps
+    /// receiving later ones. For a direct sink, the entries it
+    /// [dropped](crate::Offer::Dropped); its failed flushes are not counted.
     pub failed_total: u64,
 }
 
@@ -65,8 +72,10 @@ impl TransportOp {
     }
 }
 
-/// Receives every failed transport call, on the transport's worker. It runs
-/// outside the logger, so it must not log through the logger it observes.
+/// Receives every failed transport call, on the transport's worker, once per
+/// call: a failed batch is one report. It runs
+/// outside the logger, so it must not log through the logger it observes: each
+/// failure would log an entry that fails in turn.
 pub type ErrorHook = Arc<dyn Fn(TransportOp, &TransportError) + Send + Sync>;
 
 #[derive(Default)]
@@ -79,16 +88,19 @@ pub(crate) struct TransportStatsInner {
 }
 
 impl TransportStatsInner {
-    pub(crate) fn record_failure(&self, op: TransportOp, err: &TransportError) {
-        let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
+    /// `lost` is how much the failure adds to `failed_total`.
+    pub(crate) fn record_failure(&self, op: TransportOp, lost: usize, err: &TransportError) {
+        let lost = lost as u64;
+        let before = self.failed_total.fetch_add(lost, Ordering::Relaxed);
+        let n = before + lost;
         if let Some(hook) = self.on_error.get() {
             hook(op, err);
             return;
         }
         let op = op.as_str();
-        // First failure, then every 1000th, so a dead sink does not flood stderr.
-        if n == 1 || n.is_multiple_of(1000) {
-            eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
+        // First failure, then once per 1000, so a dead sink does not flood stderr.
+        if before == 0 || before / 1000 != n / 1000 {
+            eprintln!("[winston] transport {op} failed (failed_total: {n}): {err}");
         }
     }
 
@@ -118,7 +130,7 @@ pub(crate) type TransportStatsMap = Arc<RwLock<HashMap<TransportHandle, Arc<Tran
 #[non_exhaustive]
 pub enum BackpressureEvent {
     /// The slot's mailbox transitioned from has-room to full. Subsequent
-    /// dispatches will trigger the slot's [`OverflowPolicy`].
+    /// dispatches will trigger the slot's [`OverflowPolicy`](crate::OverflowPolicy).
     Saturated { handle: TransportHandle },
     /// The slot's mailbox transitioned from full back to has-room.
     Recovered { handle: TransportHandle },
@@ -232,6 +244,9 @@ pub(crate) struct Route {
     /// Read side of the transport, extracted before the worker took ownership.
     pub(crate) query_handle: Option<Arc<dyn DynQueryHandle>>,
     pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
+    /// Set for a queued route. Its worker drains the queue and closes the
+    /// transport once `sink` is dropped, so it needs no call to close.
+    queue: Option<WatchedQueue>,
     /// Whether the transport wants a rendered line; see `TransportEntry::RENDERS`.
     pub(crate) renders: bool,
 }
@@ -266,17 +281,21 @@ pub(crate) fn build_route(
         let _ = stats.on_error.set(hook);
     }
 
-    let sink: Arc<dyn Sink<FormattedEntry>> = match backend {
-        Backend::Worker(builder) => Arc::new(Queued::spawn(
-            builder,
-            spawn_fn,
-            capacity,
-            overflow,
-            Some(handle),
-            stats,
-            Some(Arc::clone(event_senders)),
-        )),
-        Backend::Direct(inner) => Arc::new(Counted { inner, stats }),
+    let (sink, queue): (Arc<dyn Sink<FormattedEntry>>, _) = match backend {
+        Backend::Worker(builder) => {
+            let queued = Queued::spawn(
+                builder,
+                spawn_fn,
+                capacity,
+                overflow,
+                Some(handle),
+                stats,
+                Some(Arc::clone(event_senders)),
+            );
+            let queue = queued.watch();
+            (Arc::new(queued), Some(queue))
+        }
+        Backend::Direct(inner) => (Arc::new(Counted { inner, stats }), None),
     };
     Some(Arc::new(Route {
         handle,
@@ -284,6 +303,7 @@ pub(crate) fn build_route(
         format,
         query_handle,
         sink,
+        queue,
         renders,
     }))
 }
@@ -596,14 +616,6 @@ impl Routing {
     pub(crate) fn flush_all(&self) -> BoxFuture<'_, ()> {
         self.fanout.flush()
     }
-
-    /// Blocking [`flush_all`](Routing::flush_all).
-    pub(crate) fn flush_all_sync(&self) {
-        if self.routes.is_empty() {
-            return;
-        }
-        futures::executor::block_on(self.flush_all());
-    }
 }
 
 /// Most permissive severity any route admits, or `None` when some route
@@ -630,21 +642,127 @@ fn min_severity(
     max_severity
 }
 
-/// Tear down every route: flush and close each in parallel, then drop its
-/// stats entry. One slow transport doesn't compound shutdown latency for the
-/// others.
-pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
-    if routes.is_empty() {
-        return;
+/// The close of one route, as seen by callers that did not start it.
+#[derive(Clone)]
+pub(crate) enum Closing {
+    Queued(WatchedQueue),
+    /// Done when the sink's `close` has finished, or was abandoned.
+    Direct(Completion),
+}
+
+impl Closing {
+    pub(crate) fn is_done(&self) -> bool {
+        match self {
+            Closing::Queued(queue) => queue.worker_done.is_done(),
+            Closing::Direct(closed) => closed.is_done(),
+        }
     }
-    futures::future::join_all(routes.iter().map(|r| r.sink.close())).await;
-    let mut map = stats_map.write().unwrap();
-    for route in &routes {
-        map.remove(&route.handle);
+
+    pub(crate) async fn close(&self) {
+        match self {
+            Closing::Queued(queue) => queue.close().await,
+            Closing::Direct(closed) => closed.wait().await,
+        }
+    }
+
+    pub(crate) async fn flush(&self) {
+        match self {
+            Closing::Queued(queue) => queue.flush().await,
+            Closing::Direct(closed) => closed.wait().await,
+        }
     }
 }
 
-/// Blocking [`close_routes`].
-pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
-    futures::executor::block_on(close_routes(routes, stats_map));
+/// Routes that no longer receive entries and have to be closed.
+pub(crate) struct Retired {
+    /// A direct route carries the reporter of its close.
+    routes: Vec<(Arc<Route>, Option<Reporter>)>,
+    closing: Vec<Closing>,
+}
+
+impl Retired {
+    pub(crate) fn new(routes: Vec<Arc<Route>>) -> Self {
+        let mut closing = Vec::with_capacity(routes.len());
+        let routes = routes
+            .into_iter()
+            .map(|route| {
+                let reporter = match &route.queue {
+                    Some(queue) => {
+                        closing.push(Closing::Queued(queue.clone()));
+                        None
+                    }
+                    None => {
+                        let (reporter, closed) = completion::channel();
+                        closing.push(Closing::Direct(closed));
+                        Some(reporter)
+                    }
+                };
+                (route, reporter)
+            })
+            .collect();
+        Self { routes, closing }
+    }
+
+    /// One per route, for callers that come later.
+    pub(crate) fn closing(&self) -> &[Closing] {
+        &self.closing
+    }
+
+    /// Flush and close every route in parallel, then drop its stats entry. One
+    /// slow transport doesn't compound shutdown latency for the others.
+    pub(crate) async fn close(self, stats_map: &TransportStatsMap) {
+        let handles = self.handles();
+        futures::future::join_all(
+            self.routes
+                .into_iter()
+                .map(|(r, done)| close_route(r, done)),
+        )
+        .await;
+        forget_stats(&handles, stats_map);
+    }
+
+    /// Blocking [`close`](Retired::close). On a thread that is delivering an
+    /// entry it does not wait, because that thread can be the one that drains a
+    /// queue. [`closing`](Retired::closing) then tells when it is over.
+    pub(crate) fn close_sync(self, spawn_fn: &SpawnFn, stats_map: &TransportStatsMap) {
+        if self.routes.is_empty() {
+            return;
+        }
+        if !is_delivering() {
+            futures::executor::block_on(self.close(stats_map));
+            return;
+        }
+        let handles = self.handles();
+        for (route, done) in self.routes {
+            // A queued route is closed by its drop.
+            if done.is_some() {
+                let mut close = close_route(route, done).boxed();
+                if (&mut close).now_or_never().is_none() {
+                    spawn_fn(close);
+                }
+            }
+        }
+        forget_stats(&handles, stats_map);
+    }
+
+    fn handles(&self) -> Vec<TransportHandle> {
+        self.routes.iter().map(|(route, _)| route.handle).collect()
+    }
+}
+
+async fn close_route(route: Arc<Route>, done: Option<Reporter>) {
+    match done {
+        None => route.sink.close().await,
+        Some(done) => {
+            mark_close(route.sink.close()).await;
+            drop(done);
+        }
+    }
+}
+
+fn forget_stats(handles: &[TransportHandle], stats_map: &TransportStatsMap) {
+    let mut map = stats_map.write().unwrap();
+    for handle in handles {
+        map.remove(handle);
+    }
 }

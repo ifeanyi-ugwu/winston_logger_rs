@@ -1,7 +1,7 @@
 use logform::{FormattedEntry, LogInfo};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use winston::Logger;
+use winston::{Logger, LoggerTransport, TransportOp};
 use winston_transport::{Medium, Transport, TransportResult};
 
 /// Holds its first write until released, so later entries pile up in the queue.
@@ -83,4 +83,71 @@ fn a_flush_barrier_orders_after_the_batch() {
 
     let delivered: usize = batches.lock().unwrap().iter().sum::<usize>() + *singles.lock().unwrap();
     assert_eq!(delivered, 5, "flush returned before the batch was written");
+}
+
+/// Rejects every write, holding the first until released.
+struct Rejecting {
+    gate: Mutex<mpsc::Receiver<()>>,
+    calls: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Rejecting {
+    fn reject(&self, entries: usize) -> TransportResult<()> {
+        self.calls.lock().unwrap().push(entries);
+        Err(std::io::Error::other("rejected").into())
+    }
+}
+
+impl Transport for Rejecting {
+    const MEDIUM: Medium = Medium::Local;
+    const BATCHED: bool = true;
+
+    async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+        let _ = self.gate.lock().unwrap().recv();
+        self.reject(1)
+    }
+
+    async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
+        let _ = self.gate.lock().unwrap().recv();
+        self.reject(entries.len())
+    }
+
+    async fn flush(&mut self) -> TransportResult<()> {
+        Err(std::io::Error::other("flush failed").into())
+    }
+}
+
+#[test]
+fn a_failed_batch_counts_every_entry_and_reports_once() {
+    let (release, gate) = mpsc::channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logger = Logger::builder().build();
+    let handle = logger.add_transport(
+        LoggerTransport::new(Rejecting {
+            gate: Mutex::new(gate),
+            calls: Arc::clone(&calls),
+        })
+        .on_error({
+            let reports = Arc::clone(&reports);
+            move |op, _| reports.lock().unwrap().push(op)
+        }),
+    );
+
+    for i in 0..10 {
+        logger.log(LogInfo::new("info", format!("e{i}")));
+    }
+    drop(release);
+    logger.flush().unwrap();
+
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|&n| n > 1),
+        "nothing was batched: {calls:?}"
+    );
+    let mut expected = vec![TransportOp::Log; calls.len()];
+    expected.push(TransportOp::Flush);
+    assert_eq!(*reports.lock().unwrap(), expected);
+    // Ten entries, and one for the failed flush.
+    assert_eq!(logger.transport_stats(handle).unwrap().failed_total, 11);
 }
