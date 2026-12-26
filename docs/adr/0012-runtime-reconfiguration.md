@@ -26,13 +26,13 @@ starting point, not a specification: its behaviour is kept where it serves a cal
 - **`LoggerOptions` is used once.** Its fields are private and it is not `Clone`: clones share
   transports that can be attached only once, so applying a clone removed the live transport
   and attached nothing.
-
-There is no operation that resets every setting. Setting each one does it.
-
 - **A level name the table lacks counts as unset.** A transport then follows the logger, and
   the logger uses `info` if the table has it, or else the table's least severe level. The name
   is kept, so level and table can change in either order. It is reported on stderr where it is
-  set or the table changes. Node winston discards every entry here without a word.
+  set or the table changes. Node winston discards
+  every entry here and reports nothing.
+
+There is no operation that resets every setting. Setting each one does it.
 
 ## Consequences
 

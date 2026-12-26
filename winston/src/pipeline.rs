@@ -444,8 +444,8 @@ pub(crate) struct Routing {
     pub(crate) global_format: Option<Arc<FormatPipeline>>,
     pub(crate) global_level: Option<String>,
     pub(crate) levels: LoggerLevels,
-    /// Most permissive severity any route admits; `None` when nothing can be
-    /// pre-filtered. Derived from the fields above.
+    /// Most permissive severity any route admits; `None` when the level table is
+    /// empty and nothing is admitted. Derived from the fields above.
     min_severity: Option<u8>,
     /// Entries logged while there is no transport.
     pub(crate) hold: Arc<Hold>,
@@ -514,27 +514,30 @@ impl Routing {
         admits(self.min_severity, self.levels.get_severity(level))
     }
 
-    /// Report a logger level the table lacks. An unset level falling back is
-    /// not reported.
+    /// Report an empty table, or a logger level the table lacks. An unset level
+    /// falling back is not reported.
     pub(crate) fn report_unknown_level(&self) {
-        let Some(level) = self.global_level.as_deref() else {
+        let Some((used, _)) = self.levels.threshold(None) else {
+            report(format_args!(
+                "[winston] the level table is empty: nothing is logged"
+            ));
             return;
         };
-        if self.levels.get_severity(level).is_some() {
-            return;
-        }
-        match self.levels.threshold(None) {
-            Some((used, _)) => report(format_args!(
-                "[winston] level {level:?} is not in the level table; using {used:?}"
-            )),
-            None => report(format_args!(
-                "[winston] the level table is empty: nothing is logged"
-            )),
+        if let Some(level) = self.global_level.as_deref() {
+            if self.levels.get_severity(level).is_none() {
+                report(format_args!(
+                    "[winston] level {level:?} is not in the level table; using {used:?}"
+                ));
+            }
         }
     }
 
     /// Report each of `routes` whose own level the table lacks.
     pub(crate) fn report_unknown_route_levels(&self, routes: &[Arc<Route>]) {
+        // With an empty table there is no logger level to follow.
+        if self.levels.threshold(None).is_none() {
+            return;
+        }
         for level in routes.iter().filter_map(|route| route.level.as_deref()) {
             if self.levels.get_severity(level).is_none() {
                 report(format_args!(

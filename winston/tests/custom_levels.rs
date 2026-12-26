@@ -128,11 +128,13 @@ fn an_empty_table_admits_nothing() {
 }
 
 const CHILD: &str = "WINSTON_TEST_LEVEL_REPORT_CHILD";
+const RAN: &str = "child ran";
 
 /// What `case` writes to stderr, run in a process of its own.
 fn stderr_of(case: &str, body: fn()) -> String {
     if std::env::var(CHILD).as_deref() == Ok(case) {
         body();
+        eprintln!("{RAN}");
         std::process::exit(0);
     }
     let output = Command::new(std::env::current_exe().unwrap())
@@ -141,7 +143,10 @@ fn stderr_of(case: &str, body: fn()) -> String {
         .output()
         .unwrap();
     assert!(output.status.success());
-    String::from_utf8(output.stderr).unwrap()
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // A name matching no test runs nothing, which would report nothing.
+    assert!(stderr.contains(RAN), "{case} did not run: {stderr}");
+    stderr
 }
 
 #[test]
@@ -175,4 +180,41 @@ fn an_unset_level_is_not_reported() {
         logger.configure(LoggerOptions::new().levels(custom()));
     });
     assert!(!stderr.contains("level table"), "{stderr}");
+}
+
+#[test]
+fn configure_reports_what_it_changes() {
+    let stderr = stderr_of("configure_reports_what_it_changes", || {
+        let logger = Logger::builder()
+            .transport(LoggerTransport::new(MockTransport::new()).with_level("warn"))
+            .build();
+        logger.configure(LoggerOptions::new().level("nope"));
+        logger.configure(LoggerOptions::new().level("error"));
+        logger.configure(LoggerOptions::new().levels(custom()));
+        logger.configure(LoggerOptions::new().format(logform::json()));
+    });
+    for report in [
+        r#"level "nope" is not in the level table"#,
+        r#"level "error" is not in the level table"#,
+        r#"transport level "warn""#,
+    ] {
+        assert_eq!(stderr.matches(report).count(), 1, "{report}: {stderr}");
+    }
+}
+
+#[test]
+fn an_empty_table_is_reported_without_a_level() {
+    let stderr = stderr_of("an_empty_table_is_reported_without_a_level", || {
+        let transport = LoggerTransport::new(MockTransport::new()).with_level("warn");
+        Logger::builder()
+            .levels(HashMap::new())
+            .transport(transport)
+            .build();
+    });
+    assert_eq!(
+        stderr.matches("the level table is empty").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("transport level"), "{stderr}");
 }
