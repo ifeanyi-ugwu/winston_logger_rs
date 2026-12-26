@@ -9,7 +9,7 @@
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{
     header::{HeaderValue, RETRY_AFTER},
-    Client,
+    redirect, Client,
 };
 use serde_json::Value;
 use std::{
@@ -51,6 +51,17 @@ impl fmt::Display for HttpError {
 }
 
 impl Error for HttpError {}
+
+#[derive(Debug)]
+struct Redirected;
+
+impl fmt::Display for Redirected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the endpoint redirected the request, which the transport does not follow")
+    }
+}
+
+impl Error for Redirected {}
 
 fn is_permanent_status(status: u16) -> bool {
     (300..500).contains(&status) && status != 408 && status != 429
@@ -110,6 +121,7 @@ impl Sender {
             .entry(reqwest::header::CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
 
+        let requested = request.url().clone();
         let response = self.client.execute(request).await.map_err(|e| {
             let permanent = e.is_builder();
             if permanent {
@@ -118,6 +130,12 @@ impl Sender {
                 TransportError::other(e)
             }
         })?;
+        if response.url() != &requested {
+            // A client that follows redirects has already turned the POST into a
+            // GET without its body, so the answer says nothing about delivery.
+            return Err(TransportError::permanent(Redirected));
+        }
+
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -149,6 +167,7 @@ impl HttpTransport {
         let client = options.client.unwrap_or_else(|| {
             Client::builder()
                 .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
+                .redirect(redirect::Policy::none())
                 .build()
                 .expect("Failed to build HTTP client")
         });
@@ -527,6 +546,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_redirect_is_an_error_and_the_body_is_not_replayed_elsewhere() {
+        let (target_port, target) = scripted_server(vec![]);
+        let location = format!("{}/moved", url_of(target_port));
+        let (port, origin) = scripted_server(vec![(302, vec![("Location", location)])]);
+        let mut headers = HashMap::new();
+        headers.insert("X-Api-Key".to_string(), "secret".to_string());
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .build();
+
+        let err = transport
+            .log(entry("a"))
+            .await
+            .expect_err("302 is an error");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(302));
+        assert_eq!(origin.lock().unwrap().len(), 1);
+        assert!(
+            target.lock().unwrap().is_empty(),
+            "the redirect was followed"
+        );
+    }
+
+    #[tokio::test]
     async fn a_client_error_is_permanent_and_retry_does_not_repeat_it() {
         let (port, seen) = scripted_server(vec![(400, vec![]), (200, vec![])]);
         let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build());
@@ -621,6 +666,27 @@ mod tests {
         writer.close().await.expect("close");
 
         assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_follows_redirects_does_not_hide_a_lost_body() {
+        let (target_port, target) = scripted_server(vec![]);
+        let location = format!("{}/moved", url_of(target_port));
+        let (port, _) = scripted_server(vec![(302, vec![("Location", location)])]);
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .client(Client::new())
+            .build();
+
+        let err = transport.log(entry("a")).await.expect_err("redirected");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("redirected"), "{err}");
+        let target = target.lock().unwrap();
+        assert!(
+            target.iter().all(|s| s.body.is_empty()),
+            "the body moved on"
+        );
     }
 
     #[tokio::test]
