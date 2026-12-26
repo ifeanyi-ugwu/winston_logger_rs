@@ -436,3 +436,30 @@ impl Drop for CancelGuard<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winston_transport::{Medium, TransportResult};
+
+    struct Null;
+
+    impl Transport for Null {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closing_ends_the_worker_while_a_clone_is_kept() {
+        crate::test_support::finishes(|| {
+            let spawner = crate::pipeline::default_spawner();
+            let queue = Queued::new(Null, &spawner, 8, OverflowPolicy::Block);
+            let kept = queue.clone();
+            futures::executor::block_on(queue.close());
+            assert!(kept.inner.worker_done.is_done());
+        });
+    }
+}

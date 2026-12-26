@@ -2000,10 +2000,19 @@ mod tests {
         assert_eq!(got.len(), 200, "all 200 lines delivered exactly once");
     }
 
-    /// The flush has read the routes and not yet the closes in progress when the
-    /// route closes. The held lock keeps it there.
     #[test]
     fn a_flush_overtaken_by_a_close_waits_for_the_transport_to_close() {
+        overtaken_by_a_close(|logger| logger.flush().unwrap());
+    }
+
+    #[test]
+    fn a_flush_async_overtaken_by_a_close_waits_for_the_transport_to_close() {
+        overtaken_by_a_close(|logger| futures::executor::block_on(logger.flush_async()));
+    }
+
+    /// `flush` has read the routes and not yet the closes in progress when the
+    /// route closes. The held lock keeps it there.
+    fn overtaken_by_a_close(flush: fn(&Logger)) {
         struct SlowClose(Arc<AtomicBool>);
         impl Transport for SlowClose {
             const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
@@ -2019,7 +2028,7 @@ mod tests {
             }
         }
 
-        crate::test_support::finishes(|| {
+        crate::test_support::finishes(move || {
             let closed = Arc::new(AtomicBool::new(false));
             let logger = Logger::builder()
                 .transport(SlowClose(Arc::clone(&closed)))
@@ -2028,7 +2037,10 @@ mod tests {
             let mut closing = core.closing.lock();
             let flusher = std::thread::spawn({
                 let logger = logger.clone();
-                move || logger.flush().map(|()| closed.load(Ordering::SeqCst))
+                move || {
+                    flush(&logger);
+                    closed.load(Ordering::SeqCst)
+                }
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
 
@@ -2042,7 +2054,7 @@ mod tests {
             drop((routing, retired));
             drop(closing);
 
-            assert_eq!(flusher.join().unwrap(), Ok(true));
+            assert!(flusher.join().unwrap());
         });
     }
 

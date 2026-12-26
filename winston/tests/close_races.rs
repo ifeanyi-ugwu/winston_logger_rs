@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, OnceLock};
 use std::task::Poll;
 use winston::{FlushError, Logger, LoggerTransport, Offer, Sink};
-use winston_transport::{Medium, Transport, TransportResult};
+use winston_transport::{
+    DynQueryHandle, DynQuerySource, LogQuery, Medium, QuerySource, Queryable, Transport,
+    TransportResult,
+};
 
 type Action = Box<dyn FnOnce() + Send>;
 
@@ -48,8 +51,8 @@ fn entry() -> LogInfo {
     LogInfo::new("info", "x")
 }
 
-/// A flush that read the routes before the worker closed them must not keep
-/// their queues open while it waits for that close.
+/// The flushes start while the worker closes the logger, so some read the routes
+/// before that and some after.
 #[test]
 fn a_flush_that_races_a_workers_close_returns() {
     const FLUSHERS: usize = 6;
@@ -94,20 +97,27 @@ fn a_flush_that_races_a_workers_close_returns() {
     });
 }
 
+/// Calls `wait` when the worker has closed the logger with one entry still
+/// queued. The worker goes on when `wait` drops the sender.
+///
 /// The suspended future belongs to the caller's own thread, so nothing can
 /// finish it while the caller waits.
 #[cfg(feature = "async-log")]
-fn returns_with_a_suspended_log_async(wait: fn(&Logger)) -> (usize, bool) {
+fn returns_with_a_suspended_log_async(
+    wait: fn(&Logger, mpsc::Sender<std::convert::Infallible>),
+) -> (usize, bool) {
     use futures::FutureExt;
     finishes(move || {
         let (hand_over, handed_over) = mpsc::channel::<Logger>();
         let (started_tx, started) = mpsc::channel();
         let (ended_tx, ended) = mpsc::channel();
+        let (hold_worker, held) = mpsc::channel();
         let transport = Acting {
             on_log: Some(Box::new(move || {
                 started_tx.send(()).unwrap();
                 handed_over.recv().unwrap().close();
                 ended_tx.send(()).unwrap();
+                assert!(held.recv().is_err());
             })),
             ..Default::default()
         };
@@ -125,7 +135,7 @@ fn returns_with_a_suspended_log_async(wait: fn(&Logger)) -> (usize, bool) {
         hand_over.send(logger.clone()).unwrap();
         ended.recv().unwrap();
 
-        wait(&logger);
+        wait(&logger, hold_worker);
         let seen = (
             written.load(Ordering::SeqCst),
             closed.load(Ordering::SeqCst),
@@ -139,7 +149,10 @@ fn returns_with_a_suspended_log_async(wait: fn(&Logger)) -> (usize, bool) {
 #[test]
 fn close_returns_while_a_log_async_is_suspended() {
     assert_eq!(
-        returns_with_a_suspended_log_async(|logger| logger.close()),
+        returns_with_a_suspended_log_async(|logger, hold_worker| {
+            drop(hold_worker);
+            logger.close();
+        }),
         (2, true)
     );
 }
@@ -148,7 +161,10 @@ fn close_returns_while_a_log_async_is_suspended() {
 #[test]
 fn close_async_returns_while_a_log_async_is_suspended() {
     assert_eq!(
-        returns_with_a_suspended_log_async(|logger| block_on(logger.close_async())),
+        returns_with_a_suspended_log_async(|logger, hold_worker| {
+            drop(hold_worker);
+            block_on(logger.close_async());
+        }),
         (2, true)
     );
 }
@@ -156,7 +172,13 @@ fn close_async_returns_while_a_log_async_is_suspended() {
 #[cfg(feature = "async-log")]
 #[test]
 fn flush_writes_accepted_entries_while_a_log_async_is_suspended() {
-    let (written, _) = returns_with_a_suspended_log_async(|logger| logger.flush().unwrap());
+    use futures::FutureExt;
+    let (written, _) = returns_with_a_suspended_log_async(|logger, hold_worker| {
+        let mut flush = Box::pin(logger.flush_async());
+        assert!((&mut flush).now_or_never().is_none());
+        drop(hold_worker);
+        block_on(flush);
+    });
     assert_eq!(written, 2);
 }
 
@@ -193,6 +215,49 @@ fn every_refused_log_async_returns_while_the_transport_is_closing() {
 
         let_close.send(()).unwrap();
         closer.join().unwrap();
+    });
+}
+
+struct Unanswered;
+
+impl DynQueryHandle for Unanswered {
+    fn query(&self, _: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>> {
+        Ok(Box::new(Unanswered))
+    }
+}
+
+impl QuerySource for Unanswered {
+    async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+        futures::future::pending().await
+    }
+}
+
+impl Queryable for Acting {
+    fn query_handle(&self) -> Box<dyn DynQueryHandle> {
+        Box::new(Unanswered)
+    }
+}
+
+/// Nobody waits for the close, so the queue ends when its last sender is gone.
+#[test]
+fn a_running_query_does_not_keep_a_closed_transport_open() {
+    finishes(|| {
+        let (hand_over, handed_over) = mpsc::channel::<Logger>();
+        let (closed_tx, closed) = mpsc::channel();
+        let transport = Acting {
+            on_log: Some(Box::new(move || handed_over.recv().unwrap().close())),
+            on_close: Some(Box::new(move || closed_tx.send(()).unwrap())),
+            ..Default::default()
+        };
+        let logger = Logger::builder()
+            .transport(LoggerTransport::queryable(transport))
+            .build();
+        let options = LogQuery::new();
+        let mut query = Box::pin(logger.query(&options));
+        assert!(futures::FutureExt::now_or_never(&mut query).is_none());
+        logger.log(entry());
+        hand_over.send(logger.clone()).unwrap();
+        closed.recv().unwrap();
     });
 }
 
