@@ -100,7 +100,8 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 
 - `TransportError` is winston's own type. An `Err` from `log` is reported and the
   transport continues. `source()` and `downcast_ref` give the wrapped error, and
-  `TransportError::permanent` marks a failure that repeating the call cannot clear.
+  `TransportError::permanent` marks a failure that repeating the call cannot clear, and
+  `with_retry_after` carries the delay a destination asks for.
 - `Err` from `log`, `log_batch` or `flush` means that nothing from that call was delivered
   and that the transport holds no partial state from it. Repeating the call with the same
   input neither loses nor duplicates an entry, as far as the backend allows. A transport
@@ -226,9 +227,14 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 - **Errors go to an `on_error` hook**, defaulting to rate-limited stderr, and never
   through the logger. A failing console counts its own failure and does not report it.
 - **`Retry` is an opt-in wrapper** with a time limit per outage. The window opens at the
-  first failure and every call shares it. Once it is spent, each call makes one attempt,
+  first failure and every call shares it. Once it is spent, each call makes at most one attempt,
   so a full queue behind a dead endpoint does not hold `close` for the limit once per
   entry.
+  - A delay asked for by a transient error is never cut short below one hour. One that
+    does not fit the window ends the call at once, and calls of that kind are answered with
+    the error, without an attempt, until it has passed. Giving up without remembering it
+    would send the whole queue at an endpoint that asked to be left alone. The one-hour cap
+    keeps one bad value from stopping the log.
   - Writes and flushes have separate windows, because a write into a buffer or a flush of
     an empty one returns `Ok` while the endpoint is down.
   - An outage ends when a call of that kind succeeds. Any `Ok` from `flush` counts, since
@@ -241,7 +247,7 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
     leaves no such gap, unless the time between calls adds up to more than the limit.
   - A permanent error is never retried and does not change the outage: a transport may raise
     it before any I/O, so it says nothing about the endpoint.
-  - While no call succeeds, `close` waits for at most two windows, plus one attempt per call
+  - While no call succeeds, `close` waits for at most two windows, plus at most one attempt per call
     and one closing attempt that is not retried, unless the time between calls (for example
     a slow `on_error` hook) adds up to more than the limit. That restores a window, and so
     does each success, so an endpoint that fails on and off can hold it for longer too.

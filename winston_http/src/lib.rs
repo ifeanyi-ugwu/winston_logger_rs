@@ -46,7 +46,7 @@
 //!
 //! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
 //! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
-//! gets one attempt, so closing against an endpoint that hangs takes up to the
+//! gets one attempt unless the endpoint asked for a delay, so closing against an endpoint that hangs takes up to the
 //! number of queued batches times the timeout. Keep the timeout well below the
 //! `Retry` limit.
 
@@ -91,7 +91,8 @@ pub struct HttpError {
     /// The HTTP status code.
     pub status: u16,
     /// The delay from a `Retry-After` header given in seconds. A date is ignored.
-    /// [`Retry`](winston_transport::Retry) does not read it.
+    /// On a transient error [`Retry`](winston_transport::Retry) waits that long, up to
+    /// one hour.
     pub retry_after: Option<Duration>,
 }
 
@@ -255,7 +256,10 @@ impl Sender {
         Err(if is_permanent_status(err.status) {
             TransportError::permanent(err)
         } else {
-            TransportError::other(err)
+            match retry_after {
+                Some(delay) => TransportError::other(err).with_retry_after(delay),
+                None => TransportError::other(err),
+            }
         })
     }
 
@@ -834,6 +838,34 @@ mod tests {
             limited.downcast_ref::<HttpError>().unwrap().retry_after,
             Some(Duration::from_secs(7))
         );
+    }
+
+    #[tokio::test]
+    async fn retry_waits_as_long_as_the_endpoint_asks() {
+        let (port, seen) = scripted_server(vec![(429, vec![("Retry-After", "1".to_string())])]);
+        let transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+
+        let started = std::time::Instant::now();
+        retrying(transport)
+            .log(entry("a"))
+            .await
+            .expect("delivered");
+
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_delay_longer_than_the_window_stops_the_requests() {
+        let (port, seen) = scripted_server(vec![(429, vec![("Retry-After", "60".to_string())])]);
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
+
+        for message in ["a", "b"] {
+            let err = transport.log(entry(message)).await.expect_err("429");
+            assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(429));
+        }
+
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

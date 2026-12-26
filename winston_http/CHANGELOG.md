@@ -13,7 +13,7 @@ Releases before this file are recorded in the git tags and history.
 
 - `tokio_spawner`, for running the logger's workers on tokio.
 - `configure_client`, to adjust the `reqwest` client, for example for a private CA or a proxy.
-- `HttpError`, with the status code and `Retry-After` of a rejected request.
+- `HttpError`, with the status code and `Retry-After` of a rejected request. `Retry` waits out a `Retry-After` given in seconds, up to one hour.
 - `ingest_handle`, to accept batches from another transport.
 
 ### Changed

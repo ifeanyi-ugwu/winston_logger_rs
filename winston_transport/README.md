@@ -70,8 +70,14 @@ Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
 `Retry::new(transport, limit)` re-runs a failed `log`, `flush` or `log_batch` with
 doubling delays until it succeeds or `limit` passes, then returns the last error.
 
-- `limit` covers a whole outage, not one call. Once it is spent, each call makes one
-  attempt.
+- `limit` covers a whole outage, not one call. Once it is spent, each call makes at most
+  one attempt.
+- A transient error built `with_retry_after` asks for a delay. `Retry` pauses that long, or
+  for its backoff if longer. A delay longer than what is left of the window is not waited
+  out. Until it has passed, later calls of that kind do not reach the transport: each waits
+  out the rest if it fits its window, and otherwise returns the error. Entries written
+  meanwhile are lost and reported. A delay over one hour counts as one hour, and the
+  attempt made by `close` is not held back.
 - Writes and flushes have separate outages. An outage ends when a call of that kind
   succeeds, and any `Ok` from `flush` counts, whether or not there was something to flush.
 - It also ends when more than `limit` of idle time passes between the last transient
@@ -80,7 +86,7 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
   its caller drops half-way is not counted as idle either. Time between calls is idle,
   including the time a logger's `on_error` hook takes.
 - `Logger::close` waits for the queue to drain. While no call succeeds, that takes at most
-  twice `limit`, plus one attempt per call and one closing attempt that is not retried,
+  twice `limit`, plus at most one attempt per call and one closing attempt that is not retried,
   unless the time between calls (for example a slow `on_error` hook) adds up to more than
   `limit`. That restores a window, and so does each success, so an endpoint that fails on
   and off can take longer too.
@@ -88,7 +94,8 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
 - The wait works on any executor and does not block it. It does hold the transport's
   worker, so pair `Retry` with a `Remote` transport.
 - `limit` does not cut an attempt short. A transport that can hang needs its own timeout.
-- `initial_delay` (50 ms) and `max_delay` (5 s) tune the backoff.
+- `initial_delay` (50 ms) and `max_delay` (5 s) tune the backoff. Neither shortens a delay
+  the destination asks for.
 
 ## Copying between transports
 

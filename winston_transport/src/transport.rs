@@ -1,4 +1,4 @@
-use std::{any::Any, error::Error, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{any::Any, error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use logform::{FormattedEntry, LogInfo};
 
@@ -29,12 +29,15 @@ pub enum Medium {
 /// transport.
 ///
 /// An error is transient unless it is built with
-/// [`permanent`](TransportError::permanent). An error hook can reach the wrapped
-/// error with [`downcast_ref`](TransportError::downcast_ref).
+/// [`permanent`](TransportError::permanent). A transient one can carry how long the
+/// destination asked to be left alone, set with
+/// [`with_retry_after`](TransportError::with_retry_after). An error hook can reach the
+/// wrapped error with [`downcast_ref`](TransportError::downcast_ref).
 #[derive(Debug, Clone)]
 pub struct TransportError {
     source: Arc<dyn Error + Send + Sync + 'static>,
     permanent: bool,
+    retry_after: Option<Duration>,
 }
 
 impl TransportError {
@@ -50,6 +53,7 @@ impl TransportError {
         TransportError {
             source: Arc::new(e),
             permanent: false,
+            retry_after: None,
         }
     }
 
@@ -69,6 +73,19 @@ impl TransportError {
 
     pub fn is_permanent(&self) -> bool {
         self.permanent
+    }
+
+    /// Ask for the call not to be repeated until `delay` has passed, for a
+    /// destination that says how long to wait. [`Retry`](crate::Retry) honours it
+    /// on a transient error.
+    pub fn with_retry_after(mut self, delay: Duration) -> Self {
+        self.retry_after = Some(delay);
+        self
+    }
+
+    /// The delay set with [`with_retry_after`](TransportError::with_retry_after).
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 
     /// The wrapped error, if it is an `E`.
@@ -192,6 +209,8 @@ impl TransportEntry for LogInfo {
 ///   Batching belongs to the queue, through [`BATCHED`](Transport::BATCHED) and
 ///   [`log_batch`](Transport::log_batch). A `BufWriter` or a driver's socket
 ///   buffer is fine, and `flush` empties it.
+/// - When the destination says how long to wait, attach it to a transient error with
+///   [`TransportError::with_retry_after`].
 /// - Return [`TransportError::permanent`] for a failure that repeating the call
 ///   cannot clear, such as a rejected payload or bad credentials.
 /// - Optional setup, such as creating an index, must not fail a write.
@@ -469,5 +488,21 @@ mod tests {
         assert!(TransportError::permanent(fmt::Error).clone().is_permanent());
         assert!(!TransportError::other(fmt::Error).is_permanent());
         assert!(!TransportError::from("down").is_permanent());
+    }
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+
+    #[test]
+    fn rewrapping_an_error_keeps_its_delay() {
+        let delay = Duration::from_secs(7);
+        let err = TransportError::from("down").with_retry_after(delay);
+        assert_eq!(
+            TransportError::other(err.clone()).retry_after(),
+            Some(delay)
+        );
+        assert_eq!(TransportError::permanent(err).retry_after(), Some(delay));
     }
 }
