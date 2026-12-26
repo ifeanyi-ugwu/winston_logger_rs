@@ -120,11 +120,12 @@ if let Some(http) = err.downcast_ref::<winston_http::HttpError>() {
 `Retry` bounds the waiting between attempts, not the attempts. A `Retry-After`
 longer than what is left of its window stops requests until it has passed, and the
 batches written meanwhile are lost and reported: with a 30 s limit, a 60 s delay
-costs what is logged in the first 30 s of it. Once the window is
-spent, each queued batch still gets one attempt of up to `timeout`, so closing the
-Logger against an endpoint that hangs takes up to the number of queued batches times
-`timeout`. Set `timeout` well below the `Retry` limit, and expect a longer
-`close` when the queue is full.
+loses what is logged during it, unless logging pauses for longer than the limit.
+Once the window is spent, each queued batch still gets one attempt of up to
+`timeout` unless a requested delay is still running, so closing the Logger against
+an endpoint that hangs takes up to the number of queued batches times `timeout`.
+Set `timeout` well below the `Retry` limit, and expect a longer `close` when the
+queue is full.
 
 ## Runtimes
 

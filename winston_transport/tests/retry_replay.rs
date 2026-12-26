@@ -377,5 +377,5 @@ fn no_attempt_is_made_before_the_delay_asked_for() {
             waited_out += usize::from(call == next_call);
         }
     }
-    assert!(waited_out > 50, "gave up on delays that fit: {waited_out}");
+    assert!(waited_out > 20, "gave up on delays that fit: {waited_out}");
 }

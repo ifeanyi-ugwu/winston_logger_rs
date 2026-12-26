@@ -21,7 +21,8 @@ const MAX_HOLD: Duration = Duration::from_secs(60 * 60);
 ///
 /// An outage starts at the first failure, and its retries share one window of
 /// `limit`, however many calls fail during it. Once the window is spent, each
-/// call makes at most one attempt and returns its error, so a full queue behind a dead
+/// call makes at most one attempt and returns its
+/// error, so a full queue behind a dead
 /// endpoint drains at the cost of one attempt per call and `Logger::close` is
 /// not held up for `limit` per entry.
 ///
@@ -45,7 +46,8 @@ const MAX_HOLD: Duration = Duration::from_secs(60 * 60);
 /// or for its backoff if that is longer. A delay longer than what is left of the
 /// window is not waited out: the call returns the error. Until the delay has passed,
 /// later calls of the same kind do not reach the transport. Each waits out the rest
-/// if it fits its window, and otherwise returns the same error. An endpoint that
+/// if it fits its window, and otherwise returns the same error. A call held back this
+/// way counts as a transient failure, so it does not end the outage. An endpoint that
 /// usually asks for more than `limit` therefore loses the entries written during the
 /// delay, each reported as an error. A delay over one hour counts as one hour. The
 /// attempt made by `close` is not held back.

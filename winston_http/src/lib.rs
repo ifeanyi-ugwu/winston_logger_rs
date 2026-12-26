@@ -46,9 +46,9 @@
 //!
 //! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
 //! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
-//! gets one attempt unless the endpoint asked for a delay, so closing against an endpoint that hangs takes up to the
-//! number of queued batches times the timeout. Keep the timeout well below the
-//! `Retry` limit.
+//! gets one attempt unless the endpoint asked for a delay, so closing against an
+//! endpoint that hangs takes up to the number of queued batches times the
+//! timeout. Keep the timeout well below the `Retry` limit.
 
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{

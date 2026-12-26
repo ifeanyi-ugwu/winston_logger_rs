@@ -489,11 +489,6 @@ mod tests {
         assert!(!TransportError::other(fmt::Error).is_permanent());
         assert!(!TransportError::from("down").is_permanent());
     }
-}
-
-#[cfg(test)]
-mod retry_after_tests {
-    use super::*;
 
     #[test]
     fn rewrapping_an_error_keeps_its_delay() {
