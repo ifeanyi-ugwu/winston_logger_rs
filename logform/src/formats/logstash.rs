@@ -1,62 +1,62 @@
-use chrono::DateTime;
-use chrono::Utc;
-use serde_json::json;
-use serde_json::Value;
-use std::collections::HashMap;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{json, Map, Value};
 
 use crate::{Finalizer, LogInfo};
 
 pub struct LogstashFormat;
 
+/// Epoch values at or above this are milliseconds, below it seconds. As
+/// seconds it is the year 5138, as milliseconds 1973, so real log timestamps
+/// fall on the right side of it either way.
+const EPOCH_MILLIS_THRESHOLD: u64 = 100_000_000_000;
+
+fn rfc3339(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn epoch_to_rfc3339(value: i64) -> Option<String> {
+    let at = if value.unsigned_abs() >= EPOCH_MILLIS_THRESHOLD {
+        DateTime::<Utc>::from_timestamp_millis(value)
+    } else {
+        DateTime::<Utc>::from_timestamp(value, 0)
+    };
+    at.map(rfc3339)
+}
+
 impl Finalizer for LogstashFormat {
     fn finalize(&self, info: &LogInfo) -> Option<String> {
-        let mut logstash_object = json!({"@message": info.message});
-
-        // The timestamp is expected to be a String in the meta map. It lands in
-        // `@timestamp` and is excluded from `@fields` below.
+        // `@timestamp` comes from the `timestamp` entry: a string as is, an
+        // epoch number in seconds or milliseconds converted. Anything else
+        // falls back to the current time.
         let ts = match info.meta.get("timestamp") {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(num)) => {
-                if let Some(epoch_secs) = num.as_i64() {
-                    DateTime::<Utc>::from_timestamp(epoch_secs, 0)
-                        .map(|dt| dt.to_rfc3339())
-                        .unwrap_or_else(|| {
-                            eprintln!("Invalid epoch_secs for timestamp: {}", epoch_secs);
-                            Utc::now().to_rfc3339()
-                        })
-                } else {
-                    eprintln!("Non-i64 number for timestamp: {}", num);
-                    Utc::now().to_rfc3339()
-                }
-            }
-            Some(other) => {
-                eprintln!("Unexpected type for timestamp: {:?}", other);
-                Utc::now().to_rfc3339()
-            }
-            None => Utc::now().to_rfc3339(),
+            Some(Value::Number(num)) => num
+                .as_i64()
+                .or_else(|| num.as_f64().map(|f| f as i64))
+                .and_then(epoch_to_rfc3339)
+                .unwrap_or_else(|| rfc3339(Utc::now())),
+            _ => rfc3339(Utc::now()),
         };
-        logstash_object["@timestamp"] = json!(ts);
 
-        let mut fields = HashMap::new();
-        fields.insert("level".to_string(), json!(info.level.clone()));
+        // Inserting in sorted order gives the same output whether or not another
+        // crate in the build turns on serde_json's `preserve_order`.
+        let level = Value::String(info.level.clone());
+        let mut entries: Vec<(&str, &Value)> = info
+            .extra_meta()
+            .filter(|(key, _)| *key != "timestamp")
+            .collect();
+        entries.push(("level", &level));
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let fields: Map<String, Value> = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect();
 
-        for (key, value) in info.meta.iter() {
-            if key == "timestamp" {
-                continue;
-            }
-            fields.insert(key.to_string(), value.clone());
-        }
-
-        logstash_object["@fields"] = json!(fields);
-
-        // Handle serialization errors gracefully
-        match serde_json::to_string(&logstash_object) {
-            Ok(serialized) => Some(serialized),
-            Err(e) => {
-                eprintln!("LogstashFormat: failed to serialize logstash object: {}", e);
-                None
-            }
-        }
+        let mut object = Map::new();
+        object.insert("@fields".to_string(), Value::Object(fields));
+        object.insert("@message".to_string(), json!(info.message));
+        object.insert("@timestamp".to_string(), json!(ts));
+        serde_json::to_string(&Value::Object(object)).ok()
     }
 }
 
@@ -82,7 +82,47 @@ mod tests {
         assert_eq!(parsed["@fields"]["level"], "info");
     }
     use super::*;
-    use serde_json::Value;
+
+    fn stamp_of(timestamp: Value) -> String {
+        let mut info = LogInfo::new("info", "m");
+        info.meta.insert("timestamp", timestamp);
+        let out: Value = serde_json::from_str(&LogstashFormat.finalize(&info).unwrap()).unwrap();
+        out["@timestamp"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_extreme_epoch_values_do_not_overflow() {
+        for value in [
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(-1e300),
+            json!(1e300),
+        ] {
+            stamp_of(value);
+        }
+    }
+
+    #[test]
+    fn epoch_seconds_and_milliseconds_name_the_same_instant() {
+        assert_eq!(stamp_of(json!(1_714_564_800)), "2024-05-01T12:00:00.000Z");
+        assert_eq!(
+            stamp_of(json!(1_714_564_800_123_i64)),
+            "2024-05-01T12:00:00.123Z"
+        );
+    }
+
+    #[test]
+    fn fields_are_sorted_and_the_real_level_wins() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("zeta", 1)
+            .with_meta("level", "x")
+            .with_meta("alpha", 2);
+        let out = LogstashFormat.finalize(&info).unwrap();
+        assert!(
+            out.contains(r#""@fields":{"alpha":2,"level":"info","zeta":1}"#),
+            "{out}"
+        );
+    }
 
     #[test]
     fn test_logstash_format() {

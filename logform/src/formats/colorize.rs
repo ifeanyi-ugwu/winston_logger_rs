@@ -1,40 +1,22 @@
 use super::Format;
+use crate::utils::ansi::{self, Style};
 use crate::{config, LogInfo};
-use colored::*;
-use std::{collections::HashMap, sync::Once};
+use std::collections::HashMap;
 
-#[derive(Clone, Debug)]
-enum MixedColorType {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-impl MixedColorType {
-    fn as_vec(&self) -> Vec<String> {
-        match self {
-            MixedColorType::Single(color) => vec![color.clone()],
-            MixedColorType::Multiple(colors) => colors.clone(),
-        }
-    }
-}
-
-impl From<String> for MixedColorType {
-    fn from(value: String) -> Self {
-        MixedColorType::Single(value)
-    }
-}
-
-impl From<Vec<String>> for MixedColorType {
-    fn from(values: Vec<String>) -> Self {
-        MixedColorType::Multiple(values)
-    }
-}
-
-static INIT: Once = Once::new();
-
+/// Colours the level and, optionally, the message by level name.
+///
+/// Escape sequences are always emitted, whether or not stdout is a terminal and
+/// regardless of `NO_COLOR`; wrap the format in a condition of your own, or
+/// follow it with [`uncolorize`](crate::uncolorize), to drop them. Nothing
+/// process-wide is touched.
+///
+/// A colour is a whitespace-separated list of names, such as `"bold red"`, or a
+/// JSON array of such strings. The level is looked up with any colour already
+/// on it removed, so a second `colorize` or a following `pad_levels` still
+/// finds the original name.
 #[derive(Clone)]
 pub struct Colorizer {
-    all_colors: HashMap<String, MixedColorType>,
+    all_colors: HashMap<String, Style>,
     all: bool,
     level: bool,
     message: bool,
@@ -47,26 +29,17 @@ impl Default for Colorizer {
 }
 
 impl Colorizer {
-    fn init_colors() {
-        INIT.call_once(|| {
-            colored::control::set_override(true);
-        });
-    }
-
     pub fn new() -> Self {
-        Self::init_colors();
-
-        let all_colors = config::rust::colors()
-            .into_iter()
-            .map(|(key, value)| (key, value.into()))
-            .collect();
-
-        Self {
-            all_colors,
+        let mut colorizer = Self {
+            all_colors: HashMap::new(),
             all: false,
             level: true,
             message: false,
+        };
+        for (level, color) in config::common_colors() {
+            colorizer.set(level, &color);
         }
+        colorizer
     }
 
     pub fn with_all(mut self, all: bool) -> Self {
@@ -88,50 +61,48 @@ impl Colorizer {
         mut self,
         colors: T,
     ) -> Self {
-        Colorizer::add_colors(&mut self.all_colors, colors);
+        for (level, color) in colors {
+            self.add(level, color);
+        }
         self
     }
 
-    // Helper method to add a single color
     pub fn with_color(mut self, level: &str, color: serde_json::Value) -> Self {
-        let mut colors = HashMap::new();
-        colors.insert(level.to_string(), color);
-        Colorizer::add_colors(&mut self.all_colors, colors);
+        self.add(level.to_string(), color);
         self
     }
 
-    fn add_colors<T>(all_colors: &mut HashMap<String, MixedColorType>, colors: T)
-    where
-        T: IntoIterator<Item = (String, serde_json::Value)>,
-    {
-        for (level, color_val) in colors {
-            let color_entry: MixedColorType = match color_val {
-                serde_json::Value::String(color_str) => color_str.into(),
-                serde_json::Value::Array(color_arr) => color_arr
-                    .into_iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-                    .into(),
-                _ => {
-                    eprintln!("[logform::colorize] Warning: Invalid color configuration for level '{}': {:?}. Skipping.", level, color_val);
-                    continue;
-                }
-            };
-            all_colors.insert(level, color_entry);
+    fn add(&mut self, level: String, color: serde_json::Value) {
+        match color {
+            serde_json::Value::String(spec) => self.set(level, &spec),
+            serde_json::Value::Array(names) => {
+                let spec: Vec<&str> = names.iter().filter_map(|v| v.as_str()).collect();
+                self.set(level, &spec.join(" "));
+            }
+            other => eprintln!(
+                "[logform::colorize] invalid color for level '{level}': {other}. Skipping."
+            ),
         }
     }
 
-    fn colorize(&self, level: &str, message: &str) -> String {
-        if let Some(color_entry) = self.all_colors.get(level) {
-            color_entry
-                .as_vec()
-                .iter()
-                .fold(message.normal(), |msg, color| apply_color(msg, color))
-                .to_string()
-        } else {
-            message.to_string()
+    fn set(&mut self, level: String, spec: &str) {
+        let (style, unknown) = Style::parse(spec);
+        for name in unknown {
+            eprintln!("[logform::colorize] unknown color '{name}' for level '{level}'. Skipping.");
+        }
+        self.all_colors.insert(level, style);
+    }
+
+    fn colorize(&self, level: &str, text: &str) -> String {
+        match self.all_colors.get(ansi::strip(level).as_ref()) {
+            Some(style) => style.paint(text),
+            None => text.to_string(),
         }
     }
+}
+
+impl Format<LogInfo> for Colorizer {
+    type Out = LogInfo;
 
     fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
         let original_level = info.level.clone();
@@ -145,61 +116,6 @@ impl Colorizer {
     }
 }
 
-impl Format<LogInfo> for Colorizer {
-    type Out = LogInfo;
-
-    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
-        self.transform(info)
-    }
-}
-
-fn apply_color(message: impl Into<colored::ColoredString>, color: &str) -> colored::ColoredString {
-    let message = message.into();
-    match color {
-        "black" => message.black(),
-        "red" => message.red(),
-        "green" => message.green(),
-        "yellow" => message.yellow(),
-        "blue" => message.blue(),
-        "magenta" => message.magenta(),
-        "cyan" => message.cyan(),
-        "white" => message.white(),
-        "bright_black" => message.bright_black(),
-        "bright_red" => message.bright_red(),
-        "bright_green" => message.bright_green(),
-        "bright_yellow" => message.bright_yellow(),
-        "bright_blue" => message.bright_blue(),
-        "bright_magenta" => message.bright_magenta(),
-        "bright_cyan" => message.bright_cyan(),
-        "bright_white" => message.bright_white(),
-        "on_black" => message.on_black(),
-        "on_red" => message.on_red(),
-        "on_green" => message.on_green(),
-        "on_yellow" => message.on_yellow(),
-        "on_blue" => message.on_blue(),
-        "on_magenta" => message.on_magenta(),
-        "on_cyan" => message.on_cyan(),
-        "on_white" => message.on_white(),
-        "on_bright_black" => message.on_bright_black(),
-        "on_bright_red" => message.on_bright_red(),
-        "on_bright_green" => message.on_bright_green(),
-        "on_bright_yellow" => message.on_bright_yellow(),
-        "on_bright_blue" => message.on_bright_blue(),
-        "on_bright_magenta" => message.on_bright_magenta(),
-        "on_bright_cyan" => message.on_bright_cyan(),
-        "on_bright_white" => message.on_bright_white(),
-        "bold" => message.bold(),
-        "underline" => message.underline(),
-        "italic" => message.italic(),
-        "dimmed" => message.dimmed(),
-        "reversed" => message.reversed(),
-        "blink" => message.blink(),
-        "hidden" => message.hidden(),
-        "strikethrough" => message.strikethrough(),
-        _ => message,
-    }
-}
-
 pub fn colorize() -> Colorizer {
     Colorizer::new()
 }
@@ -207,51 +123,75 @@ pub fn colorize() -> Colorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use colored::control::set_override;
     use serde_json::json;
 
     #[test]
     fn test_colorizer_format() {
-        set_override(true);
-
         let colors = json!({"info": "blue", "error": ["red", "bold"]})
             .as_object()
             .unwrap()
             .clone();
-
         let colorizer = Colorizer::new()
             .with_all(true)
             .with_color("warning", json!(["yellow", "italic"]))
             .with_colors(colors);
 
-        let info = LogInfo::new("info", "Info message");
-        let result = colorizer.transform(info).unwrap();
-        assert!(result.level.contains("\x1b["), "Level should be colorized");
-        assert!(
-            result.message.contains("\x1b["),
-            "Message should be colorized"
-        );
+        let result = colorizer
+            .transform(LogInfo::new("info", "Info message"))
+            .unwrap();
+        assert_eq!(result.level, "\x1b[34minfo\x1b[0m");
+        assert_eq!(result.message, "\x1b[34mInfo message\x1b[0m");
 
-        let error_info = LogInfo::new("error", "Error message");
-        let result_error = colorizer.transform(error_info).unwrap();
-        assert!(
-            result_error.level.contains("\x1b["),
-            "Error level should be colorized"
-        );
-        assert!(
-            result_error.message.contains("\x1b["),
-            "Error message should be colorized"
-        );
+        let result = colorizer.transform(LogInfo::new("error", "E")).unwrap();
+        assert_eq!(result.level, "\x1b[1;31merror\x1b[0m");
 
-        let warning_info = LogInfo::new("warning", "Warning message");
-        let result_warning = colorizer.transform(warning_info).unwrap();
-        assert!(
-            result_warning.level.contains("\x1b["),
-            "Warning level should be colorized"
+        let result = colorizer.transform(LogInfo::new("warning", "W")).unwrap();
+        assert_eq!(result.level, "\x1b[3;33mwarning\x1b[0m");
+    }
+
+    #[test]
+    fn building_a_colorizer_leaves_the_hosts_colored_output_alone() {
+        use colored::Colorize;
+        colored::control::set_override(false);
+        let _ = (colorize(), crate::cli(), crate::pretty_print());
+        let host = "x".red().to_string();
+        colored::control::unset_override();
+        assert_eq!(host, "x", "a colorizer switched colour on for the process");
+    }
+
+    #[test]
+    fn string_form_accepts_several_names_and_grey() {
+        let c = Colorizer::new()
+            .with_color("a", json!("bold red"))
+            .with_color("b", json!("grey"));
+        assert_eq!(
+            c.transform(LogInfo::new("a", "")).unwrap().level,
+            "\x1b[1;31ma\x1b[0m"
         );
-        assert!(
-            result_warning.message.contains("\x1b["),
-            "Warning message should be colorized"
+        assert_eq!(
+            c.transform(LogInfo::new("b", "")).unwrap().level,
+            "\x1b[90mb\x1b[0m"
         );
+    }
+
+    #[test]
+    fn every_built_in_level_has_a_colour() {
+        let c = Colorizer::new();
+        for level in config::common_levels().keys() {
+            let out = c.transform(LogInfo::new(level.as_str(), "")).unwrap();
+            assert!(out.level.contains("\x1b["), "{level} is uncoloured");
+        }
+    }
+
+    #[test]
+    fn a_second_colorize_still_finds_the_level() {
+        let first = Colorizer::new().with_color("info", json!("green"));
+        let second = Colorizer::new()
+            .with_color("info", json!("bold"))
+            .with_message(true);
+        let info = first.transform(LogInfo::new("info", "m")).unwrap();
+        let out = second.transform(info).unwrap();
+        assert_eq!(out.message, "\x1b[1mm\x1b[0m");
+        assert!(out.level.contains("\x1b[1m"));
     }
 }

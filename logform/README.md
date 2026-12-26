@@ -1,311 +1,323 @@
-# `logform`
+# logform
 
-![Crates.io](https://img.shields.io/crates/v/logform)
-![Rust](https://img.shields.io/badge/rust-%E2%9C%94-brightgreen)
+[![Crates.io](https://img.shields.io/crates/v/logform)](https://crates.io/crates/logform)
+[![docs.rs](https://img.shields.io/docsrs/logform)](https://docs.rs/logform)
 
-A flexible log formatting library designed for chaining and composing log transformations in Rust.
+Composable log formats for Rust, modelled on JavaScript's
+[`logform`](https://github.com/winstonjs/logform). A format turns a log entry
+into another value: add a timestamp, colour the level, drop an entry, or render
+the entry as a string. Formats chain into a pipeline that the `winston` logger
+runs for each transport.
 
-## Overview
+```toml
+[dependencies]
+logform = "0.8.0-dev"
+```
 
-`logform` provides a powerful, extensible system to transform structured log messages via composable formatters called **Formats**. Each format implements a common `Format` trait, enabling flexible composition and transformation pipelines.
+Rust 1.88 or later (the oldest release the crate is built with).
 
-## Quick Start
+## Quick start
 
 ```rust
-use logform::{timestamp, colorize, align, Format, LogInfo};
+use logform::{json, timestamp, FinalizeExt, LogInfo};
 
-fn main() {
-    // Compose multiple formats using chaining
-    let formatter = timestamp()
-        .chain(colorize())
-        .chain(align());
+let format = timestamp().finalize(json());
 
-    let info = LogInfo::new("info", "Hello, logform!");
+let entry = format
+    .apply(LogInfo::new("info", "User logged in").with_meta("user_id", 12345))
+    .expect("no format dropped the entry");
 
-    // Apply the composed formatter
-    if let Some(transformed) = formatter.transform(info) {
-        println!("{}", transformed.message);
-    }
-}
+// {"level":"info","message":"User logged in","timestamp":"2024-05-01T12:00:00.123Z","user_id":12345}
+println!("{entry}");
+assert!(entry.to_string().contains(r#""user_id":12345"#));
 ```
 
-## `LogInfo` — Structured Log Data
+`timestamp()` is a transform: it takes a `LogInfo` and returns one with a
+`timestamp` entry added. `json()` is a terminal format: it renders the entry to
+a string. `finalize` joins the two into a `FormatPipeline`.
 
-At the core is the `LogInfo` struct representing a single log message:
+## Entries
+
+A `LogInfo` has a `level`, a `message` and ordered `meta` entries:
 
 ```rust
-pub struct LogInfo {
-    pub level: String,
-    pub message: String,
-    pub meta: std::collections::HashMap<String, serde_json::Value>,
-}
+use logform::LogInfo;
+use serde_json::json;
+
+let info = LogInfo::new("info", "User logged in")
+    .with_meta("user_id", 12345)
+    .with_meta("tags", json!(["a", "b"]));
+
+assert_eq!(info.meta["user_id"], json!(12345));
+assert_eq!(info.without_meta("tags").meta.len(), 1);
 ```
 
-### Common usage
+A metadata entry named `level` or `message` never replaces the entry's own
+level or message. Every built-in format leaves it out of the output.
 
-- Create a new `LogInfo`:
-
-  ```rust
-  let info = LogInfo::new("info", "User logged in");
-  ```
-
-- Add metadata fields:
-
-  ```rust
-  let info = info.with_meta("user_id", 12345)
-                 .with_meta("session_id", "abcde12345");
-  ```
-
-- Remove metadata:
-
-  ```rust
-  let info = info.without_meta("session_id");
-  ```
-
-- Access metadata:
-
-  ```rust
-  if let Some(serde_json::Value::Number(id)) = info.meta.get("user_id") {
-          // use id...
-  }
-  ```
-
-## The `Format` Trait
-
-A format maps an input to an output. A step that keeps the type (`timestamp`,
-`label`) has `Out = In`. A rendering step changes it: `json` takes a `LogInfo` and
-yields a `FormattedEntry`.
+`LogInfo` parses from the JSON that `json()` writes and from the text form
+`[LEVEL] message {key: value}`. One flat entry does not round-trip: when `meta`
+is the only metadata key and holds an object, it is read as the nested form
+`{level, message, meta}` and its keys become the metadata.
 
 ```rust
-pub trait Format<In> {
-    type Out;
+use logform::LogInfo;
 
-    /// `None` filters the entry out.
-    fn transform(&self, input: In) -> Option<Self::Out>;
-
-    /// Run `self`, then `next` on its output.
-    fn chain<F>(self, next: F) -> ChainedFormat<Self, F>
-    where
-        Self: Sized,
-        F: Format<Self::Out>;
-}
+let info: LogInfo = r#"{"level":"info","message":"hi","user":"alice"}"#.parse().unwrap();
+assert_eq!(info.meta["user"], "alice");
 ```
 
-- **Transform:** Modify or produce a new log from input.
-- **Filter (return `None`):** Skip processing or output for certain logs.
-- **Chaining:** Compose formats easily in sequence.
-
-## Composing Formats
-
-You can chain multiple formats using the `chain` method:
+The text form reads the last `{key: value, ...}` block on the line as
+metadata. Values are quoted strings, numbers, `true`, `false`, `null`, nested
+`{...}` and `[...]`, or bare text up to the next `,`:
 
 ```rust
-let combined = timestamp().chain(json()).chain(colorize());
+use logform::LogInfo;
+
+let info: LogInfo = "[INFO] use {x} then {k: 1, who: O'Brien, tags: [1, 2]}".parse().unwrap();
+assert_eq!(info.message, "use {x} then");
+assert_eq!(info.meta["k"], 1);
+assert_eq!(info.meta["tags"], serde_json::json!([1, 2]));
 ```
 
-Or use the `chain!` macro for succinct chaining of multiple formats:
+Each `{`, from the left, is tried as the start of the block, and the first one
+that reads cleanly to the end of the line is the block. Rules for a damaged
+line:
+
+- A trailing comma is ignored, an empty value is the empty string, and a pair
+  without a colon is dropped. Neither discards the rest of the block.
+- A `[` or `{` that is never closed makes its value bare text, and a missing
+  final `}` is tolerated.
+- Only whitespace and `. ; , }` may follow the block, and they are discarded:
+  `m {a: 1}.` has `a`. Other trailing text means the candidate was not the
+  block, and a line with no block is all message.
+- A block with no readable pair other than `{}` is not a block, so `fn {x}`
+  keeps its braces.
+- A message that ends in `{a: 1}` is read as metadata. The text form cannot
+  tell the two apart.
+- Braces inside a bare value are part of it when they balance
+  (`path: /users/{id}`, `dir: ${HOME}`). A lone `}` ends the block early:
+  `m {a: x}, b: 2}` has no block.
+- Past 32 braces on a line, only the first 16, the last 16 and the brace
+  closed by the last `}` are tried.
+- A line that is a whole JSON value but not an object, such as `[1]` or
+  `[true]`, is an error rather than a level. `[main]` reads as the level.
+- With an unclosed `{` and a colon in the message (`cfg {name: x {a: 1}`), the
+  first brace that reads to the end of the line is the block, so `name` is
+  `x {a: 1`.
+- A quote opens a string whenever a partner exists later on the line, even in
+  another pair: `{a: 'tis, b: dogs'}` is one value.
+
+The `serde` feature derives `Serialize` and `Deserialize` for `LogInfo` and
+`Meta` and adds `to_bytes` and `from_bytes`.
+
+## Formats and pipelines
+
+`Format<In>` maps an input to `Option<Out>`. `None` drops the entry.
 
 ```rust
-use logform::chain;
+use logform::{Format, LogInfo};
 
-let combined = chain!(timestamp(), json(), colorize());
-```
-
-Chaining stops early when any format returns `None` (useful for filtering logs).
-
-## Available Formats
-
-### `timestamp`
-
-Adds a timestamp to the log metadata.
-
-**Builder methods:**
-
-- `.with_format(&str)` — Customize timestamp display format (uses chrono formatting).
-- `.with_alias(&str)` — Add an alias field for the timestamp.
-
-```rust
-let ts = timestamp()
-    .with_format("%Y-%m-%d %H:%M:%S")
-    .with_alias("time");
-```
-
-### `simple`
-
-A minimal text formatter producing output like:
-
-```text
-level:    message { ...metadata... }
-```
-
-Respects padding stored in meta under `"padding"` to align levels nicely.
-
-### `json`
-
-Serializes the log info into a JSON string:
-
-```json
-{ "level": "info", "message": "User logged in", "user_id": 12345 }
-```
-
-### `align`
-
-Adds a tab character before the message, useful for aligned output.
-
-### `cli`
-
-Combines colorizing and padding:
-
-- Colors the level and/or message.
-- Pads messages for neat CLI output.
-- Configurable via builder methods like `.with_levels()`, `.with_colors()`, `.with_filler()`, and `.with_all()`.
-
-Example:
-
-```rust
-let cli_format = cli()
-    .with_filler("*")
-    .with_all(true);
-
-let out = cli_format.transform(info).unwrap();
-```
-
-### `colorize`
-
-Provides colorization for levels and messages via `colored` crate.
-
-Configurable options include:
-
-- `.with_all(bool)`
-- `.with_level(bool)`
-- `.with_message(bool)`
-- `.with_colors(...)` to specify colors for levels.
-
-### `uncolorize`
-
-Strips ANSI color codes from level and/or message.
-
-### `label`
-
-Adds a label either as a prefix to the message or into metadata.
-
-Builder:
-
-- `.with_label("MY_LABEL")`
-- `.with_message(true|false)` — if true, prefix message; else add to meta.
-
-### `logstash`
-
-Transforms the log info into a Logstash-compatible JSON string with fields like `@timestamp`, `@message`, and `@fields`.
-
-### `metadata`
-
-Collects metadata keys into a single key.
-
-Builder methods:
-
-- `.with_key(&str)` — metadata container key (default: `"metadata"`).
-- `.with_fill_except(Vec<&str>)` — exclude keys.
-- `.with_fill_with(Vec<&str>)` — include only these keys.
-
-### `ms`
-
-Adds time elapsed since the previous log message in milliseconds in the meta key `"ms"`.
-
-### `pad_levels`
-
-Pads the message to align levels uniformly.
-
-Configurable:
-
-- `.with_levels(...)`
-- `.with_filler(...)`
-
-### `pretty_print`
-
-Prettifies log output in a human-friendly format, optionally colorized.
-
-Builder:
-
-- `.with_colorize(bool)`
-
-### `printf`
-
-Customize the output with any formatting closure:
-
-```rust
-let printf_format = printf(|info| {
-    format!("{} - {}: {}",
-        info.level,
-        info.message,
-        serde_json::to_string(&info.meta).unwrap()
-    )
-});
-```
-
-## Filtering Logs
-
-A format can filter out unwanted logs by returning `None` from `transform`.
-
-Example:
-
-```rust
 struct IgnorePrivate;
 
 impl Format<LogInfo> for IgnorePrivate {
     type Out = LogInfo;
 
     fn transform(&self, info: LogInfo) -> Option<LogInfo> {
-        if let Some(private) = info.meta.get("private") {
-            use serde_json::Value;
-            if matches!(private, Value::Bool(true)) || private == "true" {
-                return None;
-            }
+        match info.meta.get("private") {
+            Some(serde_json::Value::Bool(true)) => None,
+            _ => Some(info),
         }
-        Some(info)
     }
 }
+
+assert!(IgnorePrivate.transform(LogInfo::new("info", "x")).is_some());
+assert!(IgnorePrivate
+    .transform(LogInfo::new("info", "x").with_meta("private", true))
+    .is_none());
 ```
 
-When chained, subsequent formats will not run if any upstream returns `None`.
+`chain` runs one format and then another on its output, so
+`timestamp().chain(label())` type-checks and `json().chain(timestamp())` does
+not. An `Option<F>` of a transform is a conditional transform, and an
+`Arc<dyn Format<..>>` is a shared one.
 
-## Extending `logform`
+### `finalize` or `chain`
 
-Implement `Format<In>` for custom transformations over any input type. `chain` checks that each step's output is the next step's input:
+End a pipeline with `finalize`:
 
 ```rust
-struct UpperCase;
+use logform::{colorize, simple, timestamp, FinalizeExt, Format, LogInfo};
 
-impl Format<String> for UpperCase {
-    type Out = String;
-
-    fn transform(&self, input: String) -> Option<String> {
-        if input.is_empty() {
-            None
-        } else {
-            Some(input.to_uppercase())
-        }
-    }
-}
+let format = timestamp().chain(colorize()).finalize(simple());
+let entry = format.apply(LogInfo::new("info", "ready")).unwrap();
+assert!(entry.to_string().starts_with("\x1b[32minfo\x1b[0m: ready"));
 ```
 
-Then chain with other formats for composable log processing.
+`finalize` keeps the transforms and the terminal as separate stages. A logger
+runs a global format's transforms once per entry and the terminal once per
+transport, so every transport sees the same timestamp and a structured
+transport, which renders nothing, still gets the enrichment.
 
-## Installation
+`chain` also accepts a terminal as its last step, and the result is a complete
+format, but the logger cannot separate the stages. As a global format it
+re-runs the whole chain for every rendering transport, so each stamps its own
+timestamp and `ms` counts from the previous transport's call, and a structured
+transport receives none of the chain's changes. Use `chain` for transforms and
+`finalize` for the step that renders.
 
-Add to your `Cargo.toml`:
+`into_pipeline()` makes a transform-only format a complete one, for a transport
+that stores structured entries.
 
-```toml
-[dependencies]
-logform = "0.5"
+## Available formats
+
+Transforms keep a `LogInfo`:
+
+| Format | Effect |
+|---|---|
+| `timestamp()` | Adds `timestamp`. |
+| `ms()` | Adds `ms`, the time since the previous entry, as `+250ms`. |
+| `label()` | Adds a `label` entry, or prefixes the message with `[label]`. |
+| `metadata()` | Moves entries under one key, optionally only some of them. |
+| `align()` | Prefixes the message with a tab. |
+| `pad_levels()` | Pads the message so levels of different length line up. |
+| `colorize()` | Wraps the level, and optionally the message, in ANSI colour. |
+| `uncolorize()` | Strips ANSI colour from the level and message. |
+| `passthrough()` | Returns the entry unchanged. |
+
+Terminals render a `LogInfo` to a string:
+
+| Format | Output |
+|---|---|
+| `json()` | One JSON object, keys sorted, metadata beside `level` and `message`. |
+| `simple()` | `level: message {"meta":"as json"}`. |
+| `printf(fn)` | Whatever the closure returns. |
+| `pretty_print()` | Multi-line, `util.inspect`-like, optionally coloured. |
+| `logstash()` | `@message`, `@timestamp` and `@fields`. |
+| `cli()` | Padded, coloured `level: message`. |
+
+### `timestamp`
+
+The default value is RFC 3339 in UTC with millisecond precision
+(`2024-05-01T12:00:00.123Z`). An entry that already has a `timestamp` keeps it.
+
+A [`strftime`](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)
+pattern regenerates the value on every entry and is checked when you set it,
+because a bad pattern would otherwise fail on a log call:
+
+```rust
+use logform::{timestamp, Format, LogInfo, TimeZone};
+
+let ts = timestamp()
+    .with_format("%Y-%m-%d %H:%M:%S")?
+    .with_timezone(TimeZone::Local)
+    .with_alias("time");
+
+let info = ts.transform(LogInfo::new("info", "x")).unwrap();
+assert_eq!(info.meta["time"], info.meta["timestamp"]);
+assert!(timestamp().with_format("%Q").is_err());
+# Ok::<(), logform::InvalidTimestampFormat>(())
 ```
 
-Or use cargo:
+Both the default and custom patterns use UTC unless you pick `TimeZone::Local`.
+JS `logform` formats custom patterns in local time.
 
-```bash
-cargo add logform
+### `colorize`
+
+```rust
+use logform::{colorize, Format, LogInfo};
+use serde_json::json;
+
+let colors = colorize()
+    .with_all(true)
+    .with_color("error", json!("bold red"))
+    .with_color("audit", json!(["underline", "grey"]));
+
+let out = colors.transform(LogInfo::new("error", "boom")).unwrap();
+assert_eq!(out.level, "\x1b[1;31merror\x1b[0m");
 ```
+
+A colour is a space-separated string or an array of names: `black`, `red`,
+`green`, `yellow`, `blue`, `magenta`, `cyan` and `white`, each also as
+`bright_red` and as a background, `on_red` and `on_bright_red`; `grey` and
+`gray` (bright black, foreground only); and the styles `bold`, `dim`,
+`italic`, `underline`, `blink`, `inverse` and `strikethrough`. An
+unknown name is reported on stderr and skipped. The default colours cover the `rust` and
+`cli` level sets in `logform::config`.
+
+`colorize` always emits escape sequences. It sets no global state and ignores
+`NO_COLOR` and whether stdout is a terminal; follow it with `uncolorize` for a
+sink that must not receive them. Level lookups ignore colour that is already on
+the level, so `pad_levels` and a second `colorize` can follow it.
+
+### `pad_levels` and `cli`
+
+```rust
+use logform::{pad_levels, Format, LogInfo};
+
+let padder = pad_levels().with_levels(["info", "error"]).with_filler("-");
+let out = padder.transform(LogInfo::new("info", "ready")).unwrap();
+assert_eq!(out.message, "--ready");
+```
+
+`cli()` combines the padder and the colorizer and is configured with
+`with_levels`, `with_filler`, `with_colors`, `with_all`, `with_level` and
+`with_message`.
+
+### `printf`
+
+```rust
+use logform::{printf, Finalizer, LogInfo};
+
+let format = printf(|info| format!("{} - {}", info.level, info.message));
+assert_eq!(format.finalize(&LogInfo::new("info", "hi")).unwrap(), "info - hi");
+```
+
+### `pretty_print`
+
+Strings print in single quotes with quotes, backslashes and control characters
+escaped, so a value cannot add a line to the output. Characters that reorder
+text or print as nothing are written as `\u{202e}` and the like, in keys and
+values alike: the soft hyphen (U+00AD), the combining grapheme joiner (U+034F),
+the line and paragraph separators and bidirectional controls (U+061C,
+U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F), the filler characters
+(U+115F, U+1160, U+17B4, U+17B5, U+3164, U+FFA0), the Mongolian selectors
+(U+180B to U+180F), the byte order mark (U+FEFF), the interlinear annotation
+marks (U+FFF9 to U+FFFB) and the tag block (U+E0000 to U+E007F). Variation
+selectors are kept.
+
+A key prints bare when it is a plain word and in single quotes when it is
+empty or holds whitespace, a control character, `:`, `,`, a quote, a backslash
+or a bracket, so a key cannot read as two fields.
+
+Colour sequences pass through only in the `level` and `message` values, the two
+fields `colorize` writes, and only when every parameter is one `colorize`
+emits, in plain decimal: reset, the styles above, and the 16 foreground and
+background colours. A colour still open at the end of a value is closed with a
+reset. Conceal (`ESC[8m`), extended colours (`ESC[38;5;Nm`), zero-padded codes
+(`ESC[031m`), any other sequence, and
+every sequence in a key or another value are printed with the escape character
+as `\x1b`.
+
+## Differences from JS `logform`
+
+- `errors` and `splat` have no equivalent: metadata holds JSON values, so a
+  format never receives an error object or a `util.format` argument list to
+  unpack.
+- `ms` prints `+250ms`, never `+2s`.
+- A custom `timestamp` pattern uses `strftime` syntax and UTC by default.
+- `json()` sorts keys and drops a metadata entry named `level` or `message`.
+
+## Features
+
+- `serde`: `Serialize` and `Deserialize` for `LogInfo` and `Meta`, `LogInfo::to_bytes` and
+  `LogInfo::from_bytes`.
+
+## Reference
+
+API documentation is on [docs.rs](https://docs.rs/logform); build it locally
+with `cargo doc --open -p logform`.
 
 ## License
 
-This project is licensed under the MIT License.
+MIT. See [LICENSE.md](LICENSE.md).

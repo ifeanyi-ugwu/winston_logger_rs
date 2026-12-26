@@ -19,6 +19,26 @@ pub trait Format<In> {
     }
 }
 
+/// A conditional transform: `None` leaves the entry unchanged.
+impl<I, F: Format<I, Out = I>> Format<I> for Option<F> {
+    type Out = I;
+
+    fn transform(&self, input: I) -> Option<I> {
+        match self {
+            Some(format) => format.transform(input),
+            None => Some(input),
+        }
+    }
+}
+
+impl<I, F: Format<I> + ?Sized> Format<I> for std::sync::Arc<F> {
+    type Out = F::Out;
+
+    fn transform(&self, input: I) -> Option<F::Out> {
+        (**self).transform(input)
+    }
+}
+
 pub struct ChainedFormat<F1, F2> {
     first: F1,
     next: F2,
@@ -100,6 +120,24 @@ mod tests {
         fn transform(&self, input: usize) -> Option<usize> {
             Some(input * 2)
         }
+    }
+
+    #[test]
+    fn an_absent_optional_format_passes_the_input_through() {
+        let on: Option<UpperCase> = Some(UpperCase);
+        let off: Option<UpperCase> = None;
+        assert_eq!(on.transform("a".to_string()), Some("A".to_string()));
+        assert_eq!(off.transform("a".to_string()), Some("a".to_string()));
+    }
+
+    #[test]
+    fn a_shared_boxed_format_is_a_format() {
+        let shared: std::sync::Arc<dyn Format<String, Out = String>> =
+            std::sync::Arc::new(UpperCase);
+        assert_eq!(
+            shared.chain(ReverseFormat).transform("ab".to_string()),
+            Some("BA".to_string())
+        );
     }
 
     #[test]

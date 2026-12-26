@@ -8,9 +8,13 @@ use super::{Adapter, Delivery, Encoder, Setup, Spec};
 use crate::workload::Event;
 
 fn logger(transport: LoggerTransport) -> Logger {
+    // The default timestamp has millisecond precision; the verifier requires microseconds.
+    let stamp = timestamp()
+        .with_format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .expect("a valid timestamp pattern");
     Logger::builder()
         .level("info")
-        .format(timestamp().finalize(json()))
+        .format(stamp.finalize(json()))
         .transport(transport)
         .build()
 }

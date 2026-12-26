@@ -27,12 +27,12 @@ impl PrettyPrinter {
         json_output.insert("level".to_string(), Value::String(info.level.clone()));
         json_output.insert("message".to_string(), Value::String(info.message.clone()));
 
-        for (key, value) in &info.meta {
+        for (key, value) in info.extra_meta() {
             json_output.insert(key.to_string(), value.clone());
         }
 
         let json_value = Value::Object(json_output);
-        format_json(&json_value, self.colorize)
+        format_json(&json_value, self.colorize, &["level", "message"])
     }
 }
 
@@ -49,6 +49,7 @@ pub fn pretty_print() -> PrettyPrinter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Format;
     use regex::Regex;
     use serde_json::{json, Value};
 
@@ -114,11 +115,11 @@ mod tests {
 
         // Ensure empty structures are formatted properly
         assert!(
-            message.contains("empty object: {}"),
+            message.contains("'empty object': {}"),
             "Empty objects should be formatted as '{{}}'"
         );
         assert!(
-            message.contains("empty array: []"),
+            message.contains("'empty array': []"),
             "Empty arrays should be formatted as '[]'"
         );
 
@@ -142,6 +143,91 @@ mod tests {
         assert!(message.contains("null: null"), "Should have null");
         assert!(message.contains("number: 1"), "Should have number");
         assert!(message.contains("extra_info: {"), "Should have extra_info");
+    }
+
+    #[test]
+    fn escape_characters_in_metadata_are_escaped_even_when_they_look_like_colour() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("k\x1b[8mey", "v\x1b[8malue")
+            .with_meta("plain", "\x1b[31mred");
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.contains("v\\x1b[8malue") && out.contains("k\\x1b[8mey"));
+    }
+
+    #[test]
+    fn colour_on_the_level_and_message_passes_through() {
+        let info = crate::colorize()
+            .with_all(true)
+            .transform(LogInfo::new("info", "m"))
+            .unwrap();
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(out.contains("level: '\x1b[32minfo\x1b[0m'"), "{out:?}");
+        assert!(out.contains("message: '\x1b[32mm\x1b[0m'"), "{out:?}");
+    }
+
+    #[test]
+    fn bidi_and_separator_characters_are_escaped_in_every_field() {
+        for c in [
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}', '\u{2029}',
+        ] {
+            let info =
+                LogInfo::new("info", format!("a{c}b")).with_meta(format!("k{c}"), format!("v{c}"));
+            let out = pretty_print().finalize(&info).unwrap();
+            assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
+            assert!(out.contains(&format!("\\u{{{:04x}}}", c as u32)));
+        }
+    }
+
+    #[test]
+    fn a_key_that_could_pass_for_two_fields_is_quoted() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("a: 1,  b", 2)
+            .with_meta("two words", 3)
+            .with_meta("plain_key-1.x", 4)
+            .with_meta("", 5);
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(out.contains("'a: 1,  b': 2"), "{out}");
+        assert!(out.contains("'two words': 3"), "{out}");
+        assert!(out.contains("\n  plain_key-1.x: 4"), "{out}");
+        assert!(out.contains("'': 5"), "{out}");
+    }
+
+    #[test]
+    fn zero_width_and_byte_order_characters_are_escaped_in_every_field() {
+        for c in ['\u{200b}', '\u{feff}'] {
+            let info =
+                LogInfo::new("info", format!("a{c}b")).with_meta(format!("k{c}"), format!("v{c}"));
+            let out = pretty_print().finalize(&info).unwrap();
+            assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
+        }
+    }
+
+    #[test]
+    fn only_the_codes_colorize_writes_pass_through_in_the_message() {
+        for (input, passes) in [
+            ("\x1b[31mred\x1b[0m", true),
+            ("\x1b[1;4;90mx\x1b[0m", true),
+            ("\x1b[8mhidden", false),
+            ("\x1b[38;5;196mx", false),
+            ("\x1b[m", false),
+            ("\x1b[999m", false),
+        ] {
+            let out = pretty_print()
+                .finalize(&LogInfo::new("info", input))
+                .unwrap();
+            assert_eq!(out.contains(input), passes, "{input:?} in {out:?}");
+        }
+    }
+
+    #[test]
+    fn the_real_level_wins_over_a_meta_entry() {
+        let info = LogInfo::new("info", "m").with_meta("level", "x");
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(
+            out.contains("level: 'info'") && !out.contains("'x'"),
+            "{out}"
+        );
     }
 
     #[test]

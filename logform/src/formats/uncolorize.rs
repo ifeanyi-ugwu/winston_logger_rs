@@ -1,6 +1,6 @@
 use super::Format;
+use crate::utils::ansi::strip;
 use crate::LogInfo;
-use regex::Regex;
 
 #[derive(Clone)]
 pub struct Uncolorize {
@@ -31,32 +31,19 @@ impl Uncolorize {
         self.message = strip_message;
         self
     }
-
-    pub fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
-        if self.level {
-            info.level = strip_colors(&info.level);
-        }
-        if self.message {
-            info.message = strip_colors(&info.message);
-        }
-        Some(info)
-    }
-}
-
-use std::sync::OnceLock;
-
-static STRIP_COLORS_REGEX: OnceLock<Regex> = OnceLock::new();
-
-fn strip_colors(input: &str) -> String {
-    let re = STRIP_COLORS_REGEX.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
-    re.replace_all(input, "").to_string()
 }
 
 impl Format<LogInfo> for Uncolorize {
     type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
-        self.transform(info)
+    fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
+        if self.level {
+            info.level = strip(&info.level).into_owned();
+        }
+        if self.message {
+            info.message = strip(&info.message).into_owned();
+        }
+        Some(info)
     }
 }
 
@@ -68,13 +55,10 @@ pub fn uncolorize() -> Uncolorize {
 mod tests {
     use super::super::colorize::colorize;
     use super::*;
-    use colored::control::set_override;
     use serde_json::json;
 
     #[test]
     fn test_uncolorize_formatter() {
-        set_override(true);
-
         let colors = vec![
             ("info".to_string(), json!(["blue"])),
             ("error".to_string(), json!(["red", "bold"])),

@@ -4,19 +4,16 @@ use logform::LogInfo;
 use record_filter::{Record, ValueRef};
 
 /// A log entry as a filter sees it: `level`, `message` and every meta key side
-/// by side. A meta key named `level` or `message` takes precedence, as in
-/// [`LogInfo::to_flat_value`].
+/// by side. The entry's own level and message take precedence over meta keys
+/// of the same name, as in [`LogInfo::to_flat_value`].
 pub struct EntryView<'a>(pub &'a LogInfo);
 
 impl Record for EntryView<'_> {
     fn get(&self, key: &str) -> Option<ValueRef<'_>> {
-        if let Some(value) = self.0.meta.get(key) {
-            return Some(ValueRef::from(value));
-        }
         let field = match key {
             "level" => &self.0.level,
             "message" => &self.0.message,
-            _ => return None,
+            _ => return self.0.meta.get(key).map(ValueRef::from),
         };
         Some(ValueRef::Str(Cow::Borrowed(field)))
     }
