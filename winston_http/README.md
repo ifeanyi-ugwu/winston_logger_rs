@@ -3,7 +3,7 @@
 ![Crates.io](https://img.shields.io/crates/v/winston_http)
 ![docs.rs](https://img.shields.io/docsrs/winston_http)
 
-A [winston](../winston) transport that POSTs log entries to an HTTP endpoint as JSON.
+A [winston](https://docs.rs/winston) transport that POSTs log entries to an HTTP endpoint as JSON.
 
 ```toml
 [dependencies]

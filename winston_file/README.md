@@ -1,10 +1,10 @@
 # winston_file
 
-A [winston](../winston) transport that appends log entries to one file, and can query
+A [winston](https://docs.rs/winston) transport that appends log entries to one file, and can query
 them back.
 
 For a new file per day or per size, use
-[`winston_daily_rotate_file`](../winston_daily_rotate_file).
+[`winston_daily_rotate_file`](https://docs.rs/winston_daily_rotate_file).
 
 ## Install
 

@@ -1,6 +1,6 @@
 # winston_streams
 
-Adapters between [winston](../winston) transports and
+Adapters between [winston](https://docs.rs/winston) transports and
 [WHATWG streams](https://crates.io/crates/whatwg_streams). The logger core does not
 depend on streams; this crate connects the two at the edge.
 

@@ -23,7 +23,7 @@ winston = "0.9"
 ## Quick start
 
 Console and file output, then a query. This is
-[`examples/quickstart.rs`](examples/quickstart.rs); run it with
+[`examples/quickstart.rs`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston/examples/quickstart.rs); run it with
 `cargo run -p winston --example quickstart`.
 
 ```rust
@@ -120,7 +120,7 @@ with `LoggerTransport::queryable`, which requires it to implement `Queryable`. T
 file transport reads its lines back as JSON and filters on `timestamp`, so give it
 `timestamp().finalize(json())` as above.
 
-**Formats.** Formats come from [logform](../logform). `timestamp().finalize(json())`
+**Formats.** Formats come from [logform](https://docs.rs/logform). `timestamp().finalize(json())`
 runs `timestamp` once per entry and renders per transport. `timestamp().chain(json())`
 is also a complete format, but as the logger's format it runs `timestamp` again for each
 transport that renders with it. A structured transport, or one with its own format,
@@ -135,7 +135,7 @@ does not close them while another handle remains.
 ## Write a transport
 
 A transport implements `log`. `flush`, `close` and `log_batch` have defaults. This is
-[`examples/custom_transport.rs`](examples/custom_transport.rs).
+[`examples/custom_transport.rs`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston/examples/custom_transport.rs).
 
 ```rust
 use std::sync::{Arc, Mutex};
@@ -199,8 +199,8 @@ another implements `Ingestible`.
 ## More
 
 - API docs: [docs.rs/winston](https://docs.rs/winston), or `cargo doc --open`.
-- Design: [ADR 0010](../docs/adr/0010-sink-algebra.md).
-- Examples: [`examples/`](examples/).
+- Design: [ADR 0010](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/docs/adr/0010-sink-algebra.md).
+- Examples: [`examples/`](https://github.com/ifeanyi-ugwu/winston_logger_rs/tree/main/winston/examples).
 
 ## License
 

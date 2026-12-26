@@ -1,10 +1,10 @@
 # winston_daily_rotate_file
 
-A [winston](../winston) transport that starts a new log file every day, hour or other
+A [winston](https://docs.rs/winston) transport that starts a new log file every day, hour or other
 period, or when the current one reaches a size. It can compress old files, delete them
 past a count, and ship them to another transport.
 
-For a single log file that can be queried, use [`winston_file`](../winston_file).
+For a single log file that can be queried, use [`winston_file`](https://docs.rs/winston_file).
 
 ## Install
 
@@ -123,7 +123,7 @@ entries to `log_batch`.
 
 `archive::ship_rotated_files` sends each rotated file to another transport and deletes
 it. The files must hold JSON lines, so log with the `json` format. Call it on a timer;
-[`examples/ship_to_mongodb.rs`](examples/ship_to_mongodb.rs) shows one pass into
+[`examples/ship_to_mongodb.rs`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston_daily_rotate_file/examples/ship_to_mongodb.rs) shows one pass into
 MongoDB.
 
 Delivery is at least once. A pass that fails partway leaves the file, and the next one
