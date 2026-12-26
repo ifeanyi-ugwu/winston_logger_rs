@@ -156,8 +156,8 @@ pub trait TransportEntry: Send + 'static {
     /// is passed whole, and `LogInfo` keeps `entry.info` alone.
     ///
     /// `entry.rendered` can be `None` even when [`RENDERS`](TransportEntry::RENDERS)
-    /// is `true`, such as when no format is set. An implementation with `RENDERS`
-    /// set to `false` should not read it.
+    /// is `true`, such as when no format is set. When `RENDERS` is `false` it is
+    /// always `None`.
     fn from_formatted(entry: FormattedEntry) -> Self;
 }
 

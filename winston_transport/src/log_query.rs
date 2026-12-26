@@ -117,13 +117,14 @@ pub trait IntoQueryTime {
     ///
     /// Text is resolved once, against the clock at the call:
     ///
-    /// - A relative time such as `1 hour ago`, `-1 hour` or `last week`. A quantity
-    ///   without a sign points to the future: `1 hour` is an hour ahead. A month
-    ///   counts as 30 days and a year as 365.
+    /// - A relative time such as `1 hour ago`, `-1 hour` or `last week`, in lower
+    ///   case. Without a minus sign, `last` or `ago` it points to the future:
+    ///   `1 hour` is an hour ahead. A month counts as 30 days and a year as 365.
     /// - `yesterday` is exactly 24 hours ago. `today` is the current instant, as `now`
     ///   is. Neither is midnight.
-    /// - A weekday name is midnight of today or of the next such day, never a past
-    ///   one.
+    /// - A weekday name is the midnight that starts today, if today is that day, or
+    ///   else the next such day. `monday` does not reach back to last Monday.
+    /// - A time alone, such as `12:30`, is that time today.
     /// - A date alone means midnight. It depends on the machine's local time zone, as
     ///   a date and time without an offset does; neither is read as UTC. Give an
     ///   offset, as in `2024-01-01T00:00:00Z`, to name a fixed instant.
@@ -223,8 +224,8 @@ impl LogQuery {
 
     /// Pass over the first `start` matches; with [`limit`](method@LogQuery::limit) this
     /// pages through results. Entries written between two reads shift the pages of a
-    /// descending query unless `until` is fixed. A query from [`new`](LogQuery::new)
-    /// that is reused keeps its window.
+    /// descending query unless `until` is fixed. [`new`](LogQuery::new) fixes it, so
+    /// build the query once and reuse it for every page.
     pub fn start(mut self, start: usize) -> Self {
         self.start = Some(start);
         self
