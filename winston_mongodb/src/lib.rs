@@ -37,8 +37,17 @@ use winston_transport::{
 /// since that can hold a password.
 #[derive(Clone)]
 pub struct MongoDBOptions {
+    /// A `mongodb://` or `mongodb+srv://` URI. It is read by the first operation that
+    /// needs the server, so an invalid one is a permanent error from that operation
+    /// and not from building the transport. Percent-encode reserved characters in the
+    /// user name, password and options. `serverSelectionTimeoutMS` here replaces the
+    /// 5 s default.
     pub connection_string: String,
+    /// The database that holds the collection.
     pub database: String,
+    /// The collection entries are written to and read from. Give them one of their
+    /// own: reading a document that has no date `timestamp` is an error, and so is
+    /// reading one without `level` or `message` in a query that names no `fields`.
     pub collection: String,
 }
 
@@ -102,6 +111,15 @@ struct Unconfirmed {
 }
 
 impl MongoDBTransport {
+    /// A transport with the default settings: a 10 s
+    /// [write timeout](MongoDBTransportBuilder::write_timeout), a 60 s
+    /// [retry window](MongoDBTransportBuilder::retry_window), automatic
+    /// [indexes](Self#indexes), no expiry and no text index. Use
+    /// [`builder`](Self::builder) to change them.
+    ///
+    /// It does not fail and does not connect. Call it inside the tokio runtime that is
+    /// to run the driver. A transport made outside one needs a tokio runtime current
+    /// wherever an operation is polled, and fails with a permanent error without it.
     pub fn new(options: MongoDBOptions) -> Self {
         Self::builder(
             options.connection_string,
@@ -111,6 +129,12 @@ impl MongoDBTransport {
         .finish()
     }
 
+    /// Starts a builder for a transport that opens its own client from
+    /// `connection_string`. Use [`builder_with_client`](Self::builder_with_client) for
+    /// a client you already have.
+    ///
+    /// Nothing is read or connected here. See
+    /// [`MongoDBOptions::connection_string`] for when the string is read.
     pub fn builder(
         connection_string: impl Into<String>,
         database: impl Into<String>,
@@ -166,6 +190,8 @@ impl MongoDBTransport {
     }
 }
 
+/// Settings for a [`MongoDBTransport`], from [`MongoDBTransport::builder`] or
+/// [`MongoDBTransport::builder_with_client`]. Every setting is optional.
 pub struct MongoDBTransportBuilder {
     connection: Connection,
     create_indexes: bool,

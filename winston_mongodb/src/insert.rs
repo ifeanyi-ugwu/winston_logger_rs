@@ -23,14 +23,22 @@ use crate::document::Unstorable;
 pub struct RejectedEntries {
     /// How many entries the write covered.
     pub total: usize,
+    /// The rejected entries, in batch order. Never empty in an error this crate
+    /// returns. An ingest handle that refuses a batch before sending it lists only the
+    /// entries it could not convert.
     pub rejected: Vec<RejectedEntry>,
 }
 
+/// One entry of a batch that MongoDB cannot store. It holds the position and not
+/// the entry, so keep the batch if you need the content.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RejectedEntry {
     /// The entry's position in the batch.
     pub index: usize,
+    /// Text for a person, not for matching on. It is this crate's reason for not
+    /// sending the entry, or the server's message and code. The server's message can
+    /// quote entry data, such as a duplicate key.
     pub reason: String,
 }
 
