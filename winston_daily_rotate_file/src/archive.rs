@@ -167,7 +167,13 @@ pub struct ShipStats {
     /// Files the target took that had lines that are not entries. Those lines
     /// are in a `.torn` file.
     pub side_files: usize,
+    /// The most recent failure counted in `ship_failures` during this pass, as the
+    /// file's path, the step that failed and the error. Earlier ones are not kept.
+    /// `None` if there was none.
     pub last_ship_error: Option<String>,
+    /// The most recent failure counted in `delete_failures` during this pass, as the
+    /// file's path and the error. The target already has that file's entries, and the
+    /// next pass sends them again. `None` if there was none.
     pub last_delete_error: Option<String>,
 }
 
