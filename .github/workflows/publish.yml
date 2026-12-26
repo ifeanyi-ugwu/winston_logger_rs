@@ -137,9 +137,17 @@ jobs:
           for entry in $TARGET_VERSIONS; do
             name="${entry%=*}"
             target="${entry#*=}"
-            published=$(curl -sf "https://crates.io/api/v1/crates/$name/versions" \
-              -H "User-Agent: publish-workflow (github.com/ifeanyi-ugwu/winston_logger_rs)" \
-              | jq -r '.versions[].num' 2>/dev/null || true)
+            versions="${RUNNER_TEMP:?}/versions.json"
+            status=$(curl -s -o "$versions" -w '%{http_code}' \
+              "https://crates.io/api/v1/crates/$name/versions" \
+              -H "User-Agent: publish-workflow (github.com/ifeanyi-ugwu/winston_logger_rs)" || true)
+            # Only 404 means never published: any other failure must not pass
+            # for it, or the checks below would be skipped.
+            case "$status" in
+              (200) published=$(jq -r '.versions[].num' "$versions") ;;
+              (404) published="" ;;
+              (*) echo "error: crates.io answered '$status' for $name"; exit 1 ;;
+            esac
             # A crate with no release has no baseline to compare against.
             [ -n "$published" ] && SEMVER_ARGS="$SEMVER_ARGS --package $name"
             if echo "$published" | grep -qx "$target"; then
