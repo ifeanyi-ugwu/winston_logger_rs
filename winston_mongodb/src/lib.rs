@@ -724,6 +724,20 @@ pub fn tokio_spawner() -> TokioSpawner {
     })
 }
 
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    /// The README's quickstart retries for 30 s, and its last attempt may start
+    /// one write timeout after that.
+    #[test]
+    fn the_retry_window_outlasts_a_retry_of_half_a_minute() {
+        let builder = MongoDBTransport::builder("mongodb://localhost", "db", "logs");
+        let retry_limit = Duration::from_secs(30);
+        assert!(builder.retry_window >= retry_limit + builder.connection.write_timeout);
+    }
+}
+
 // Gated behind `container-tests`: these spin up a real MongoDB via
 // testcontainers, so a normal `cargo test` neither compiles the testcontainers
 // dependency nor pulls the Docker image. Run with:

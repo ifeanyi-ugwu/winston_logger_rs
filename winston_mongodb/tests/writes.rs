@@ -74,6 +74,18 @@ async fn a_batch_with_a_rejected_entry_is_new_each_time_it_is_logged() {
 }
 
 #[tokio::test]
+async fn an_entry_logged_after_one_given_up_on_is_stored_beside_it() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::StoreThenHangUp(1));
+    let mut transport = transport(&server);
+
+    transport.log(entry("a")).await.unwrap_err();
+    transport.log(entry("b")).await.unwrap();
+
+    assert_eq!(server.state().messages(), ["a", "b"]);
+}
+
+#[tokio::test]
 async fn an_entry_equal_to_one_given_up_on_is_new_after_the_retry_window() {
     let server = FakeMongo::start();
     server.state().faults.push_back(Fault::StoreThenHangUp(1));
