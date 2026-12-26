@@ -1,5 +1,26 @@
+/// Logs one entry at `level`, to the global logger or to a logger given first.
+///
+/// - `log!(info, message)`
+/// - `log!(info, message, key = value, ...)`
+/// - `log!(@global, info, message, metadata)`
+/// - `log!(logger, info, message)`
+/// - `log!(logger, info, message, key = value, ...)`
+/// - `log!(logger, info, message, metadata)`
+///
+/// `metadata` is an expression such as `meta!(...)`. With the global logger and
+/// a metadata expression, a message that is a bare variable is read as the level
+/// of an explicit logger, so write `log!(@global, info, msg, fields)`.
 #[macro_export]
 macro_rules! log {
+    // `@` starts no expression, so this arm cannot capture an explicit logger.
+    (@global, $level:ident, $message:expr, $meta:expr) => {{
+        if $crate::is_level_enabled(stringify!($level)) {
+            let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+            let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
+            $crate::log(entry);
+        }
+    }};
+
     // First case: No logger, simple logging
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         if $crate::is_level_enabled(stringify!($level)) {
@@ -53,6 +74,10 @@ macro_rules! log {
 /// }
 /// ```
 ///
+/// With the global logger and a metadata expression, a message that is a bare
+/// variable is read as the level of an explicit logger, so write
+/// `log_async!(@global, info, msg, fields)`.
+///
 /// The level-gate is lazy (nothing is built when the level is off). While a
 /// `Block` transport is full the future holds the entry, and dropping the future
 /// then loses it for that transport. Opt-in behind the `async-log` feature; see
@@ -65,6 +90,17 @@ macro_rules! log {
 #[cfg(feature = "async-log")]
 #[macro_export]
 macro_rules! log_async {
+    // `@` starts no expression, so this arm cannot capture an explicit logger.
+    (@global, $level:ident, $message:expr, $meta:expr) => {{
+        async {
+            if $crate::is_level_enabled(stringify!($level)) {
+                let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+                let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
+                $crate::log_async(entry).await;
+            }
+        }
+    }};
+
     // Global logger, key-value metadata.
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         async {
