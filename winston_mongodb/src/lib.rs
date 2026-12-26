@@ -13,6 +13,7 @@ mod document;
 
 use std::{
     collections::HashMap,
+    fmt,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -76,11 +77,23 @@ struct LogDocumentWithId {
     meta: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug)]
+/// Where to store entries. Its `Debug` output leaves the connection string out,
+/// since that can hold a password.
+#[derive(Clone)]
 pub struct MongoDBOptions {
     pub connection_string: String,
     pub database: String,
     pub collection: String,
+}
+
+impl fmt::Debug for MongoDBOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MongoDBOptions")
+            .field("connection_string", &"<redacted>")
+            .field("database", &self.database)
+            .field("collection", &self.collection)
+            .finish()
+    }
 }
 
 /// MongoDB-backed `Transport`.
