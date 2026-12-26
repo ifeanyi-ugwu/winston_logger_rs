@@ -23,6 +23,8 @@ async fn an_unreadable_connection_string_is_not_quoted_in_the_error() {
         "mongodb+srv://user:hunter2?x@host/",
         "mongodb://user@host/?hunter2",
         "hunter2",
+        "mongodb://user:31337?appName=x@host",
+        "mongodb+srv://user:31337?appName=x@host",
     ] {
         let mut transport = MongoDBTransport::builder(uri, "db", "logs")
             .build()
@@ -31,8 +33,11 @@ async fn an_unreadable_connection_string_is_not_quoted_in_the_error() {
 
         let err = transport.log(entry).await.unwrap_err();
 
+        let printed = format!("{err} {err:?}");
+        for password in ["hunter2", "31337"] {
+            assert!(!printed.contains(password), "{printed}");
+        }
         assert!(err.is_permanent(), "{err}");
-        assert!(!format!("{err} {err:?}").contains("hunter2"), "{err:?}");
         assert!(err.to_string().contains("connection string"), "{err}");
     }
 }

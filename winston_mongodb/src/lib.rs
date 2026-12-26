@@ -256,7 +256,8 @@ impl MongoDBTransportBuilder {
     /// transport and its handles then work from any executor.
     ///
     /// Fails if [`expire_after`](Self::expire_after) is out of range. The
-    /// connection string is read by the first write.
+    /// connection string is read by the first write, which fails if it is not
+    /// valid. An `@` in an option has to be written `%40`.
     pub fn build(self) -> TransportResult<MongoDBTransport> {
         let applicable = Duration::from_secs(1)..=MAX_EXPIRY;
         if let Some(age) = self.connection.expire_after {

@@ -54,6 +54,9 @@ impl Connection {
             Source::Uri { uri, opened } => {
                 opened
                     .get_or_try_init(|| async {
+                        if hides_user_info(uri) {
+                            return Err(invalid());
+                        }
                         let mut options = ClientOptions::parse(uri).await.map_err(unreadable)?;
                         options
                             .server_selection_timeout
@@ -149,12 +152,24 @@ fn unreadable(error: mongodb::error::Error) -> TransportError {
         ErrorKind::DnsResolve { .. } => TransportError::other(io::Error::other(
             "the host in the connection string could not be resolved",
         )),
-        _ => TransportError::permanent(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the connection string is not valid; reserved characters in a user name or \
-             password must be percent-encoded",
-        )),
+        _ => invalid(),
     }
+}
+
+fn invalid() -> TransportError {
+    TransportError::permanent(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the connection string is not valid; reserved characters in a user name, \
+         password or option must be percent-encoded",
+    ))
+}
+
+/// Whether an unescaped `?` comes before the only `@`. In
+/// `user:31337?a=b@host` the driver takes `user:31337` for the host and port, and
+/// names them in its connection errors.
+fn hides_user_info(uri: &str) -> bool {
+    uri.split_once('?')
+        .is_some_and(|(before, after)| !before.contains('@') && after.contains('@'))
 }
 
 struct InRuntime<F> {
