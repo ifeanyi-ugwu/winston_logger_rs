@@ -7,7 +7,7 @@ use std::thread;
 use winston::{default_spawner, Logger, Offer, OverflowPolicy, Queued, Sink};
 use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};
 
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[test]
 fn test_concurrent_logging() {

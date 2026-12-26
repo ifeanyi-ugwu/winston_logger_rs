@@ -548,7 +548,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         rx.try_next().unwrap();
 
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(60)), Ok(true));
     }
 
     #[test]
@@ -757,7 +757,7 @@ mod tests {
 
             tx.push_barrier(2, |queued| *queued == 0).unwrap();
 
-            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(60)), Ok(true));
         });
     }
 

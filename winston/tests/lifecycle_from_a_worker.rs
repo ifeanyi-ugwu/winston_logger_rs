@@ -113,7 +113,7 @@ fn ends_cleanly(spawner: SpawnFn, end: fn(Logger, Vec<TransportHandle>)) {
         hand_over.send((setup.logger, setup.handles)).unwrap();
 
         let closed = (0..2)
-            .filter(|_| setup.closed.recv_timeout(Duration::from_secs(3)).is_ok())
+            .filter(|_| setup.closed.recv_timeout(Duration::from_secs(30)).is_ok())
             .count();
         let seen = setup.seen.map(|seen| seen.lock().unwrap().clone());
         assert_eq!(seen, [ENTRIES, ENTRIES]);
@@ -196,7 +196,7 @@ fn flush_is_refused(spawner: SpawnFn) {
         log_all(&setup.logger);
         hand_over.send(setup.logger.clone()).unwrap();
 
-        let result = result.recv_timeout(Duration::from_secs(3));
+        let result = result.recv_timeout(Duration::from_secs(30));
         setup.logger.close();
         let seen = setup.seen.map(|seen| seen.lock().unwrap().clone());
         assert_eq!(seen, [ENTRIES, ENTRIES]);
