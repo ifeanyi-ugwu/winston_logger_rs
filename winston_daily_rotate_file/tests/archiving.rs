@@ -1,0 +1,86 @@
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use common::{entry, gzip, line, messages, names, today, Capture};
+use futures::executor::block_on;
+use tempfile::TempDir;
+use winston_daily_rotate_file::{archive::ship_rotated_files, DailyRotateFile};
+use winston_transport::Transport;
+
+/// Rotates and compresses on one thread while another ships continuously.
+#[test]
+fn shipping_during_compression_delivers_each_entry_once() {
+    const ENTRIES: usize = 300;
+    let temp = TempDir::new().unwrap();
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    let rotation = transport.rotation_handle();
+    let target = Capture::default();
+    let done = Arc::new(AtomicBool::new(false));
+
+    let shipper = std::thread::spawn({
+        let (target, done) = (target.clone(), Arc::clone(&done));
+        move || loop {
+            let last = done.load(Ordering::SeqCst);
+            let stats = block_on(ship_rotated_files(&rotation, &target, 10)).unwrap();
+            assert_eq!(stats.ship_failures, 0, "{:?}", stats.last_ship_error);
+            assert_eq!(stats.delete_failures, 0, "{:?}", stats.last_delete_error);
+            if last {
+                break;
+            }
+        }
+    });
+    for i in 0..ENTRIES {
+        block_on(transport.log(entry(&i.to_string()))).unwrap();
+    }
+    block_on(transport.close()).unwrap();
+    done.store(true, Ordering::SeqCst);
+    shipper.join().unwrap();
+
+    let mut seen = target.0.lock().unwrap().clone();
+    for name in names(temp.path()) {
+        assert!(!name.ends_with(".gz"), "unshipped {name}");
+        seen.extend(messages(&temp.path().join(name)));
+    }
+    seen.sort_by_key(|m| m.parse::<usize>().unwrap());
+    let expected: Vec<String> = (0..ENTRIES).map(|i| i.to_string()).collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_compression_interrupted_by_a_crash_ships_once() {
+    let temp = TempDir::new().unwrap();
+    // Crash after the archive was completed, before the original was removed.
+    std::fs::write(temp.path().join("app.log.2000-01-01"), line("a")).unwrap();
+    gzip(&temp.path().join("app.log.2000-01-01.gz"), &line("a"));
+    // Crash while the archive was being written.
+    std::fs::write(temp.path().join("app.log.2000-01-02"), line("b")).unwrap();
+    std::fs::write(temp.path().join("app.log.2000-01-02.gz.tmp"), "partial").unwrap();
+    // Two different files whose names pair up.
+    std::fs::write(temp.path().join("app.log.2000-01-03"), line("c")).unwrap();
+    gzip(&temp.path().join("app.log.2000-01-03.gz"), &line("d"));
+
+    let transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    let target = Capture::default();
+    block_on(ship_rotated_files(
+        &transport.rotation_handle(),
+        &target,
+        10,
+    ))
+    .unwrap();
+
+    let mut shipped = target.0.lock().unwrap().clone();
+    shipped.sort();
+    assert_eq!(shipped, ["a", "b", "c", "d"]);
+    assert_eq!(names(temp.path()), [today("app.log")]);
+}

@@ -1,18 +1,12 @@
 //! Helpers for shipping rotated log files into a remote target.
 //!
-//! The legacy `Proxy<T>` pattern's atomic-rotate-and-archive role is split
-//! across three primitives in the new architecture:
+//! [`ship_rotated_files`] lists the files that are no longer active, drains each
+//! one into a target transport's ingest handle, and deletes it once the target
+//! has everything. Run it on a timer.
 //!
-//! 1. [`crate::DailyRotateRotationHandle::list_rotated_files`] — observe
-//!    which files are no longer active and safe to read.
-//! 2. [`winston_file::FileSource`] — open one of those files as a streaming
-//!    source of `LogInfo`.
-//! 3. [`winston_transport::DynIngestHandle`] — pump those entries into
-//!    a target transport (HTTP, MongoDB, …) as batches.
-//!
-//! [`ship_rotated_files`] composes all three: list, drain each file into the
-//! target, then delete the file on success. Run it on a timer for the legacy
-//! `ProxyTransport`'s "every N seconds" behavior.
+//! The pieces are usable on their own:
+//! [`crate::DailyRotateRotationHandle::list_rotated_files`],
+//! [`winston_file::FileSource`] and [`winston_transport::DynIngestHandle`].
 
 use std::{
     fs::File,
@@ -29,6 +23,9 @@ use crate::DailyRotateRotationHandle;
 /// One pass: list rotated files, drain each into `target`, delete on success.
 ///
 /// `batch_size` controls the per-`ingest` call size.
+///
+/// A file that is being compressed, or that another pass is shipping, is left for
+/// the next pass.
 ///
 /// On a per-file failure, the file is left in place — no delete. The function
 /// continues with the remaining files. Counts of successes and failures are
@@ -79,6 +76,9 @@ pub async fn ship_rotated_files(
     let mut stats = ShipStats::default();
 
     for path in files {
+        let Some(_claim) = rotation.claim(&path) else {
+            continue;
+        };
         match ship_one(&path, target, batch_size).await {
             Ok(n) => {
                 stats.entries_shipped += n;

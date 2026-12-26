@@ -1,12 +1,9 @@
 use chrono::{DateTime, Utc};
-use flate2::{write::GzEncoder, Compression};
 use logform::{FormattedEntry, LogInfo};
-use std::fs::{create_dir_all, File, OpenOptions};
 use std::future::Future;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -14,6 +11,7 @@ use winston_file::LineWriter;
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
+use crate::log_files::{Claim, LogFiles};
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,
@@ -44,42 +42,35 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// their batches are subject to the same rotation and never split a line.
 pub struct DailyRotateFile {
     active: Arc<Mutex<ActiveFile>>,
-    names: Arc<FileNames>,
-    active_path_shared: Arc<RwLock<PathBuf>>,
+    files: Arc<LogFiles>,
 }
 
 struct ActiveFile {
     writer: LineWriter,
     options: DailyRotateFileOptions,
-    names: Arc<FileNames>,
+    files: Arc<LogFiles>,
     /// The rendered date the file was opened for.
     date: String,
     retry_at: Option<Instant>,
-    file_path: PathBuf,
-    /// Shared with [`DailyRotateRotationHandle`]s for observing the current
-    /// active file.
-    active_path_shared: Arc<RwLock<PathBuf>>,
 }
 
 impl DailyRotateFile {
     pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
         let now = Utc::now();
-        let names = Arc::new(FileNames::new(&options)?);
-        let (file, path) = ActiveFile::create_file(&names, &now)?;
-        let active_path_shared = Arc::new(RwLock::new(path.clone()));
+        let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
+        if let Err(e) = files.recover() {
+            eprintln!("Failed to clean up after an interrupted compression: {e}");
+        }
 
         Ok(DailyRotateFile {
             active: Arc::new(Mutex::new(ActiveFile {
                 writer: LineWriter::new(file),
+                date: files.names().date(&now),
                 options,
-                date: names.date(&now),
-                names: Arc::clone(&names),
+                files: Arc::clone(&files),
                 retry_at: None,
-                file_path: path,
-                active_path_shared: Arc::clone(&active_path_shared),
             })),
-            names,
-            active_path_shared,
+            files,
         })
     }
 
@@ -96,43 +87,17 @@ impl DailyRotateFile {
     /// instance is no longer accessible.
     pub fn rotation_handle(&self) -> DailyRotateRotationHandle {
         DailyRotateRotationHandle {
-            names: Arc::clone(&self.names),
-            active_path: Arc::clone(&self.active_path_shared),
+            files: Arc::clone(&self.files),
         }
     }
 }
 
 impl ActiveFile {
-    fn create_file(names: &FileNames, now: &DateTime<Utc>) -> std::io::Result<(File, PathBuf)> {
-        create_dir_all(names.dir())?;
-
-        // Past every index in use for this date, even if lower ones are free:
-        // the index is what orders the files of one date.
-        let date = names.date(now);
-        let day = names.parse(&names.name(&date, 0)).map(|name| name.date);
-        let mut index = names
-            .scan()?
-            .into_iter()
-            .filter(|(_, name)| Some(name.date) == day)
-            .map(|(_, name)| name.index.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-
-        loop {
-            let path = names.dir().join(names.name(&date, index));
-            match OpenOptions::new().append(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((file, path)),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => index += 1,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     /// Write `lines`, rotating wherever one is due. `Err` means none of them was
     /// taken.
     fn write(&mut self, lines: impl IntoIterator<Item = String>) -> std::io::Result<()> {
         let now = Utc::now();
-        let date = self.names.date(&now);
+        let date = self.files.names().date(&now);
         let mut size = self.writer.get_ref().metadata()?.len();
         let mut chunk = String::new();
         let mut delivered = false;
@@ -177,16 +142,13 @@ impl ActiveFile {
             return false;
         }
         // The transport's next `flush` reaches only the new file.
-        let created = self
-            .writer
-            .sync()
-            .and_then(|()| Self::create_file(&self.names, now));
-        let (new_file, new_path) = match created {
+        let created = self.writer.sync().and_then(|()| self.files.advance(now));
+        let new_file = match created {
             Ok(created) => created,
             Err(e) => {
                 eprintln!(
                     "Failed to rotate log file, still writing to {}: {e}",
-                    self.file_path.display()
+                    self.files.active().display()
                 );
                 self.retry_at = Some(Instant::now() + ROTATION_RETRY);
                 return false;
@@ -194,136 +156,15 @@ impl ActiveFile {
         };
         self.retry_at = None;
         self.writer = LineWriter::new(new_file);
-        self.date = self.names.date(now);
-        let previous_file_path = std::mem::replace(&mut self.file_path, new_path.clone());
-        if let Ok(mut guard) = self.active_path_shared.write() {
-            *guard = new_path;
-        }
-
-        if self.options.zipped_archive {
-            if let Err(e) = Self::compress_file(&previous_file_path) {
-                eprintln!("Failed to compress log file: {}", e);
-            }
-        }
+        self.date = self.files.names().date(now);
 
         if let Some(max_files) = self.options.max_files {
-            if let Err(e) = self.cleanup_old_files(max_files) {
-                eprintln!("Failed to clean up old log files: {}", e);
-            }
+            self.files.prune(max_files);
         }
-
+        if self.options.zipped_archive {
+            self.files.compress_rotated();
+        }
         true
-    }
-
-    fn compress_file(file_path: &Path) -> std::io::Result<()> {
-        let mut counter = 0;
-
-        let base_name = file_path
-            .file_stem()
-            .unwrap_or_else(|| std::ffi::OsStr::new("compressed"));
-
-        let original_ext = file_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("");
-
-        loop {
-            let attempt_path = if counter == 0 {
-                if original_ext.is_empty() {
-                    file_path.with_file_name(format!("{}.gz", base_name.to_string_lossy()))
-                } else {
-                    file_path.with_file_name(format!(
-                        "{}.{}.gz",
-                        base_name.to_string_lossy(),
-                        original_ext
-                    ))
-                }
-            } else {
-                let unique_filename = if original_ext.is_empty() {
-                    format!("{}_{}.gz", base_name.to_string_lossy(), counter)
-                } else {
-                    format!(
-                        "{}.{}_{}.gz",
-                        base_name.to_string_lossy(),
-                        original_ext,
-                        counter
-                    )
-                };
-
-                file_path.with_file_name(unique_filename)
-            };
-
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&attempt_path)
-            {
-                Ok(gz_file) => {
-                    let input_file = File::open(file_path)?;
-                    let mut encoder = GzEncoder::new(gz_file, Compression::default());
-
-                    std::io::copy(&mut &input_file, &mut encoder)?;
-                    encoder.finish()?;
-
-                    std::fs::remove_file(file_path)?;
-
-                    return Ok(());
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    counter += 1;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn cleanup_old_files(&self, max_files: u32) -> std::io::Result<()> {
-        let mut log_files: Vec<PathBuf> = self
-            .names
-            .scan()?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-
-        if log_files.len() <= max_files as usize {
-            return Ok(());
-        }
-
-        // Newest first.
-        log_files.sort_by(|a, b| {
-            let a_time = a
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-            let b_time = b
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-            b_time.cmp(&a_time)
-        });
-
-        for old_file in log_files.iter().skip(max_files as usize) {
-            if old_file == &self.file_path {
-                continue;
-            }
-
-            if self.options.zipped_archive
-                && old_file.extension().and_then(|e| e.to_str()) != Some("gz")
-            {
-                if let Err(e) = Self::compress_file(old_file) {
-                    eprintln!("Failed to compress old file {}: {}", old_file.display(), e);
-                }
-            } else if let Err(e) = std::fs::remove_file(old_file) {
-                eprintln!("Failed to remove old file {}: {}", old_file.display(), e);
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -386,56 +227,28 @@ impl DynIngestHandle for DailyRotateIngestHandle {
     }
 }
 
-/// Long-lived handle the user keeps after the transport is consumed by the
-/// Logger's `WritableStream`. Use it to enumerate already-rotated (no longer
-/// active) log files for shipping/archiving.
+/// Handle for finding and shipping rotated log files. It outlives the transport,
+/// which the Logger consumes, so take it first.
 ///
-/// # Recommended pattern: ship rotated logs to a remote target
-///
-/// ```ignore
-/// # use winston_daily_rotate_file::DailyRotateFile;
-/// # use winston::Logger;
-/// # use winston_transport::Transport;
-/// let drf = DailyRotateFile::builder()
-///     .filename("/var/log/app.log")
-///     .max_files(10)
-///     .build()
-///     .unwrap();
-/// let rotation = drf.rotation_handle();   // pull this off before...
-/// let logger = Logger::builder().transport(drf).build();
-/// // ...the transport is moved.
-///
-/// // Periodically (e.g. on a timer):
-/// for path in rotation.list_rotated_files()? {
-///     // open `path` as a stream of LogInfo, pipe into your target
-///     // (HttpTransport / MongoDBTransport / etc.) via its ingest_handle,
-///     // then std::fs::remove_file(&path)?;
-/// }
-/// # Ok::<(), std::io::Error>(())
-/// ```
+/// [`ship_rotated_files`](crate::archive::ship_rotated_files) sends each rotated
+/// file to another transport and deletes it.
 pub struct DailyRotateRotationHandle {
-    names: Arc<FileNames>,
-    /// Shared with the live transport — `rotate()` updates this so the
-    /// listing always excludes the current active file even after rotations.
-    active_path: Arc<RwLock<PathBuf>>,
+    files: Arc<LogFiles>,
 }
 
 impl DailyRotateRotationHandle {
-    /// Returns paths of every rotated log file (plain or `.gz`) the transport
-    /// has produced and not yet been cleaned up by `max_files`. The currently
-    /// active file is excluded.
+    /// Paths of the rotated files, plain or `.gz`, in no particular order. The
+    /// active file is left out, and so is one that is being compressed, pruned or
+    /// shipped at the moment.
     ///
-    /// Files are returned in arbitrary order — sort by mtime if you want
-    /// oldest-first shipping.
+    /// A listed file can still be compressed or pruned before the caller opens
+    /// it. `ship_rotated_files` reserves each file against that.
     pub fn list_rotated_files(&self) -> std::io::Result<Vec<PathBuf>> {
-        let active = self.active_path.read().ok().map(|p| p.clone());
-        Ok(self
-            .names
-            .scan()?
-            .into_iter()
-            .map(|(path, _)| path)
-            .filter(|path| active.as_ref() != Some(path))
-            .collect())
+        self.files.rotated()
+    }
+
+    pub(crate) fn claim(&self, path: &std::path::Path) -> Option<Claim> {
+        self.files.claim(path)
     }
 }
 
@@ -524,7 +337,7 @@ impl DailyRotateFileBuilder {
 mod tests {
     use super::*;
     use chrono::Local;
-    use std::fs;
+    use std::fs::{self, File};
     use tempfile::TempDir;
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
     use winston_streams::TransportSink;
@@ -576,7 +389,7 @@ mod tests {
             .build()
             .unwrap();
         let mut active = transport.active.lock();
-        let log_file = active.file_path.clone();
+        let log_file = active.files.active();
 
         // A read-only descriptor stands in for a full disk: every write fails.
         active.writer = LineWriter::new(File::open(&log_file).unwrap());
@@ -584,7 +397,7 @@ mod tests {
         assert!(active.write(["refused\n".to_owned()]).is_err());
         assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
 
-        assert_eq!(active.file_path, log_file);
+        assert_eq!(active.files.active(), log_file);
         // Draining succeeds only when nothing is held.
         assert!(active.writer.drain().is_err());
     }
@@ -768,12 +581,7 @@ mod tests {
             .build()
             .expect("build transport");
 
-        let active = transport
-            .rotation_handle()
-            .active_path
-            .read()
-            .unwrap()
-            .clone();
+        let active = transport.files.active();
         let handle = transport.ingest_handle();
 
         futures::executor::block_on(async {
@@ -848,7 +656,7 @@ mod tests {
         );
 
         // None of the listed files should be the active path.
-        let active = rotation.active_path.read().unwrap().clone();
+        let active = rotation.files.active();
         for path in &rotated {
             assert_ne!(path, &active, "list must exclude the active file");
         }
