@@ -40,7 +40,7 @@ impl Finalizer for LogstashFormat {
         let mut fields = HashMap::new();
         fields.insert("level".to_string(), json!(info.level.clone()));
 
-        for (key, value) in info.meta.iter() {
+        for (key, value) in info.extra_meta() {
             if key == "timestamp" {
                 continue;
             }
@@ -83,6 +83,13 @@ mod tests {
     }
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn the_real_level_wins_over_a_metadata_entry() {
+        let info = LogInfo::new("info", "m").with_meta("level", "x");
+        let out: Value = serde_json::from_str(&LogstashFormat.finalize(&info).unwrap()).unwrap();
+        assert_eq!(out["@fields"]["level"], "info");
+    }
 
     #[test]
     fn test_logstash_format() {

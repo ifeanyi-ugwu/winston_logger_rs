@@ -12,7 +12,8 @@ impl Finalizer for JsonFormat {
 }
 
 /// A [`LogInfo`] as one object with the metadata beside `level` and `message`,
-/// serialized from borrows. A metadata entry under either name replaces it.
+/// serialized from borrows. A metadata entry named `level` or `message` is
+/// dropped in favour of the real one.
 struct Flat<'a>(&'a LogInfo);
 
 enum Field<'a> {
@@ -24,15 +25,11 @@ impl Serialize for Flat<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let info = self.0;
         let mut fields: SmallVec<[(&str, Field); 12]> = info
-            .meta
-            .iter()
+            .extra_meta()
             .map(|(key, value)| (key, Field::Value(value)))
             .collect();
-        for (key, text) in [("level", &info.level), ("message", &info.message)] {
-            if !info.meta.contains_key(key) {
-                fields.push((key, Field::Text(text)));
-            }
-        }
+        fields.push(("level", Field::Text(&info.level)));
+        fields.push(("message", Field::Text(&info.message)));
         // Sorted keys keep the output the same whether or not another crate in
         // the build turns on serde_json's `preserve_order`.
         fields.sort_unstable_by_key(|&(key, _)| key);
@@ -124,15 +121,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_sorted_and_metadata_replaces_level_and_message() {
+    fn keys_are_sorted_and_the_real_level_and_message_win() {
         let info = LogInfo::new("info", "replaced")
             .with_meta("zeta", 1)
             .with_meta("message", "from meta")
+            .with_meta("level", "from meta")
             .with_meta("alpha", 2);
 
         assert_eq!(
             JsonFormat.finalize(&info).unwrap(),
-            r#"{"alpha":2,"level":"info","message":"from meta","zeta":1}"#
+            r#"{"alpha":2,"level":"info","message":"replaced","zeta":1}"#
         );
     }
 

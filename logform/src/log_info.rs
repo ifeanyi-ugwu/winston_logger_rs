@@ -100,6 +100,15 @@ impl LogInfo {
         }
     }
 
+    /// The metadata entries that may be written beside `level` and `message`.
+    /// An entry named `level` or `message` is excluded: the entry's own level
+    /// and message always win, so every format renders the same fields.
+    pub fn extra_meta(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.meta
+            .iter()
+            .filter(|(key, _)| *key != "level" && *key != "message")
+    }
+
     pub fn to_value(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("level".to_string(), Value::String(self.level.clone()));
@@ -119,8 +128,7 @@ impl LogInfo {
         flat.insert("level".to_string(), Value::String(self.level.clone()));
         flat.insert("message".to_string(), Value::String(self.message.clone()));
 
-        // Merge all metadata fields at root level
-        for (key, value) in &self.meta {
+        for (key, value) in self.extra_meta() {
             flat.insert(key.to_string(), value.clone());
         }
 

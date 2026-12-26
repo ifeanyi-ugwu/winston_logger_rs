@@ -27,7 +27,7 @@ impl PrettyPrinter {
         json_output.insert("level".to_string(), Value::String(info.level.clone()));
         json_output.insert("message".to_string(), Value::String(info.message.clone()));
 
-        for (key, value) in &info.meta {
+        for (key, value) in info.extra_meta() {
             json_output.insert(key.to_string(), value.clone());
         }
 
@@ -177,6 +177,16 @@ mod tests {
             assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
             assert!(out.contains(&format!("\\u{{{:04x}}}", c as u32)));
         }
+    }
+
+    #[test]
+    fn the_real_level_wins_over_a_meta_entry() {
+        let info = LogInfo::new("info", "m").with_meta("level", "x");
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(
+            out.contains("level: 'info'") && !out.contains("'x'"),
+            "{out}"
+        );
     }
 
     #[test]
