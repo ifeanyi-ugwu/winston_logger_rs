@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{any::Any, error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
 use logform::{FormattedEntry, LogInfo};
 
@@ -39,11 +39,14 @@ pub struct TransportError {
 
 impl TransportError {
     /// Wrap any error type as a transient failure, one that repeating the call
-    /// may clear.
+    /// may clear. A `TransportError` is returned as it is, permanent or not.
     pub fn other<E>(e: E) -> Self
     where
         E: Error + Send + Sync + 'static,
     {
+        if let Some(already) = (&e as &dyn Any).downcast_ref::<TransportError>() {
+            return already.clone();
+        }
         TransportError {
             source: Arc::new(e),
             permanent: false,
@@ -52,14 +55,15 @@ impl TransportError {
 
     /// Wrap a failure that repeating the same call cannot clear, such as a
     /// rejected payload or bad credentials. [`Retry`](crate::Retry) returns it
-    /// without another attempt.
+    /// without another attempt. A `TransportError` keeps the error it wraps and
+    /// becomes permanent.
     pub fn permanent<E>(e: E) -> Self
     where
         E: Error + Send + Sync + 'static,
     {
         TransportError {
-            source: Arc::new(e),
             permanent: true,
+            ..Self::other(e)
         }
     }
 
@@ -420,6 +424,18 @@ mod tests {
         assert_eq!(direct, Some(io::ErrorKind::TimedOut));
         assert_eq!(through_source, Some(io::ErrorKind::TimedOut));
         assert!(err.downcast_ref::<fmt::Error>().is_none());
+    }
+
+    #[test]
+    fn wrapping_a_transport_error_again_keeps_its_kind_and_cause() {
+        let rejected = TransportError::permanent(io::Error::from(io::ErrorKind::InvalidData));
+        let wrapped = TransportError::other(rejected);
+        assert!(wrapped.is_permanent());
+        assert!(wrapped.downcast_ref::<io::Error>().is_some());
+
+        let made_permanent = TransportError::permanent(TransportError::other(fmt::Error));
+        assert!(made_permanent.is_permanent());
+        assert!(made_permanent.downcast_ref::<fmt::Error>().is_some());
     }
 
     #[test]
