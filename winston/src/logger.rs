@@ -892,6 +892,9 @@ impl Logger {
     /// A [`LoggerTransport`] can be attached once, its clones included. One that
     /// already was is skipped and reported on stderr, and if that leaves none of
     /// a non-empty list, the current transports stay.
+    /// A clone of a transport this logger already uses counts as attached, so it
+    /// does not carry over into the new set. To add a transport and keep the
+    /// others, use [`add_transport`](Logger::add_transport).
     ///
     /// The change applies to every handle on this logger, children included,
     /// and does nothing once the logger is closed.
