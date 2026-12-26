@@ -72,8 +72,11 @@ impl fmt::Debug for MongoDBOptions {
 /// with no other batch in between, then stores only what is missing.
 ///
 /// An entry MongoDB cannot store does not fail the others in its batch. They are
-/// stored, and the write returns a permanent [`RejectedEntries`]. Do not repeat
-/// that batch: it would store the others again.
+/// stored, and the write returns a permanent [`RejectedEntries`].
+///
+/// Do not repeat a batch after a permanent error, since the repeat counts as new
+/// entries. The others beside a rejected entry are stored, and so is a whole
+/// batch whose write concern the server cannot meet.
 ///
 /// # Indexes
 ///
@@ -317,10 +320,11 @@ impl Transport for MongoDBTransport {
         let written = connection
             .run_write(async { batch.insert(&connection.collection().await?).await })
             .await;
-        // A rejection settles every entry of the batch, as success does.
+        // `Retry` does not repeat a permanent error, so an equal batch after one
+        // is new, even if the server stored this one.
         let settled = match &written {
             Ok(()) => true,
-            Err(error) => error.downcast_ref::<RejectedEntries>().is_some(),
+            Err(error) => error.is_permanent(),
         };
         if settled {
             self.unconfirmed = None;

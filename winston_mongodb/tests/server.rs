@@ -49,6 +49,28 @@ impl Server {
         Self::with(version, &[], "").await
     }
 
+    /// A replica set of one.
+    async fn replica_set(version: &'static str) -> Self {
+        let server = Self::with(version, &["--replSet", "rs"], "").await;
+        let member = doc! { "_id": 0, "host": "127.0.0.1:27017" };
+        let config = doc! { "_id": "rs", "members": [member] };
+        server.admin(doc! { "replSetInitiate": config }).await;
+        let admin = server.client.database("admin");
+        let started = Instant::now();
+        loop {
+            let hello = admin.run_command(doc! { "hello": 1 }).await.unwrap();
+            if hello.get_bool("isWritablePrimary").unwrap() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{version}: no primary"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server
+    }
+
     /// `login` is `user:password@`, of a root user to create.
     async fn with(version: &'static str, args: &[&str], login: &str) -> Self {
         let mut image = Mongo::default()
@@ -199,10 +221,7 @@ async fn a_duplicate_id_is_recognized_on_every_kind_of_collection() {
 #[tokio::test]
 async fn a_replica_set_recognizes_a_duplicate_id_and_keeps_entries_apart() {
     for version in VERSIONS {
-        let server = Server::with(version, &["--replSet", "rs"], "").await;
-        let member = doc! { "_id": 0, "host": "127.0.0.1:27017" };
-        let config = doc! { "_id": "rs", "members": [member] };
-        server.admin(doc! { "replSetInitiate": config }).await;
+        let server = Server::replica_set(version).await;
 
         let mut retried = Retry::new(server.transport(), Duration::from_secs(30));
         retried.log_batch(entries(&["hit", "hit"])).await.unwrap();
@@ -321,6 +340,28 @@ async fn a_batch_reported_with_a_write_concern_error_is_stored_once() {
 
         transport.log_batch(entries(&["a", "b"])).await.unwrap();
         assert_eq!(server.messages().await, ["a", "b"], "{version}");
+    }
+}
+
+#[tokio::test]
+async fn equal_entries_are_each_stored_under_a_write_concern_that_cannot_be_met() {
+    for version in VERSIONS {
+        let server = Server::replica_set(version).await;
+        for (collection, w) in [("members", "3"), ("tag", "nosuch")] {
+            let uri = format!("{}&w={w}", server.uri);
+            let mut transport = MongoDBTransport::builder(uri, "db", collection)
+                .build()
+                .unwrap();
+
+            for _ in 0..3 {
+                let err = transport.log_batch(entries(&["hit"])).await.unwrap_err();
+                assert!(err.is_permanent(), "{version} w={w}: {err}");
+            }
+
+            let stored = server.db().collection::<Document>(collection);
+            let count = stored.count_documents(doc! {}).await.unwrap();
+            assert_eq!(count, 3, "{version} w={w}");
+        }
     }
 }
 
