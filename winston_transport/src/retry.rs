@@ -6,8 +6,7 @@ use std::{
 use futures::channel::oneshot;
 
 use crate::{
-    DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportError,
-    TransportResult,
+    DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportResult,
 };
 
 /// Shortest pause between attempts, so a zero delay cannot spin the worker.
@@ -15,19 +14,22 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 
 /// Retries a failed `log`, `log_batch` or `flush` with exponential backoff.
 ///
-/// An outage starts at the first failure and ends when a write succeeds. Its
-/// retries share one window of `limit`, however many calls fail during it.
-/// Once the window is spent, each call makes one attempt and returns its error,
-/// so a full queue behind a dead endpoint drains at the cost of one attempt per
-/// call and `Logger::close` is not held up for `limit` per entry. The success
-/// that ends the outage restores the full window. A `flush` ends only an outage
-/// that a `flush` started, because a transport with nothing to flush returns
-/// `Ok` while its endpoint is down.
+/// An outage starts at the first failure, and its retries share one window of
+/// `limit`, however many calls fail during it. Once the window is spent, each
+/// call makes one attempt and returns its error, so a full queue behind a dead
+/// endpoint drains at the cost of one attempt per call and `Logger::close` is
+/// not held up for `limit` per entry.
+///
+/// A success ends the outage, and the next failure gets a full window. A
+/// [permanent](crate::TransportError::permanent) error is returned at once and also ends
+/// it, because an endpoint that rejects an entry is reachable.
+///
+/// Writes (`log` and `log_batch`) and flushes have separate outages, because
+/// each can return `Ok` without reaching the endpoint: a write into a buffer, a
+/// flush of an empty one. When both fail, each spends its own window.
 ///
 /// `limit` bounds the waiting, not the attempts: a transport that can hang needs
 /// a timeout of its own.
-///
-/// A [permanent](TransportError::permanent) error is returned at once.
 ///
 /// A retry repeats the same call with the same input, which is safe for a
 /// transport that keeps the [error contract](Transport#errors). When the
@@ -45,18 +47,26 @@ pub struct Retry<T> {
     limit: Duration,
     initial_delay: Duration,
     max_delay: Duration,
-    outage: Option<Outage>,
+    write_outage: Outage,
+    flush_outage: Outage,
 }
 
-struct Outage {
-    since: Instant,
-    started_by: Op,
-}
+/// When the current run of failures began, if there is one.
+#[derive(Default)]
+struct Outage(Option<Instant>);
 
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Write,
-    Flush,
+impl Outage {
+    fn end(&mut self) {
+        self.0 = None;
+    }
+
+    /// What is left of the window after a failure, or `None` once it is spent.
+    fn remaining(&mut self, limit: Duration) -> Option<Duration> {
+        let now = Instant::now();
+        let since = *self.0.get_or_insert(now);
+        let remaining = limit.saturating_sub(now - since);
+        (!remaining.is_zero()).then_some(remaining)
+    }
 }
 
 impl<T> Retry<T> {
@@ -68,7 +78,8 @@ impl<T> Retry<T> {
             limit,
             initial_delay: Duration::from_millis(50),
             max_delay: Duration::from_secs(5),
-            outage: None,
+            write_outage: Outage::default(),
+            flush_outage: Outage::default(),
         }
     }
 
@@ -83,26 +94,6 @@ impl<T> Retry<T> {
     pub fn max_delay(mut self, delay: Duration) -> Self {
         self.max_delay = delay.max(MIN_DELAY);
         self
-    }
-
-    fn succeeded(&mut self, op: Op) {
-        if op == Op::Write || self.outage.as_ref().is_some_and(|o| o.started_by == op) {
-            self.outage = None;
-        }
-    }
-
-    /// What is left of the outage's window after `err`, or `None` if the call
-    /// must not be repeated.
-    fn remaining_after(&mut self, err: &TransportError, op: Op) -> Option<Duration> {
-        if err.is_permanent() {
-            return None;
-        }
-        let outage = self.outage.get_or_insert_with(|| Outage {
-            since: Instant::now(),
-            started_by: op,
-        });
-        let remaining = self.limit.saturating_sub(outage.since.elapsed());
-        (!remaining.is_zero()).then_some(remaining)
     }
 }
 
@@ -125,19 +116,23 @@ async fn sleep(duration: Duration) {
     }
 }
 
-/// Runs `$call` until it succeeds or may not be repeated. A macro because a
+/// Runs `$call` until it succeeds, fails for good or spends `$outage`'s window. A macro because a
 /// closure cannot return a future that borrows the `&mut` it is handed.
 macro_rules! retrying {
-    ($self:ident, $op:expr, $call:expr) => {{
+    ($self:ident, $outage:ident, $call:expr) => {{
         let mut delay = $self.initial_delay.min($self.max_delay);
         loop {
             match $call.await {
                 Ok(()) => {
-                    $self.succeeded($op);
+                    $self.$outage.end();
                     break Ok(());
                 }
+                Err(err) if err.is_permanent() => {
+                    $self.$outage.end();
+                    break Err(err);
+                }
                 Err(err) => {
-                    let Some(remaining) = $self.remaining_after(&err, $op) else {
+                    let Some(remaining) = $self.$outage.remaining($self.limit) else {
                         break Err(err);
                     };
                     sleep(delay.min(remaining)).await;
@@ -157,12 +152,12 @@ where
     const BATCHED: bool = T::BATCHED;
 
     async fn log(&mut self, entry: E) -> TransportResult<()> {
-        retrying!(self, Op::Write, self.inner.log(entry.clone()))
+        retrying!(self, write_outage, self.inner.log(entry.clone()))
     }
 
     async fn log_batch(&mut self, entries: Vec<E>) -> TransportResult<()> {
         if T::BATCHED {
-            return retrying!(self, Op::Write, self.inner.log_batch(entries.clone()));
+            return retrying!(self, write_outage, self.inner.log_batch(entries.clone()));
         }
         // The default `log_batch` keeps the entries written before a failure, so
         // repeating the batch would write them again.
@@ -173,7 +168,7 @@ where
     }
 
     async fn flush(&mut self) -> TransportResult<()> {
-        retrying!(self, Op::Flush, self.inner.flush())
+        retrying!(self, flush_outage, self.inner.flush())
     }
 
     async fn close(self) -> TransportResult<()> {
@@ -196,6 +191,7 @@ impl<T: Ingestible> Ingestible for Retry<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TransportError;
     use futures::executor::block_on;
     use logform::{FormattedEntry, LogInfo};
     use std::sync::{
@@ -310,7 +306,7 @@ mod tests {
     fn a_successful_write_restores_the_window() {
         let mut t = spent();
         t.limit = Duration::from_secs(5);
-        t.outage.as_mut().unwrap().since -= t.limit;
+        *t.write_outage.0.as_mut().unwrap() -= t.limit;
         t.inner.failures_left = 0;
         block_on(t.log(entry("x"))).unwrap();
 
@@ -325,6 +321,89 @@ mod tests {
         block_on(t.flush()).unwrap();
         block_on(t.log(entry("x"))).unwrap_err();
         assert_eq!(t.inner.attempts, 1);
+    }
+
+    /// Writes and flushes fail independently of each other.
+    struct Split {
+        log_fails: bool,
+        flush_fails: bool,
+        logs: usize,
+        flushes: usize,
+    }
+
+    impl Transport for Split {
+        const MEDIUM: Medium = Medium::Remote;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            self.logs += 1;
+            (!self.log_fails).then_some(()).ok_or("down".into())
+        }
+
+        async fn flush(&mut self) -> TransportResult<()> {
+            self.flushes += 1;
+            (!self.flush_fails).then_some(()).ok_or("down".into())
+        }
+    }
+
+    fn split(log_fails: bool, flush_fails: bool) -> Retry<Split> {
+        let inner = Split {
+            log_fails,
+            flush_fails,
+            logs: 0,
+            flushes: 0,
+        };
+        Retry::new(inner, Duration::from_millis(100)).initial_delay(Duration::from_millis(20))
+    }
+
+    #[test]
+    fn a_buffered_write_does_not_restore_the_window_of_a_failing_flush() {
+        let mut t = split(false, true);
+        let mut flushes_per_round = Vec::new();
+        for _ in 0..3 {
+            t.inner.flushes = 0;
+            block_on(t.log(entry("x"))).unwrap();
+            block_on(t.flush()).unwrap_err();
+            flushes_per_round.push(t.inner.flushes);
+        }
+        assert!(flushes_per_round[0] >= 2, "{flushes_per_round:?}");
+        assert_eq!(flushes_per_round[1..], [1, 1]);
+    }
+
+    #[test]
+    fn an_empty_flush_after_a_failed_one_does_not_restore_the_window_of_failing_writes() {
+        let mut t = split(true, true);
+        block_on(t.flush()).unwrap_err();
+        block_on(t.log(entry("x"))).unwrap_err();
+
+        t.inner.flush_fails = false;
+        block_on(t.flush()).unwrap();
+        t.inner.logs = 0;
+        block_on(t.log(entry("x"))).unwrap_err();
+        assert_eq!(t.inner.logs, 1);
+    }
+
+    #[test]
+    fn a_permanent_error_ends_the_outage() {
+        /// Gives the outcomes in order, then succeeds.
+        struct Scripted(std::vec::IntoIter<TransportError>);
+        impl Transport for Scripted {
+            const MEDIUM: Medium = Medium::Remote;
+
+            async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+                self.0.next().map_or(Ok(()), Err)
+            }
+        }
+        let limit = Duration::from_millis(50);
+        let rejected = TransportError::permanent(std::io::Error::other("rejected"));
+        let script = vec!["down".into(), rejected, "down".into()];
+        let mut t =
+            Retry::new(Scripted(script.into_iter()), limit).initial_delay(Duration::from_millis(1));
+
+        let err = block_on(t.log(entry("x"))).unwrap_err();
+        assert!(err.is_permanent());
+        thread::sleep(limit * 2);
+
+        block_on(t.log(entry("x"))).expect("the later failure has a window of its own");
     }
 
     #[test]

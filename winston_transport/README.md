@@ -68,8 +68,9 @@ Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
 doubling delays until it succeeds or `limit` passes, then returns the last error.
 
 - `limit` covers a whole outage, not one call. Once it is spent, each call makes one
-  attempt until a write succeeds.
-- A `TransportError::permanent` error is returned without a retry.
+  attempt until one succeeds. Writes and flushes have separate outages.
+- A `TransportError::permanent` error is returned without a retry. It ends the outage,
+  since an endpoint that rejects an entry is reachable.
 - The wait works on any executor and does not block it. It does hold the transport's
   worker, so pair `Retry` with a `Remote` transport.
 - `limit` does not cut an attempt short. A transport that can hang needs its own timeout.
