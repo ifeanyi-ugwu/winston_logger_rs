@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use winston_file::LineWriter;
+use winston_file::{report, LineWriter};
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
-use crate::log_files::{report, Claim, LogFiles};
+use crate::log_files::{Claim, LogFiles};
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,

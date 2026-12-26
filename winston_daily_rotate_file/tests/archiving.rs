@@ -155,6 +155,12 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
         line("complete").trim_end(),
     )
     .unwrap();
+    // Cut short, then ended by whatever opened the file next.
+    std::fs::write(
+        temp.path().join("app.log.2000-01-03"),
+        format!("{}{{\"level\n", line("ended")),
+    )
+    .unwrap();
     let transport = DailyRotateFile::builder()
         .filename(temp.path().join("app.log"))
         .build()
@@ -171,7 +177,8 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
     assert_eq!(stats.ship_failures, 0, "{:?}", stats.last_ship_error);
     let mut shipped = target.0.lock().unwrap().clone();
     shipped.sort();
-    assert_eq!(shipped, ["complete", "whole"]);
+    assert_eq!(shipped, ["complete", "ended", "whole"]);
+    assert_eq!(stats.torn_lines, 2);
     assert!(!torn.exists());
     assert_eq!(
         std::fs::read_to_string(temp.path().join("app.log.2000-01-01.torn")).unwrap(),

@@ -53,6 +53,11 @@ impl<W: Write> LineWriter<W> {
     pub fn get_ref(&self) -> &W {
         &self.out
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_output(&mut self, change: impl FnOnce(&mut W)) {
+        change(&mut self.out);
+    }
 }
 
 impl LineWriter<File> {

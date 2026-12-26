@@ -15,7 +15,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use winston_file::{set_aside, FileSource};
+use winston_file::{set_aside, FileSource, LineReader, Span};
 use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery};
 
 use crate::DailyRotateRotationHandle;
@@ -33,10 +33,11 @@ use crate::DailyRotateRotationHandle;
 /// which is the right behavior for periodic shipping.
 ///
 /// A file holding a line that is not a log entry ships nothing and is reported
-/// as a ship failure on every pass until the line is removed. The exception is a
-/// last line that was cut short, as a crash or a full disk leaves it: it is saved
-/// beside the log in `<file>.torn`, which `max_files` does not count, and then the
-/// entries before it ship.
+/// as a ship failure on every pass until the line is removed. The exception is the
+/// last line, which a crash or a full disk can cut short: it is saved beside the
+/// log in `<file>.torn`, which `max_files` does not count, and then the entries
+/// before it ship. A line longer than [`winston_file::MAX_LINE`] counts as not an
+/// entry.
 ///
 /// # Recommended periodic-shipping pattern
 ///
@@ -114,56 +115,51 @@ async fn ship_one(
 ) -> Result<(usize, bool), ShipError> {
     // A failed pass is repeated, so a file that would fail partway must fail
     // before any of it reaches the target.
-    let (length, torn) = split_torn_line(path)
-        .await
-        .map_err(|e| ShipError::Read(e.to_string()))?;
-    let mut check = open_rotated(path, length)?;
-    while check
-        .next_dyn()
-        .await
-        .map_err(|e| ShipError::Read(e.to_string()))?
-        .is_some()
-    {}
-    if let Some(line) = &torn {
+    let torn = check_lines(path).map_err(ShipError::Read)?;
+    if let Some(line) = torn {
         // Before shipping, for the same reason: this can fail on every pass.
-        set_aside(path, line).map_err(ShipError::SetAside)?;
+        set_aside(path, || open_content(path), &[line]).map_err(ShipError::SetAside)?;
     }
 
-    let receipt = pipe_to_ingest(open_rotated(path, length)?, target, batch_size)
-        .await
-        .map_err(|e| ShipError::Pipe(e.to_string()))?;
+    let receipt = pipe_to_ingest(
+        open_rotated(path, torn.map(|line| line.start))?,
+        target,
+        batch_size,
+    )
+    .await
+    .map_err(|e| ShipError::Pipe(e.to_string()))?;
     Ok((receipt.entries_shipped(), torn.is_some()))
 }
 
-/// The length of the file's content up to an incomplete last line, and that
-/// line. Without one, the length is all of it.
-async fn split_torn_line(path: &Path) -> std::io::Result<(u64, Option<Vec<u8>>)> {
-    let mut reader = open_content(path)?;
-    let mut length = 0;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line)? as u64;
-        if read == 0 {
-            return Ok((length, None));
+/// The last line, if it is not a log entry. Any other line that is not one is an
+/// error.
+fn check_lines(path: &Path) -> std::io::Result<Option<Span>> {
+    let mut reader = LineReader::new(open_content(path)?);
+    let mut bad = None;
+    let mut number = 0;
+    while let Some(line) = reader.next_line()? {
+        number += 1;
+        if line.is_blank() {
+            continue;
         }
-        // The last line may lack only its newline.
-        if !line.ends_with(b"\n") && !is_entry_or_blank(&line).await {
-            return Ok((length, Some(line)));
+        if let Some((number, _)) = bad {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line {number} is not a log entry"),
+            ));
         }
-        length += read;
+        if !line.is_entry() {
+            bad = Some((number, line.span));
+        }
     }
+    Ok(bad.map(|(_, line)| line))
 }
 
-async fn is_entry_or_blank(line: &[u8]) -> bool {
-    let reader = Box::new(std::io::Cursor::new(line.to_vec()));
-    let mut source = FileSource::from_reader(reader, LogQuery::all()).reject_unparseable();
-    source.next_dyn().await.is_ok()
-}
-
-/// The first `length` bytes of the file's content as a source of entries.
-fn open_rotated(path: &Path, length: u64) -> Result<Box<dyn DynQuerySource>, ShipError> {
-    let reader = open_content(path).map_err(ShipError::Open)?.take(length);
+/// The file's content, up to `end` if given, as a source of entries.
+fn open_rotated(path: &Path, end: Option<u64>) -> Result<Box<dyn DynQuerySource>, ShipError> {
+    let reader = open_content(path)
+        .map_err(ShipError::Open)?
+        .take(end.unwrap_or(u64::MAX));
     Ok(Box::new(
         FileSource::from_reader(Box::new(reader), LogQuery::all()).reject_unparseable(),
     ))
@@ -201,7 +197,7 @@ pub struct ShipStats {
 #[derive(Debug)]
 enum ShipError {
     Open(std::io::Error),
-    Read(String),
+    Read(std::io::Error),
     SetAside(std::io::Error),
     Pipe(String),
 }
@@ -401,7 +397,7 @@ mod tests {
         let rotated = temp_dir.path().join("bad.log.2000-01-01");
         std::fs::write(
             &rotated,
-            "{\"level\":\"info\",\"message\":\"ok\"}\nplain text\n",
+            "plain text\n{\"level\":\"info\",\"message\":\"ok\"}\n",
         )
         .expect("seed");
 

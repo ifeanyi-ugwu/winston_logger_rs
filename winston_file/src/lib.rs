@@ -18,13 +18,25 @@ use winston_transport::{
 };
 use winston_transport::{EntryView, record_filter::Filter};
 
+mod line_reader;
 mod line_writer;
 mod side_file;
 
 #[doc(hidden)]
+pub use line_reader::{Line, LineReader, Span};
+#[doc(hidden)]
 pub use line_writer::LineWriter;
 #[doc(hidden)]
 pub use side_file::{create_beside, set_aside};
+
+pub use line_reader::MAX_LINE;
+
+/// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
+/// is a pipe nobody reads any more, which must not take logging down with it.
+#[doc(hidden)]
+pub fn report(message: std::fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
 
 pub struct FileTransportOptions {
     pub filename: PathBuf,
@@ -91,25 +103,26 @@ impl FileTransport {
     /// path is resolved once, here, so a later change of working directory does
     /// not affect queries or rotation.
     ///
-    /// A crash or a full disk can leave the file without a final newline. If its
-    /// last line is a complete entry, the newline is added. Otherwise the line is
-    /// moved to `<filename>.torn`, where it does not stop a later drain.
+    /// A crash or a full disk can leave the file without a final newline. It is
+    /// ended in place, so the next entry gets its own line, and nothing already in
+    /// the file changes: another process may be writing to it. If the line cannot
+    /// be ended now, the newline goes out ahead of the first entry.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
         let path = std::path::absolute(&options.filename)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mut writer = LineWriter::new(file);
-        if let Some((start, line)) = unterminated_line(writer.get_ref(), &path)? {
-            let moved = parse_log_entry(&line).is_none()
-                && set_aside(&path, &line)
-                    // An append-only handle cannot truncate on every platform.
-                    .and_then(|()| OpenOptions::new().write(true).open(&path))
-                    .and_then(|file| file.set_len(start))
-                    .is_ok();
-            // Logging matters more than the drain, so a line that cannot be
-            // moved is terminated in place.
-            if !moved {
-                writer.append(b"\n")?;
-            }
+        let mid_line = ends_mid_line(&file, &path).unwrap_or_else(|e| {
+            report(format_args!(
+                "Failed to read the end of log file {}: {e}",
+                path.display()
+            ));
+            false
+        });
+        let (writer, ended) = resume(file, mid_line);
+        if let Err(e) = ended {
+            report(format_args!(
+                "Failed to end the last line of log file {}: {e}",
+                path.display()
+            ));
         }
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
@@ -135,40 +148,32 @@ impl FileTransport {
     }
 }
 
-/// The last line and its offset, if the file does not end in a newline.
-fn unterminated_line(file: &File, path: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
-    const BLOCK: u64 = 8192;
-
+fn ends_mid_line(file: &File, path: &Path) -> io::Result<bool> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Ok(None);
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(false);
     }
     let mut reader = match File::open(path) {
         Ok(reader) => reader,
         // A log may be writable without being readable.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
         Err(e) => return Err(e),
     };
-    let mut start = metadata.len();
-    let mut line = Vec::new();
-    while start > 0 {
-        let length = start.min(BLOCK);
-        start -= length;
-        let mut block = vec![0; length as usize];
-        reader.seek(SeekFrom::Start(start))?;
-        reader.read_exact(&mut block)?;
-        let newline = block.iter().rposition(|b| *b == b'\n');
-        if let Some(newline) = newline {
-            block.drain(..=newline);
-            start += newline as u64 + 1;
-        }
-        block.append(&mut line);
-        line = block;
-        if newline.is_some() {
-            break;
-        }
+    reader.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    reader.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
+/// A writer for a log that may end in the middle of a line. The newline is held
+/// if it cannot be written, so the line is ended before anything follows it.
+fn resume<W: Write>(out: W, mid_line: bool) -> (LineWriter<W>, io::Result<()>) {
+    let mut writer = LineWriter::new(out);
+    if mid_line {
+        writer.defer(b"\n");
     }
-    Ok((!line.is_empty()).then_some((start, line)))
+    let ended = writer.drain();
+    (writer, ended)
 }
 
 impl Transport for FileTransport {
@@ -253,8 +258,8 @@ impl FileRotateHandle {
     /// `winston_streams::readable` for a `ReadableStream`), then delete the
     /// renamed file, or keep it. [`FileDrain::into_parts`] gives its path.
     ///
-    /// The source fails at a line that is not a log entry. Entries before that
-    /// line have been yielded; keep the file, which holds the rest.
+    /// Lines that are not log entries, such as one a crash cut short, are first
+    /// saved beside the renamed file, see [`FileDrain::open`].
     ///
     /// # Failure modes
     ///
@@ -263,6 +268,9 @@ impl FileRotateHandle {
     /// - The renamed file could conflict with an existing file. The renamed
     ///   path includes a timestamp + counter to make this practically
     ///   impossible.
+    /// - The lines that are not entries could fail to be saved. The renamed file
+    ///   is then left for [`Self::list_pending_drains`], and nothing has been
+    ///   yielded from it.
     pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
         let renamed_path = {
             let mut writer = self.writer.lock();
@@ -303,11 +311,7 @@ impl FileRotateHandle {
             renamed
         };
 
-        let source = FileSource::open(&renamed_path, LogQuery::all())?.reject_unparseable();
-        Ok(FileDrain {
-            path: renamed_path,
-            source: Box::new(source),
-        })
+        FileDrain::open(renamed_path)
     }
 
     /// List drain files left behind by a [`Self::rotate_and_drain`] that
@@ -318,9 +322,8 @@ impl FileRotateHandle {
     ///
     /// Startup-recovery pattern: after building the transport but before
     /// handing it to a Logger, call this, re-ship each file via
-    /// [`FileSource::open`] with [`LogQuery::all`] and
-    /// [`FileSource::reject_unparseable`] + your target's `ingest_handle`, and
-    /// delete it on success — so a crash mid-`rotate_and_drain` doesn't strand data.
+    /// [`FileDrain::open`] + your target's `ingest_handle`, and delete it on
+    /// success — so a crash mid-`rotate_and_drain` doesn't strand data.
     ///
     /// Returned in arbitrary order. Caveat — multi-process: if two processes
     /// proxy the same file, each could pick up the other's in-flight drain
@@ -356,9 +359,37 @@ impl FileRotateHandle {
 pub struct FileDrain {
     path: PathBuf,
     source: Box<dyn DynQuerySource>,
+    side_file: Option<PathBuf>,
 }
 
 impl FileDrain {
+    /// Open a file that no transport writes to any more, to be drained and then
+    /// deleted.
+    ///
+    /// Lines that are not log entries would be deleted unread, so they are first
+    /// saved in `<path>.torn`, and the source passes over them. If they cannot be
+    /// saved this fails before any entry is yielded. Opening the file again saves
+    /// them only once. A line longer than [`MAX_LINE`] counts as not an entry.
+    pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let lines = non_entry_lines(BufReader::new(File::open(&path)?))?;
+        let side_file = if lines.is_empty() {
+            None
+        } else {
+            Some(set_aside(&path, || File::open(&path), &lines)?)
+        };
+        Ok(Self {
+            source: Box::new(FileSource::open(&path, LogQuery::all())?),
+            path,
+            side_file,
+        })
+    }
+
+    /// Where the lines that are not log entries were saved, if there were any.
+    pub fn side_file(&self) -> Option<&Path> {
+        self.side_file.as_deref()
+    }
+
     /// Path of the renamed file on disk.
     pub fn path(&self) -> &Path {
         &self.path
@@ -375,6 +406,34 @@ impl FileDrain {
     pub fn discard(self) -> std::io::Result<()> {
         drop(self.source);
         std::fs::remove_file(&self.path)
+    }
+}
+
+/// The parts of a log that hold neither entries nor blank lines.
+fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
+    let mut reader = LineReader::new(log);
+    let mut found: Vec<Span> = Vec::new();
+    while let Some(line) = reader.next_line()? {
+        if line.is_blank() || line.is_entry() {
+            continue;
+        }
+        match found.last_mut() {
+            // A log in another format is one part, not one per line.
+            Some(last) if last.start + last.len == line.span.start => last.len += line.span.len,
+            _ => found.push(line.span),
+        }
+    }
+    Ok(found)
+}
+
+impl Line<'_> {
+    pub fn is_blank(&self) -> bool {
+        self.text.is_some_and(|text| text.trim_ascii().is_empty())
+    }
+
+    pub fn is_entry(&self) -> bool {
+        self.text
+            .is_some_and(|text| parse_log_entry(text).is_some())
     }
 }
 
@@ -438,7 +497,7 @@ impl DynIngestHandle for FileIngestHandle {
 /// before its first entry, holding the newest `start + limit` matches, which is
 /// every match when there is no limit.
 pub struct FileSource {
-    reader: Option<Box<dyn BufRead + Send>>,
+    reader: Option<LineReader<Box<dyn BufRead + Send>>>,
     query: LogQuery,
     predicate: Filter,
     /// Matches still to pass over for `query.start`.
@@ -471,7 +530,7 @@ impl FileSource {
     /// ```
     pub fn from_reader(reader: Box<dyn BufRead + Send>, query: LogQuery) -> Self {
         Self {
-            reader: Some(reader),
+            reader: Some(LineReader::new(reader)),
             predicate: query.predicate(),
             skip: query.start.unwrap_or(0),
             remaining: query.limit.unwrap_or(usize::MAX),
@@ -499,24 +558,11 @@ impl FileSource {
             return Ok(None);
         };
 
-        // Bytes, not a `String`: a line that is not UTF-8 is one bad line, and
-        // must not end the read.
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => {
-                    self.reader = None;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
-            }
+        while let Some(line) = reader.next_line()? {
             self.lines_read += 1;
 
-            let trimmed = line.trim_ascii();
-            let Some(entry) = parse_log_entry(trimmed) else {
-                if self.reject_unparseable && !trimmed.is_empty() {
+            let Some(entry) = line.text.and_then(parse_log_entry) else {
+                if self.reject_unparseable && !line.is_blank() {
                     let line_number = self.lines_read;
                     self.reader = None;
                     // The line itself is left out: log content can be sensitive.
@@ -531,6 +577,8 @@ impl FileSource {
                 return Ok(Some(entry));
             }
         }
+        self.reader = None;
+        Ok(None)
     }
 
     fn read_newest(&mut self) -> TransportResult<VecDeque<LogInfo>> {
@@ -583,6 +631,8 @@ impl QuerySource for FileSource {
     }
 }
 
+/// Takes bytes, not a `str`: a line that is not UTF-8 is one bad line, and must
+/// not end the read.
 fn parse_log_entry(line: &[u8]) -> Option<LogInfo> {
     let parsed: Value = serde_json::from_slice(line).ok()?;
     let level = parsed["level"].as_str()?;
@@ -898,28 +948,100 @@ mod tests {
     }
 
     #[test]
-    fn rotate_and_drain_fails_on_an_unparseable_line() {
+    fn a_drain_saves_lines_that_are_not_entries_and_yields_the_rest() {
         let path = unique_path("drain_bad");
         std::fs::write(
             &path,
-            "{\"level\":\"info\",\"message\":\"ok\"}\n\nplain text\n",
+            "{\"level\":\"info\",\"message\":\"a\"}\n\nplain\ntext\n\
+             {\"level\":\"info\",\"message\":\"b\"}\n\0\0",
         )
         .unwrap();
-
         let rotate = FileTransport::builder()
             .filename(&path)
             .build()
             .rotate_handle();
-        let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
 
-        futures::executor::block_on(async {
-            assert!(source.next_dyn().await.unwrap().is_some());
-            let error = source.next_dyn().await.unwrap_err().to_string();
-            assert!(error.contains("line 3"), "{error}");
-        });
+        let first = rotate.rotate_and_drain().unwrap();
+        let side_file = first.side_file().unwrap().to_owned();
+        // A drain that is interrupted is opened again, by a later process.
+        let (renamed, _) = first.into_parts();
+        assert_eq!(
+            rotate.list_pending_drains().unwrap(),
+            std::slice::from_ref(&renamed)
+        );
+        let again = FileDrain::open(&renamed).unwrap();
+        assert_eq!(again.side_file(), Some(&*side_file));
 
-        let _ = std::fs::remove_file(&renamed);
+        assert_eq!(drained(again).unwrap(), ["a", "b"]);
+        assert_eq!(std::fs::read(&side_file).unwrap(), b"plain\ntext\n\0\0\n");
+        let _ = std::fs::remove_file(&side_file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drain_yields_nothing_while_its_bad_lines_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_path("unsaved_dir");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("app.log.drain");
+        std::fs::write(&path, "{\"level\":\"info\",\"message\":\"a\"}\nbad\n").unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o555);
+        let refused = FileDrain::open(&path).is_err();
+        set_mode(0o755);
+        let drained = drained(FileDrain::open(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused);
+        assert_eq!(drained.unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn a_line_too_long_for_an_entry_does_not_stop_a_drain() {
+        let path = unique_path("long_line");
+        let long = vec![b'x'; 4 * MAX_LINE];
+        std::fs::write(&path, &long).unwrap();
+        let mut transport = FileTransport::builder().filename(&path).build();
+        futures::executor::block_on(transport.log(json_log("info", "after"))).unwrap();
+
+        let drain = transport.rotate_handle().rotate_and_drain().unwrap();
+        let side_file = drain.side_file().unwrap().to_owned();
+        assert_eq!(drained(drain).unwrap(), ["after"]);
+        assert_eq!(
+            std::fs::metadata(&side_file).unwrap().len(),
+            long.len() as u64 + 1
+        );
+        let _ = std::fs::remove_file(&side_file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_log_opens_on_a_full_disk_and_ends_the_torn_line_later() {
+        struct Disk(Vec<u8>, bool);
+        impl Write for &mut Disk {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.1 {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut disk = Disk(b"torn".to_vec(), true);
+        let (mut writer, ended) = resume(&mut disk, true);
+        assert!(ended.is_err());
+        assert!(writer.append(b"refused\n").is_err());
+        writer.with_output(|disk| disk.1 = false);
+        writer.append(b"entry\n").unwrap();
+        drop(writer);
+        assert_eq!(disk.0, b"torn\nentry\n");
     }
 
     #[test]
@@ -999,8 +1121,9 @@ mod tests {
         });
     }
 
-    fn drain(rotate: &FileRotateHandle) -> TransportResult<Vec<String>> {
-        let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
+    /// Everything the drain yields. Deletes the drained file.
+    fn drained(drain: FileDrain) -> TransportResult<Vec<String>> {
+        let (renamed, mut source) = drain.into_parts();
         let mut drained = Vec::new();
         let result = futures::executor::block_on(async {
             while let Some(entry) = source.next_dyn().await? {
@@ -1013,30 +1136,71 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_last_line_is_set_aside_and_does_not_block_a_drain() {
+    fn a_torn_last_line_is_ended_in_place_and_does_not_block_a_drain() {
         let path = unique_path("torn");
-        let sidecar = PathBuf::from(format!("{}.torn", path.display()));
         let torn = r#"{"level":"in"#;
-        let content = format!("{}\n{torn}", r#"{"level":"info","message":"before"}"#);
-        std::fs::write(&path, content).unwrap();
+        let before = format!("{}\n{torn}", r#"{"level":"info","message":"before"}"#);
+        std::fs::write(&path, &before).unwrap();
 
         let mut transport = FileTransport::builder().filename(&path).build();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{before}\n")
+        );
         futures::executor::block_on(transport.log(json_log("info", "after"))).unwrap();
-        let drained = drain(&transport.rotate_handle());
-        let saved = std::fs::read_to_string(&sidecar);
 
-        let _ = std::fs::remove_file(&sidecar);
+        let rotate = transport.rotate_handle();
+        let drain = rotate.rotate_and_drain().unwrap();
+        let side_file = drain.side_file().unwrap().to_owned();
+        assert_eq!(drained(drain).unwrap(), ["before", "after"]);
+        assert_eq!(
+            std::fs::read_to_string(&side_file).unwrap(),
+            format!("{torn}\n")
+        );
+
+        let next = rotate.rotate_and_drain().unwrap();
+        assert!(next.side_file().is_none());
+        assert!(drained(next).unwrap().is_empty());
+        let _ = std::fs::remove_file(&side_file);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(drained.unwrap(), ["before", "after"]);
-        assert_eq!(saved.unwrap(), torn);
+    }
+
+    /// Each round starts from the file a crash leaves and has two writers, as two
+    /// processes sharing a log have. Every acknowledged entry must be there.
+    #[test]
+    fn opening_a_torn_file_twice_at_once_loses_no_entry() {
+        const ENTRIES: usize = 20;
+        for round in 0..200 {
+            let path = unique_path("two_writers");
+            std::fs::write(&path, r#"{"level":"in"#).unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for writer in 0..2 {
+                    let (path, start) = (&path, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut file = FileTransport::builder().filename(path).build();
+                        for i in 0..ENTRIES {
+                            let entry = json_log("info", &format!("{writer}-{i}"));
+                            futures::executor::block_on(file.log(entry)).unwrap();
+                        }
+                    });
+                }
+            });
+
+            let content = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let mut found = messages(content, LogQuery::all());
+            found.sort();
+            found.dedup();
+            assert_eq!(found.len(), 2 * ENTRIES, "round {round}");
+        }
     }
 
     #[test]
     fn a_complete_last_line_without_a_newline_is_kept() {
         let path = unique_path("unterminated");
-        // Longer than one read of the search for the start of the line.
-        let long = "x".repeat(20_000);
-        std::fs::write(&path, format!(r#"{{"level":"info","message":"{long}"}}"#)).unwrap();
+        std::fs::write(&path, r#"{"level":"info","message":"whole"}"#).unwrap();
 
         // Opened twice: a file that ends in a newline is left as it is.
         for message in ["first", "second"] {
@@ -1048,7 +1212,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             messages(&content, LogQuery::all()),
-            [long.as_str(), "first", "second"]
+            ["whole", "first", "second"]
         );
         assert_eq!(content.lines().count(), 3);
     }

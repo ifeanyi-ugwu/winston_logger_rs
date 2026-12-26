@@ -1,14 +1,13 @@
 use std::collections::HashSet;
-use std::fmt;
 use std::fs::{create_dir_all, remove_file, rename, File, OpenOptions};
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use parking_lot::Mutex;
-use winston_file::create_beside;
+use winston_file::{create_beside, report};
 
 use crate::file_names::{FileNames, GeneratedName};
 
@@ -179,12 +178,6 @@ impl LogFiles {
             })
         )
     }
-}
-
-/// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
-/// is a pipe nobody reads any more, which must not take logging down with it.
-pub(crate) fn report(message: fmt::Arguments) {
-    let _ = writeln!(io::stderr(), "{message}");
 }
 
 /// Not part of the name grammar, so a partial archive is never listed.

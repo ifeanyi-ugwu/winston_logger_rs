@@ -66,8 +66,12 @@ for the disk, which protects against a power loss and can take milliseconds.
 
 If the disk fills up in the middle of a write, the rest of that write is held in memory
 and goes out first once there is room. A crash before that loses it, although `log`
-succeeded. When the file is opened again, a last line that is not a complete JSON entry
-is moved to `<filename>.torn`.
+succeeded.
+
+**A line cut short.** A crash can leave the file without a final newline. Opening it again
+ends that line in place and changes nothing else. Queries skip lines that are not
+entries. A drain saves them beside the renamed file, in `<renamed file>.torn`, and yields
+the rest. A line longer than 16 MiB is treated as not an entry.
 
 **Speed.** Each call to `log` is one write to the operating system. The logger groups
 queued entries into one write. Code that drives the transport directly should pass
@@ -83,7 +87,7 @@ entries to `log_batch`.
   and returns the old entries as a source. Pass the source to
   `winston_transport::proxy::pipe_to_ingest`, then delete the file.
 - `rotate_handle().list_pending_drains()` finds renamed files that a crash left behind.
-  Check it at startup.
+  Check it at startup, and open each one with `FileDrain::open`.
 - `FileSource` reads any JSON-lines log file.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_file). Licensed under

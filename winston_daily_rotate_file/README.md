@@ -108,7 +108,8 @@ it. The files must hold JSON lines, so log with the `json` format. Call it on a 
 MongoDB.
 
 Delivery is at least once. A pass that fails partway leaves the file, and the next one
-sends all of it again. A last line that a crash cut short is saved in `<file>.torn`,
+sends all of it again. A last line that is not an entry, because
+a crash cut it short or because it is longer than 16 MiB, is saved in `<file>.torn`,
 which `max_files` does not count.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).
