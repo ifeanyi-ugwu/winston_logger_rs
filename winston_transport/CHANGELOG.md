@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Releases before this file are recorded in the git tags and history.
+
+## [Unreleased]
+
+### Added
+
+- `Queryable` and `Ingestible` traits for reading entries back and accepting batches.
+- `Retry`, a wrapper that retries failed writes for a bounded time.
+- `TransportError`, which separates permanent errors from ones worth retrying.
+- `proxy` module to copy entries between transports (`pipe_to_ingest`, `fan_out_to_ingests`, `DrainReceipt`, `content_id`). It replaces the `winston_proxy_transport` crate.
+- `LogQuery::all`, which reads every entry, oldest first.
+
+### Changed
+
+- **Breaking:** `Transport<L>` is redesigned. `log` is `async`, takes `&mut self` and returns a `TransportResult`; a `MEDIUM` constant is required; the entry type defaults to `FormattedEntry`. `query` moves to `Queryable`. `log_batch` is called only when `BATCHED` is `true`.
+- **Breaking:** `LogQuery::filter` takes a `record_filter::Filter`.
+- **Breaking:** `LogQuery::from`, `until` and `search_term` return a `Result`.
+- **Breaking:** `LogQuery::order` takes an `Order`. Parse text with `str::parse`.
+- **Breaking:** A `limit` of 0 selects nothing. Leave the limit unset, or use `LogQuery::all`, for no limit.
+- The minimum supported Rust version is 1.88.
+
+### Removed
+
+- **Breaking:** `ThreadedTransport` and `BatchedTransport`. The logger runs each transport on its own worker; for bulk writes, set `BATCHED` and override `log_batch`.
+- **Breaking:** The `transport_adapters` module. `WriterTransport` is now `winston::transports::WriterTransport`.
+- **Breaking:** The `query_dsl` module and its macros. Build filters with `record_filter`.
+
+### Fixed
+
+- A time that does not parse is an error instead of removing that end of the time window.
+- An invalid search term is an error instead of a panic.
+- An unrecognised order is an error instead of selecting descending.
+
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_transport-v0.7.1...HEAD

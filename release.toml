@@ -2,3 +2,11 @@ allow-branch = ["main"]
 consolidate-commits = false
 tag-name = "{{crate_name}}-v{{version}}"
 pre-release-commit-message = "chore: release {{crate_name}} v{{version}}"
+
+# Date the Unreleased section as the released version and open a new one. The
+# second replacement moves the compare link, and does nothing in a crate that
+# has no earlier release to link from.
+pre-release-replacements = [
+    { file = "CHANGELOG.md", search = "## \\[Unreleased\\]", replace = "## [Unreleased]\n\n## [{{version}}] - {{date}}", exactly = 1 },
+    { file = "CHANGELOG.md", search = "\\[Unreleased\\]: (\\S+/compare/)(\\S+?)\\.\\.\\.HEAD", replace = "[Unreleased]: ${1}{{tag_name}}...HEAD\n[{{version}}]: ${1}${2}...{{tag_name}}", min = 0 },
+]

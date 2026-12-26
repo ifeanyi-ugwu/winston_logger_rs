@@ -25,3 +25,9 @@ When the work is ready to ship, the publish workflow handles stripping the `-dev
 ## Publishing
 
 Releases are triggered via the [Publish workflow](.github/workflows/publish.yml) on GitHub Actions. Select the crate and version level (`patch`, `minor`, `major`, or `release` to finalize a `-dev` version).
+
+## Changelog
+
+Each crate has a `CHANGELOG.md` in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. A change a user of the crate can notice adds a line under `## [Unreleased]` in the same pull request. Start a breaking change with `**Breaking:**` and say what to do instead.
+
+The publish workflow dates that section as the released version, so do not add version headings by hand.

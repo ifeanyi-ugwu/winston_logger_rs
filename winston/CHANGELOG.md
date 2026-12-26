@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Releases before this file are recorded in the git tags and history.
+
+## [Unreleased]
+
+### Added
+
+- Per-transport `with_overflow_policy`, `with_queue_capacity` and `on_error`, and `LoggerTransport::structured` for transports that take the entry unrendered.
+- `Logger::transport_stats` and `Logger::subscribe_backpressure`.
+- `Logger::child`, which adds fixed metadata to every entry logged through it.
+- `flush_async`, `close_async` and `init_guarded`.
+- The `async-log` feature, with `log_async` and async logging macros.
+- `LoggerBuilder::spawner` and `Logger::new_with_spawner` to choose where workers run, with `default_spawner`, `single_threaded_spawner` and `pooled_spawner`.
+- `is_delivering`, the `Sink` trait and the `Queued`, `Fanout`, `Formatted` and `WriteSink` sinks.
+
+### Changed
+
+- **Breaking:** Transports implement the new `Transport` trait; see the `winston_transport` changelog. Use it with the matching releases of the transport crates.
+- **Breaking:** Only transports registered as queryable are queried. Wrap a file transport in `LoggerTransport::queryable`, or use `queryable_transport` on the builder; `.transport(..)` alone returns no query results.
+- **Breaking:** `query` is async and returns one result per queryable transport instead of one combined `Result`. Use `query_blocking` from synchronous code.
+- **Breaking:** `flush` returns `Result<(), FlushError>` instead of `Result<(), String>`.
+- **Breaking:** `channel_capacity`, `backpressure_strategy` and `BackpressureStrategy` are removed. Set `with_queue_capacity` and `with_overflow_policy` on each transport.
+- **Breaking:** `is_level_enabled_fast` is renamed to `is_level_enabled`.
+- **Breaking:** `LoggerTransport` is no longer generic over the entry type, and formats are `logform` 0.8 formats.
+- **Breaking:** `stdout()` and `stderr()` return a `LoggerTransport` and write on the calling thread. `WriterTransport` is still there for other writers.
+- **Breaking:** When a transport has its own format, the logger format's transforms (such as `timestamp`) now run first instead of being skipped.
+- Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones.
+- `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.
+- While there is no transport, only the first 1024 entries are held for the next one. Later ones are dropped, and the count is reported on stderr.
+- The minimum supported Rust version is 1.88.
+
+### Fixed
+
+- Entries held while there is no transport are delivered when one is added, without waiting for another `log` call.
+- Logging after `close` no longer blocks the caller for good once the queue fills.
+- `flush` called from several threads no longer returns before the caller's own entries are written.
+
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston-v0.8.2...HEAD
