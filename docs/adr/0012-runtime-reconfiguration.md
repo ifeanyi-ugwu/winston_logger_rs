@@ -29,6 +29,11 @@ starting point, not a specification: its behaviour is kept where it serves a cal
 
 There is no operation that resets every setting. Setting each one does it.
 
+- **A level name the table lacks counts as unset.** A transport then follows the logger, and
+  the logger uses `info` if the table has it, or else the table's least severe level. The name
+  is kept, so level and table can change in either order. It is reported on stderr where it is
+  set or the table changes. Node winston discards every entry here without a word.
+
 ## Consequences
 
 - Every caller of `configure` changes, and none changes meaning without a compile error,

@@ -45,6 +45,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Fixed
 
+- A level table without the level in force no longer discards every entry. A level name the table lacks, for the logger or a transport, is reported on stderr and counts as unset. The logger then uses `info` if the table has it, and its least severe level if not.
 - Entries held while there is no transport are delivered when one is added, without waiting for another `log` or `flush` call.
 - `configure` no longer loses entries held while there is no transport.
 - Logging after `close` no longer blocks the caller for good once the queue fills.

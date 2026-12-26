@@ -28,6 +28,11 @@ impl LoggerOptions {
 
     /// Sets the logging level for the logger.
     ///
+    /// A name the level table lacks is reported on stderr and counts as unset:
+    /// the logger then uses `info` if the table has it, and the table's least
+    /// severe level if not. The name is kept, so it applies again under a table
+    /// that has it.
+    ///
     /// # Arguments
     ///
     /// * `level` - A string slice that represents the logging level.
