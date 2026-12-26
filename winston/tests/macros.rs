@@ -385,3 +385,127 @@ mod level_lists_with_a_trailing_comma {
         assert_eq!(levels, ["info", "warn", "warn"]);
     }
 }
+
+mod raw_identifiers {
+    use super::common::MockTransport;
+    use logform::FinalizeExt;
+    use serial_test::serial;
+    use winston::{log, meta, Logger};
+
+    winston::create_log_methods!(r#match);
+    winston::create_level_macros!(r#match);
+    #[cfg(feature = "async-log")]
+    winston::create_async_log_methods!(r#match);
+    #[cfg(feature = "async-log")]
+    winston::create_async_level_macros!(r#match);
+
+    fn logger(transport: &MockTransport) -> Logger {
+        Logger::builder()
+            .levels(std::collections::HashMap::from([("match".to_string(), 0)]))
+            .level("match")
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build()
+    }
+
+    fn assert_entries(transport: &MockTransport, count: usize, keys: &[&str]) {
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), count);
+        for log in logs {
+            assert_eq!(log.level, "match", "{}", log.message);
+            let found: Vec<_> = log.meta.keys().collect();
+            assert!(
+                found.is_empty() || found == keys,
+                "{}: {found:?}",
+                log.message
+            );
+        }
+    }
+
+    #[test]
+    fn meta_drops_the_prefix() {
+        assert_eq!(meta!(r#type = 1)[0].0, "type");
+    }
+
+    #[test]
+    fn macros_and_methods_drop_the_prefix() {
+        let transport = MockTransport::new();
+        let logger = logger(&transport);
+
+        log!(logger, r#match, "pairs", r#type = 1);
+        log!(logger, r#match, "expression", meta!(r#type = 1));
+        r#match!(logger, "level macro");
+        r#match!(logger, "level macro, metadata", meta!(r#type = 1));
+        logger.r#match("method", Some(meta!(r#type = 1)));
+        logger.flush().unwrap();
+
+        assert_entries(&transport, 5, &["type"]);
+    }
+
+    #[test]
+    #[serial]
+    fn global_forms_drop_the_prefix() {
+        let global = super::global_transport();
+        winston::configure(
+            winston::LoggerOptions::new()
+                .levels(std::collections::HashMap::from([("match".to_string(), 0)]))
+                .level("match"),
+        );
+        let message = "variable";
+
+        log!(r#match, "pairs", r#type = 1);
+        log!(r#match, "expression", meta!(r#type = 1));
+        log!(@global, r#match, message, meta!(r#type = 1));
+        r#match!("level macro");
+        r#match!("literal", meta!(r#type = 1));
+        r#match!(@global, message, meta!(r#type = 1));
+        winston::flush().unwrap();
+
+        // Restored for the other tests of this binary, which share the logger.
+        winston::configure(
+            winston::LoggerOptions::new()
+                .levels(logform::config::rust::levels())
+                .level("info"),
+        );
+        assert_entries(&global, 6, &["type"]);
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    #[serial]
+    fn async_forms_drop_the_prefix() {
+        let transport = MockTransport::new();
+        let logger = logger(&transport);
+
+        futures::executor::block_on(async {
+            winston::log_async!(logger, r#match, "pairs", r#type = 1).await;
+            winston::log_async!(logger, r#match, "expression", meta!(r#type = 1)).await;
+            match_async!(logger, "level macro").await;
+            match_async!(logger, "level macro, metadata", meta!(r#type = 1)).await;
+            logger.match_async("method", Some(meta!(r#type = 1))).await;
+        });
+        logger.flush().unwrap();
+
+        assert_entries(&transport, 5, &["type"]);
+
+        let global = super::global_transport();
+        winston::configure(
+            winston::LoggerOptions::new()
+                .levels(std::collections::HashMap::from([("match".to_string(), 0)]))
+                .level("match"),
+        );
+        let message = "variable";
+        futures::executor::block_on(async {
+            winston::log_async!(r#match, "pairs", r#type = 1).await;
+            winston::log_async!(r#match, "expression", meta!(r#type = 1)).await;
+            winston::log_async!(@global, r#match, message, meta!(r#type = 1)).await;
+        });
+        winston::flush().unwrap();
+        winston::configure(
+            winston::LoggerOptions::new()
+                .levels(logform::config::rust::levels())
+                .level("info"),
+        );
+        assert_entries(&global, 3, &["type"]);
+    }
+}

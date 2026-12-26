@@ -46,6 +46,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.
 - While there is no transport, only the first 1024 entries are held for the next one. Later ones are dropped, and the count is reported on stderr.
 - **Breaking:** An entry with an empty message and no metadata is delivered instead of discarded.
+- **Breaking:** `log!`, `log_async!`, `meta!` and the generated level macros and methods drop the `r#` of a raw identifier in the level and in keys: `r#type = 1` sets the key `type`, not `r#type`.
 - The minimum supported Rust version is 1.88.
 
 ### Fixed

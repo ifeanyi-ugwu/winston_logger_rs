@@ -1,3 +1,12 @@
+// A level or key as it is logged: `r#` is Rust's escape, not part of the name.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __name {
+    ($name:ident) => {
+        stringify!($name).trim_start_matches("r#")
+    };
+}
+
 /// Logs one entry at `level`, to the global logger or to a logger given first.
 ///
 /// - `log!(info, message)`
@@ -11,14 +20,17 @@
 /// a metadata expression, a message that is a bare variable is read as the level
 /// of an explicit logger, so write `log!(@global, info, msg, fields)`.
 ///
+/// A raw identifier drops its `r#` in the level and in a key, so `r#type = 1`
+/// sets the key `type`.
+///
 /// # Panics
 /// The global logger forms panic if the global logger is not initialized.
 #[macro_export]
 macro_rules! log {
     // `@` starts no expression, so this arm cannot capture an explicit logger.
     (@global, $level:ident, $message:expr, $meta:expr) => {{
-        if $crate::is_level_enabled(stringify!($level)) {
-            let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+        if $crate::is_level_enabled($crate::__name!($level)) {
+            let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
             $crate::log(entry);
         }
@@ -26,26 +38,26 @@ macro_rules! log {
 
     // First case: No logger, simple logging
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
-        if $crate::is_level_enabled(stringify!($level)) {
-            let entry = $crate::format::LogInfo::new(stringify!($level), $message)
-                $(.with_meta(stringify!($key), $value))*;
+        if $crate::is_level_enabled($crate::__name!($level)) {
+            let entry = $crate::format::LogInfo::new($crate::__name!($level), $message)
+                $(.with_meta($crate::__name!($key), $value))*;
             $crate::log(entry);
         }
     }};
 
     // Second case: With logger and key-value metadata
     ($logger:expr, $level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
-        if $logger.is_level_enabled(stringify!($level)) {
-            let entry = $crate::format::LogInfo::new(stringify!($level), $message)
-                $(.with_meta(stringify!($key), $value))*;
+        if $logger.is_level_enabled($crate::__name!($level)) {
+            let entry = $crate::format::LogInfo::new($crate::__name!($level), $message)
+                $(.with_meta($crate::__name!($key), $value))*;
             $logger.log(entry);
         }
     }};
 
     // Third case: With logger and metadata as an expression (e.g., meta!(key1 = value1, key2 = value2))
     ($logger:expr, $level:ident, $message:expr, $meta:expr) => {{
-        if $logger.is_level_enabled(stringify!($level)) {
-            let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+        if $logger.is_level_enabled($crate::__name!($level)) {
+            let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
             $logger.log(entry);
         }
@@ -53,8 +65,8 @@ macro_rules! log {
 
     // Fourth case: No logger and with metadata as an expression (e.g., meta!(key1 = value1, key2 = value2))
     ($level:ident, $message:expr, $meta:expr) => {{
-        if $crate::is_level_enabled(stringify!($level)) {
-            let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+        if $crate::is_level_enabled($crate::__name!($level)) {
+            let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
             $crate::log(entry);
         }
@@ -96,8 +108,8 @@ macro_rules! log_async {
     // `@` starts no expression, so this arm cannot capture an explicit logger.
     (@global, $level:ident, $message:expr, $meta:expr) => {{
         async {
-            if $crate::is_level_enabled(stringify!($level)) {
-                let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+            if $crate::is_level_enabled($crate::__name!($level)) {
+                let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                 let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
                 $crate::log_async(entry).await;
             }
@@ -107,9 +119,9 @@ macro_rules! log_async {
     // Global logger, key-value metadata.
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         async {
-            if $crate::is_level_enabled(stringify!($level)) {
-                let entry = $crate::format::LogInfo::new(stringify!($level), $message)
-                    $(.with_meta(stringify!($key), $value))*;
+            if $crate::is_level_enabled($crate::__name!($level)) {
+                let entry = $crate::format::LogInfo::new($crate::__name!($level), $message)
+                    $(.with_meta($crate::__name!($key), $value))*;
                 $crate::log_async(entry).await;
             }
         }
@@ -118,9 +130,9 @@ macro_rules! log_async {
     // Explicit logger, key-value metadata.
     ($logger:expr, $level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         async {
-            if $logger.is_level_enabled(stringify!($level)) {
-                let entry = $crate::format::LogInfo::new(stringify!($level), $message)
-                    $(.with_meta(stringify!($key), $value))*;
+            if $logger.is_level_enabled($crate::__name!($level)) {
+                let entry = $crate::format::LogInfo::new($crate::__name!($level), $message)
+                    $(.with_meta($crate::__name!($key), $value))*;
                 $logger.log_async(entry).await;
             }
         }
@@ -129,8 +141,8 @@ macro_rules! log_async {
     // Explicit logger, metadata as an expression (e.g. `meta!(...)`).
     ($logger:expr, $level:ident, $message:expr, $meta:expr) => {{
         async {
-            if $logger.is_level_enabled(stringify!($level)) {
-                let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+            if $logger.is_level_enabled($crate::__name!($level)) {
+                let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                 let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
                 $logger.log_async(entry).await;
             }
@@ -140,8 +152,8 @@ macro_rules! log_async {
     // Global logger, metadata as an expression.
     ($level:ident, $message:expr, $meta:expr) => {{
         async {
-            if $crate::is_level_enabled(stringify!($level)) {
-                let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+            if $crate::is_level_enabled($crate::__name!($level)) {
+                let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                 let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
                 $crate::log_async(entry).await;
             }
@@ -160,8 +172,8 @@ macro_rules! log_async {
 /// user-defined struct.
 ///
 /// The result is a `Vec<(&'static str, serde_json::Value)>` in the order
-/// written. The calling crate does not need a `serde_json` dependency. A key is
-/// the identifier as written, so `r#type` keeps its `r#` prefix. A repeated key
+/// written. The calling crate does not need a `serde_json` dependency. A raw
+/// identifier drops its `r#`, so `r#type = 1` gives the key `type`. A repeated key
 /// appears twice, and the later value wins when the pairs are added to an
 /// entry. A value is moved in; pass a reference to keep it. A NaN or infinite
 /// float becomes `null`. At least one pair is required.
@@ -183,7 +195,7 @@ macro_rules! meta {
     ($($key:ident = $value:expr),+ $(,)?) => {{
         vec![
             $(
-                (stringify!($key), $crate::serde_json::to_value($value).unwrap())
+                ($crate::__name!($key), $crate::serde_json::to_value($value).unwrap())
             ),+
         ]
     }}
@@ -229,8 +241,8 @@ macro_rules! create_log_methods {
         impl LoggerMethods for $crate::Logger {
             $(
                 fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>) {
-                    if self.is_level_enabled(stringify!($level)) {
-                        let mut entry = $crate::format::LogInfo::new(stringify!($level), message);
+                    if self.is_level_enabled($crate::__name!($level)) {
+                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), message);
                         if let Some(meta) = metadata {
                             for (key, value) in meta {
                                 entry = entry.with_meta(key, value);
@@ -284,9 +296,9 @@ macro_rules! create_async_log_methods {
                         message: &str,
                         metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>,
                     ) {
-                        if self.is_level_enabled(stringify!($level)) {
+                        if self.is_level_enabled($crate::__name!($level)) {
                             let mut entry =
-                                $crate::format::LogInfo::new(stringify!($level), message);
+                                $crate::format::LogInfo::new($crate::__name!($level), message);
                             if let Some(meta) = metadata {
                                 for (key, value) in meta {
                                     entry = entry.with_meta(key, value);
@@ -347,8 +359,8 @@ macro_rules! create_level_macros {
             macro_rules! $level {
                 // using the @global is unclean, this would still allow them pass in string literals naturally whilst keeping the @global arm for flexibility of passing the message via an expression
                 ($message:literal, $meta:expr) => {{
-                    if $crate::is_level_enabled(stringify!($level)) {
-                        let mut entry = $crate::format::LogInfo::new(stringify!($level), $message);
+                    if $crate::is_level_enabled($crate::__name!($level)) {
+                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                         for (key, value) in $meta {
                             entry = entry.with_meta(key, value);
                         }
@@ -363,8 +375,8 @@ macro_rules! create_level_macros {
 
                 // Second arm: Log with metadata
                 ($logger:expr, $message:expr, $meta:expr) => {{
-                    if $logger.is_level_enabled(stringify!($level)) {
-                        let mut entry = $crate::format::LogInfo::new(stringify!($level), $message);
+                    if $logger.is_level_enabled($crate::__name!($level)) {
+                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                         for (key, value) in $meta {
                             entry = entry.with_meta(key, value);
                         }
@@ -380,8 +392,8 @@ macro_rules! create_level_macros {
                 // Fourth arm: Log with metadata using the global logger
                 // Modified to use a special marker to distinguish from the first arm
                (@global, $message:expr, $meta:expr) => {{
-                    if $crate::is_level_enabled(stringify!($level)) {
-                        let mut entry = $crate::format::LogInfo::new(stringify!($level), $message);
+                    if $crate::is_level_enabled($crate::__name!($level)) {
+                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
                         for (key, value) in $meta {
                             entry = entry.with_meta(key, value);
                         }
