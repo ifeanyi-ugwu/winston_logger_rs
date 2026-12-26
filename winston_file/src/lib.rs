@@ -894,11 +894,9 @@ mod tests {
             r#"{"level":"info","message":"c","user":{"age":50}}"#,
         ]
         .join("\n");
-        let query = LogQuery {
-            limit: Some(1),
-            ..LogQuery::all()
-        }
-        .filter(winston_transport::record_filter::field("user.age").gt(18));
+        let query = LogQuery::all()
+            .limit(1)
+            .filter(winston_transport::record_filter::field("user.age").gt(18));
         let mut source = FileSource::from_reader(Box::new(std::io::Cursor::new(lines)), query);
 
         futures::executor::block_on(async {
