@@ -218,7 +218,9 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 No crate except `winston_streams` depends on `whatwg_streams` at run time. Crates that
 test through a `WritableStream` use it as a dev-dependency. `winston_streams` provides:
 
-- `TransportSink`: drives a `Transport` through a `WritableStream`.
+- `TransportSink`: drives a `Transport` through a `WritableStream`. A stream has no call
+  that reaches `Transport::flush`, so the sink flushes the transport when the stream is
+  aborted or a write fails.
 - `BoxedQuerySource` and `readable`: expose a query source as a `ReadableStream`.
 - `SinkTransport`: runs a `WritableSink` as a `Transport`. A `WritableSink` needs a
   controller that only a running stream can supply, so the adapter builds a
