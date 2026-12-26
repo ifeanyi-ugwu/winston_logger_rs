@@ -5,16 +5,38 @@
 #[allow(dead_code)]
 mod support;
 
-use support::FakeMongo;
-use winston_mongodb::MongoDBTransport;
+use std::time::Duration;
+use support::{FakeMongo, Fault};
+use winston_mongodb::{mongodb::Client, MongoDBTransport, MongoDBTransportBuilder};
 use winston_transport::{FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Transport};
 
 fn entry(message: &str) -> FormattedEntry {
     FormattedEntry::new(LogInfo::new("info", message), None)
 }
 
+fn builder(server: &FakeMongo) -> MongoDBTransportBuilder {
+    MongoDBTransport::builder(&server.uri, "db", "logs")
+}
+
 fn transport(server: &FakeMongo) -> MongoDBTransport {
-    MongoDBTransport::builder(&server.uri, "db", "logs").build()
+    builder(server).build()
+}
+
+#[tokio::test]
+async fn a_server_that_stops_answering_fails_the_write_and_is_tried_again() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::Hang);
+    let mut transport = builder(&server)
+        .write_timeout(Duration::from_millis(300))
+        .build();
+
+    let err = transport.log(entry("a")).await.unwrap_err();
+    assert!(!err.is_permanent());
+    let err = err.downcast_ref::<std::io::Error>().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+    transport.log(entry("a")).await.unwrap();
+    assert_eq!(server.state().messages(), ["a"]);
 }
 
 #[test]
@@ -64,4 +86,18 @@ async fn a_transport_and_its_handles_share_one_connection() {
     assert_eq!(connections.len(), 4);
     connections.dedup();
     assert_eq!(connections.len(), 1, "{connections:?}");
+}
+
+#[tokio::test]
+async fn a_client_of_the_applications_is_used_as_it_is() {
+    let server = FakeMongo::start();
+    let client = Client::with_uri_str(&server.uri).await.unwrap();
+
+    MongoDBTransport::builder_with_client(client, "db", "logs")
+        .build()
+        .log(entry("a"))
+        .await
+        .unwrap();
+
+    assert_eq!(server.state().messages(), ["a"]);
 }

@@ -21,6 +21,7 @@ pub use backend::MongoBackend;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use logform::{FormattedEntry, LogInfo};
+pub use mongodb;
 use mongodb::{
     bson::doc,
     bson::Bson,
@@ -29,10 +30,12 @@ use mongodb::{
     bson::{self},
     options::FindOptions,
     options::IndexOptions,
-    Collection, IndexModel,
+    Client, Collection, IndexModel,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex};
+use std::{
+    collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration,
+};
 use tokio::{runtime::Handle, sync::OnceCell};
 use winston_transport::{
     content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
@@ -108,7 +111,9 @@ impl fmt::Debug for MongoDBOptions {
 /// write tries again. The handles from [`query_handle`](Queryable::query_handle)
 /// and the other handle methods share the transport's client.
 ///
-/// Entries that queue up during a write go out as one `insert_many`.
+/// Entries that queue up during a write go out as one `insert_many`. A write
+/// that gets no answer within the
+/// [write timeout](MongoDBTransportBuilder::write_timeout) fails.
 pub struct MongoDBTransport {
     connection: Arc<Connection>,
     indexed: bool,
@@ -134,6 +139,17 @@ impl MongoDBTransport {
             opened: OnceCell::new(),
         };
         MongoDBTransportBuilder::new(source, database.into(), collection.into())
+    }
+
+    /// Uses a client the application already has, with its own pool, TLS and
+    /// timeout settings. [`mongodb`] is re-exported to build one of the matching
+    /// version.
+    pub fn builder_with_client(
+        client: Client,
+        database: impl Into<String>,
+        collection: impl Into<String>,
+    ) -> MongoDBTransportBuilder {
+        MongoDBTransportBuilder::new(Source::Client(client), database.into(), collection.into())
     }
 
     /// The query handle with [`query_consuming`](MongoDBQueryHandle::query_consuming),
@@ -170,9 +186,20 @@ impl MongoDBTransportBuilder {
                 source,
                 database,
                 collection,
+                write_timeout: Duration::from_secs(10),
                 runtime: None,
             },
         }
+    }
+
+    /// The longest one insert or delete may take, connecting included. 10 s by
+    /// default.
+    ///
+    /// Within it, a transport opened from a connection string looks for a usable
+    /// server for 5 s, unless the string sets `serverSelectionTimeoutMS`.
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.connection.write_timeout = timeout;
+        self
     }
 
     /// Call this inside the tokio runtime that is to run the driver. The
@@ -204,7 +231,7 @@ impl Transport for MongoDBTransport {
             .collect();
         let connection = Arc::clone(&self.connection);
         connection
-            .run(async {
+            .run_write(async {
                 let collection = connection.collection().await?;
                 if !self.indexed {
                     create_indexes(&collection)
@@ -259,7 +286,7 @@ impl DynIngestHandle for MongoDBIngestHandle {
                 return Ok(());
             }
             self.connection
-                .run(async {
+                .run_write(async {
                     if self.idempotent {
                         let collection: Collection<LogDocumentWithId> =
                             self.connection.collection().await?;
@@ -337,6 +364,8 @@ fn is_all_duplicate_key(e: &mongodb::error::Error) -> bool {
 }
 
 /// Reads entries back. It outlives the transport, which the Logger consumes.
+///
+/// Reading has no timeout beyond the one for finding a server.
 pub struct MongoDBQueryHandle {
     connection: Arc<Connection>,
 }
@@ -430,7 +459,7 @@ impl MongoDBConsumeToken {
             return Ok(0);
         }
         self.connection
-            .run(async {
+            .run_write(async {
                 let collection = self.connection.collection::<Document>().await?;
                 let filter = doc! { "_id": { "$in": ids } };
                 let result = collection.delete_many(filter).await;
@@ -681,7 +710,7 @@ pub fn tokio_spawner() -> TokioSpawner {
 #[cfg(all(test, feature = "container-tests"))]
 mod tests {
     use super::*;
-    use mongodb::{bson::doc, Client};
+    use mongodb::bson::doc;
     use std::env;
     use testcontainers_modules::{
         mongo::Mongo,
