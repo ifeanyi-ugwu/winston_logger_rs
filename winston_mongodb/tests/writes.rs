@@ -9,8 +9,8 @@ use serde_json::json;
 use std::time::Duration;
 use support::{FakeMongo, Fault};
 use winston_mongodb::{
-    mongodb::bson::doc, mongodb::bson::Document, mongodb::Client, MongoDBTransport,
-    MongoDBTransportBuilder, RejectedEntries,
+    mongodb::bson::doc, mongodb::bson::DateTime, mongodb::bson::Document, mongodb::Client,
+    MongoDBTransport, MongoDBTransportBuilder, RejectedEntries,
 };
 use winston_transport::{
     FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Retry, Transport, TransportError,
@@ -41,6 +41,63 @@ fn assert_rejected(err: &TransportError, index: usize) {
     let rejected = &err.downcast_ref::<RejectedEntries>().unwrap().rejected;
     let indexes: Vec<_> = rejected.iter().map(|entry| entry.index).collect();
     assert_eq!(indexes, [index], "{err}");
+}
+
+#[tokio::test]
+async fn a_batch_cut_off_part_way_is_stored_once_by_its_retry() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::StoreThenHangUp(2));
+
+    retried(&server)
+        .log_batch(entries(&["a", "b", "c"]))
+        .await
+        .unwrap();
+
+    assert_eq!(server.state().messages(), ["a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn a_batch_with_a_rejected_entry_is_new_each_time_it_is_logged() {
+    let server = FakeMongo::start();
+    server.state().reject.insert("bad".into(), 121);
+    let mut transport = retried(&server);
+
+    for _ in 0..3 {
+        let err = transport.log_batch(entries(&["hit", "bad"])).await;
+        assert_rejected(&err.unwrap_err(), 1);
+    }
+
+    assert_eq!(server.state().messages(), ["hit"; 3]);
+}
+
+#[tokio::test]
+async fn an_entry_equal_to_one_given_up_on_is_new_after_the_retry_window() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::StoreThenHangUp(1));
+    let window = Duration::from_millis(20);
+    let mut transport = builder(&server).retry_window(window).build();
+
+    transport.log(entry("hit")).await.unwrap_err();
+    tokio::time::sleep(window).await;
+    let logged = DateTime::now();
+    transport.log(entry("hit")).await.unwrap();
+
+    let state = server.state();
+    assert_eq!(state.messages(), ["hit", "hit"]);
+    let time = state.docs[1].get_datetime("timestamp").unwrap();
+    assert!(*time >= logged, "dated {time}, logged at {logged}");
+}
+
+#[tokio::test]
+async fn identical_entries_are_each_stored() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::StoreThenHangUp(1));
+    let mut transport = retried(&server);
+
+    transport.log_batch(entries(&["hit", "hit"])).await.unwrap();
+    transport.log_batch(entries(&["hit", "hit"])).await.unwrap();
+
+    assert_eq!(server.state().messages(), ["hit"; 4]);
 }
 
 #[tokio::test]
@@ -169,6 +226,22 @@ async fn a_transport_and_its_handles_share_one_connection() {
     assert_eq!(connections.len(), 4);
     connections.dedup();
     assert_eq!(connections.len(), 1, "{connections:?}");
+}
+
+#[tokio::test]
+async fn an_entry_that_fails_in_passing_is_retried_beside_a_rejected_one() {
+    let server = FakeMongo::start();
+    server.state().reject.insert("bad".into(), 121);
+    let conflict = (112, "write conflict".into());
+    server.state().reject_once.insert("b".into(), conflict);
+
+    let err = retried(&server)
+        .log_batch(entries(&["a", "b", "bad"]))
+        .await
+        .unwrap_err();
+
+    assert_rejected(&err, 2);
+    assert_eq!(server.state().messages(), ["a", "b"]);
 }
 
 #[tokio::test]

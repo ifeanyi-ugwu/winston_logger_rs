@@ -20,7 +20,7 @@ mod insert;
 use crate::connection::{Connection, Source};
 use crate::insert::{driver_error, Batch};
 pub use backend::MongoBackend;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 pub use insert::{RejectedEntries, RejectedEntry};
 use logform::{FormattedEntry, LogInfo};
@@ -29,7 +29,7 @@ use mongodb::{
     bson::doc, bson::oid::ObjectId, bson::Bson, bson::Document, bson::RawDocumentBuf,
     options::FindOptions, Client, Collection,
 };
-use std::{fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration, time::Instant};
 use tokio::{runtime::Handle, sync::OnceCell};
 use winston_transport::{
     content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
@@ -69,8 +69,15 @@ impl fmt::Debug for MongoDBOptions {
 ///
 /// # Errors
 ///
+/// Wrap the transport in [`Retry`](winston_transport::Retry) to ride out an
+/// outage. A failed write can have stored part of its batch, so the transport
+/// remembers the `_id`s of the last batch that failed. The same batch, written
+/// again within the [retry window](MongoDBTransportBuilder::retry_window) and
+/// with no other batch in between, then stores only what is missing.
+///
 /// An entry MongoDB cannot store does not fail the others in its batch. They are
-/// stored, and the write returns a permanent [`RejectedEntries`].
+/// stored, and the write returns a permanent [`RejectedEntries`]. Do not repeat
+/// that batch: it would store the others again.
 ///
 /// # Indexes
 ///
@@ -82,6 +89,17 @@ impl fmt::Debug for MongoDBOptions {
 pub struct MongoDBTransport {
     connection: Arc<Connection>,
     create_indexes: bool,
+    retry_window: Duration,
+    unconfirmed: Option<Unconfirmed>,
+}
+
+/// The identity of a batch that was sent and not confirmed.
+struct Unconfirmed {
+    /// Tells a repeat of the batch from another one.
+    contents: Vec<String>,
+    ids: Vec<ObjectId>,
+    at: DateTime<Utc>,
+    first_attempt: Instant,
 }
 
 impl MongoDBTransport {
@@ -152,6 +170,7 @@ impl MongoDBTransport {
 pub struct MongoDBTransportBuilder {
     connection: Connection,
     create_indexes: bool,
+    retry_window: Duration,
 }
 
 impl MongoDBTransportBuilder {
@@ -166,6 +185,7 @@ impl MongoDBTransportBuilder {
                 runtime: None,
             },
             create_indexes: true,
+            retry_window: Duration::from_secs(60),
         }
     }
 
@@ -176,6 +196,22 @@ impl MongoDBTransportBuilder {
     /// server for 5 s, unless the string sets `serverSelectionTimeoutMS`.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.connection.write_timeout = timeout;
+        self
+    }
+
+    /// How long after its first attempt a failed batch, written again, counts as
+    /// a retry and not as new entries. 60 s by default.
+    ///
+    /// Make it at least the limit of the [`Retry`](winston_transport::Retry)
+    /// around the transport plus the [write timeout](Self::write_timeout). A
+    /// retry after the window can store entries twice.
+    ///
+    /// The transport cannot tell a retry from new entries that are equal in
+    /// level, message and meta. If `Retry` gives up on a batch and an equal one
+    /// is logged next, within the window, the two are stored once. A `timestamp`
+    /// in the meta keeps entries apart.
+    pub fn retry_window(mut self, window: Duration) -> Self {
+        self.retry_window = window;
         self
     }
 
@@ -205,6 +241,8 @@ impl MongoDBTransportBuilder {
         MongoDBTransport {
             connection: Arc::new(self.connection),
             create_indexes: self.create_indexes,
+            retry_window: self.retry_window,
+            unconfirmed: None,
         }
     }
 }
@@ -221,15 +259,39 @@ impl Transport for MongoDBTransport {
         if entries.is_empty() {
             return Ok(());
         }
+        let contents: Vec<_> = entries.iter().map(|e| content_id(&e.info)).collect();
+        // Content alone cannot be the `_id`: two entries may be equal.
+        let is_retry = self.unconfirmed.as_ref().is_some_and(|u| {
+            u.contents == contents && u.first_attempt.elapsed() < self.retry_window
+        });
+        if !is_retry {
+            self.unconfirmed = Some(Unconfirmed {
+                ids: contents.iter().map(|_| ObjectId::new()).collect(),
+                at: Utc::now(),
+                first_attempt: Instant::now(),
+                contents,
+            });
+        }
+        let identity = self.unconfirmed.as_ref().expect("set above");
         let batch = Batch::new(
             entries
                 .into_iter()
-                .map(|e| document::to_document(ObjectId::new().into(), e.info, Utc::now())),
+                .zip(&identity.ids)
+                .map(|(entry, id)| document::to_document((*id).into(), entry.info, identity.at)),
         );
         let connection = Arc::clone(&self.connection);
-        connection
+        let written = connection
             .run_write(async { batch.insert(&connection.collection().await?).await })
-            .await?;
+            .await;
+        // A rejection settles every entry of the batch, as success does.
+        let settled = match &written {
+            Ok(()) => true,
+            Err(error) => error.downcast_ref::<RejectedEntries>().is_some(),
+        };
+        if settled {
+            self.unconfirmed = None;
+        }
+        written?;
 
         if std::mem::take(&mut self.create_indexes) {
             let runtime = connection.handle()?;
