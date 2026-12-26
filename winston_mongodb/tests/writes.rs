@@ -44,6 +44,28 @@ fn assert_rejected(err: &TransportError, index: usize) {
 }
 
 #[tokio::test]
+async fn an_integer_beyond_i64_is_stored_and_read_back_exactly() {
+    let server = FakeMongo::start();
+    let mut transport = transport(&server);
+    let mut hashed = entry("hashed");
+    let trace = json!({ "ids": [u64::MAX, 7, -1] });
+    hashed.info.meta.insert("hash", json!(u64::MAX));
+    hashed.info.meta.insert("trace", trace.clone());
+
+    transport
+        .log_batch(vec![entry("before"), hashed, entry("after")])
+        .await
+        .unwrap();
+
+    assert_eq!(server.state().messages(), ["after", "before", "hashed"]);
+    let mut source = transport.query_handle().query(&LogQuery::all()).unwrap();
+    source.next_dyn().await.unwrap();
+    let read = source.next_dyn().await.unwrap().unwrap();
+    assert_eq!(read.meta.get("hash"), Some(&json!(u64::MAX)));
+    assert_eq!(read.meta.get("trace"), Some(&trace));
+}
+
+#[tokio::test]
 async fn an_entry_bson_cannot_hold_does_not_take_its_batch_with_it() {
     let server = FakeMongo::start();
     let mut bad = entry("bad");

@@ -6,13 +6,17 @@
 //! to the document, and an entry queried with `fields` naming it carries the one
 //! it was stored under, which the server rejects or which collides with a content
 //! id.
+//!
+//! BSON has no integer wider than `i64`. A larger one, such as a hash or a trace
+//! id, is stored as a `Decimal128`, which holds every `u64` exactly and which
+//! MongoDB compares with other numbers by value.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use logform::LogInfo;
-use mongodb::bson::{self, Bson, Document, RawDocument, RawDocumentBuf};
-use serde_json::Value;
+use mongodb::bson::{self, Bson, Decimal128, Document, RawDocument, RawDocumentBuf};
+use serde_json::{json, Value};
 use winston_transport::{TransportError, TransportResult};
 
 /// The largest document the server accepts.
@@ -68,7 +72,7 @@ fn to_bson(value: Value, depth: usize) -> Result<Bson, Unstorable> {
         Value::Bool(b) => Bson::Boolean(b),
         Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
             (Some(int), ..) => Bson::Int64(int),
-            (_, Some(wide), _) => return Err(Unstorable(format!("{wide} exceeds an i64"))),
+            (_, Some(wide), _) => Bson::Decimal128(decimal(wide)),
             (.., float) => Bson::Double(float.unwrap_or(f64::NAN)),
         },
         Value::String(s) => Bson::String(s),
@@ -83,6 +87,32 @@ fn to_bson(value: Value, depth: usize) -> Result<Bson, Unstorable> {
                 .map(|(key, value)| Ok((key, to_bson(value, depth + 1)?)))
                 .collect::<Result<_, _>>()?,
         ),
+    })
+}
+
+fn decimal(int: u64) -> Decimal128 {
+    int.to_string()
+        .parse()
+        .expect("34 digits hold the 20 of a u64")
+}
+
+fn to_json(value: Bson) -> TransportResult<Value> {
+    Ok(match value {
+        // Written by `to_bson` if it is an integer beyond `i64`.
+        Bson::Decimal128(decimal) => {
+            let text = decimal.to_string();
+            match text.parse::<u64>() {
+                Ok(int) if i64::try_from(int).is_err() => int.into(),
+                _ => json!({ "$numberDecimal": text }),
+            }
+        }
+        Bson::Array(items) => items.into_iter().map(to_json).collect::<Result<_, _>>()?,
+        Bson::Document(doc) => Value::Object(
+            doc.into_iter()
+                .map(|(key, value)| Ok((key, to_json(value)?)))
+                .collect::<TransportResult<_>>()?,
+        ),
+        value => bson::from_bson(value).map_err(TransportError::other)?,
     })
 }
 
@@ -165,8 +195,10 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
         message.as_ref().ok_or_else(|| missing("message"))?;
     }
 
-    let mut meta: HashMap<String, Value> =
-        bson::from_document(meta).map_err(TransportError::other)?;
+    let mut meta = meta
+        .into_iter()
+        .map(|(key, value)| Ok((key, to_json(value)?)))
+        .collect::<TransportResult<HashMap<_, _>>>()?;
     meta.insert("timestamp".to_string(), Value::from(timestamp.to_rfc3339()));
     Ok(LogInfo::from_parts(
         level.unwrap_or_default(),
@@ -179,7 +211,7 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use serde_json::json;
+    use proptest::prelude::*;
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
@@ -234,6 +266,17 @@ mod tests {
 
     fn stored(info: LogInfo) -> Result<RawDocumentBuf, Unstorable> {
         to_document(Bson::Int32(1), info, now())
+    }
+
+    proptest! {
+        #[test]
+        fn an_integer_reads_back_as_written(int in any::<u64>(), negative in any::<i64>()) {
+            for value in [json!(int), json!(negative), json!({ "in": [int, negative] })] {
+                let raw = stored(entry(&[("n", value.clone())])).unwrap();
+                let read = to_entry(&raw, false).unwrap();
+                prop_assert_eq!(read.meta.get("n"), Some(&value));
+            }
+        }
     }
 
     #[test]
