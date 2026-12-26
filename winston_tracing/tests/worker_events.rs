@@ -13,9 +13,9 @@ use logform::FormattedEntry;
 use tracing::{dispatcher, Dispatch};
 use tracing_subscriber::prelude::*;
 use winston::{default_spawner, Logger, LoggerTransport, Medium, Transport, TransportResult};
-use winston_tracing::{muted_spawner, prelude::*, DirectLayer};
+use winston_tracing::{prelude::*, DirectLayer, SpanEvents};
 
-/// Emits one event into `dispatch` for each entry it writes. Workers run on
+/// Emits one event, in a span, into `dispatch` for each entry it writes. Workers run on
 /// their own threads, which do not inherit a test's scoped subscriber.
 struct Chatty {
     inner: Capture,
@@ -29,7 +29,7 @@ impl Transport for Chatty {
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         (self.before_write)();
         dispatcher::with_default(self.dispatch.get().unwrap(), || {
-            tracing::info!("from the transport");
+            tracing::info_span!("write").in_scope(|| tracing::info!("from the transport"));
         });
         self.inner.log(entry).await
     }
@@ -71,7 +71,43 @@ fn a_direct_transport_does_not_log_its_own_events() {
     layer.flush();
 
     assert_eq!(capture.messages(), ["request"]);
-    assert_eq!(neighbour.seen(), ["request", "from the transport"]);
+    assert_eq!(
+        neighbour.seen(),
+        ["request", "span write", "from the transport"]
+    );
+}
+
+#[test]
+fn a_logger_transport_does_not_log_its_own_events_or_spans() {
+    let (capture, neighbour) = (Capture::default(), Recorder::default());
+    let dispatch = Arc::new(OnceLock::new());
+    let logger = Arc::new(
+        Logger::builder()
+            .transport(Chatty {
+                inner: capture.clone(),
+                dispatch: Arc::clone(&dispatch),
+                before_write: Box::new(|| {}),
+            })
+            .build(),
+    );
+    let layer = Arc::clone(&logger)
+        .layer()
+        .with_span_events(SpanEvents::default().on_new().on_close());
+    let subscriber = tracing_subscriber::registry()
+        .with(layer)
+        .with(neighbour.clone());
+    dispatch.set(Dispatch::new(subscriber)).unwrap();
+
+    dispatcher::with_default(dispatch.get().unwrap(), || tracing::info!("request"));
+    // As above: two flushes see anything the transport fed back.
+    logger.flush().unwrap();
+    logger.flush().unwrap();
+
+    assert_eq!(capture.messages(), ["request"]);
+    assert_eq!(
+        neighbour.seen(),
+        ["request", "span write", "from the transport"]
+    );
 }
 
 #[test]
@@ -90,12 +126,8 @@ fn a_logger_transport_that_emits_on_a_full_queue_does_not_wait_for_itself() {
             let _ = wait.lock().unwrap().recv();
         }),
     };
-    let logger = Arc::new(
-        Logger::builder()
-            .spawner(muted_spawner(default_spawner()))
-            .transport(LoggerTransport::new(transport).with_queue_capacity(1))
-            .build(),
-    );
+    let logger = Arc::new(Logger::builder().build());
+    let handle = logger.add_transport(LoggerTransport::new(transport).with_queue_capacity(1));
     let subscriber = tracing_subscriber::registry().with(Arc::clone(&logger).layer());
     dispatch.set(Dispatch::new(subscriber)).unwrap();
 
@@ -106,6 +138,9 @@ fn a_logger_transport_that_emits_on_a_full_queue_does_not_wait_for_itself() {
     });
     drop(go);
 
-    finishes("flush", move || logger.flush().unwrap());
+    let flushed = Arc::clone(&logger);
+    finishes("flush", move || flushed.flush().unwrap());
     assert_eq!(capture.messages(), ["being written", "fills the queue"]);
+    // The transport's event was left out, not dropped by the full queue.
+    assert_eq!(logger.transport_stats(handle).unwrap().dropped_total, 0);
 }

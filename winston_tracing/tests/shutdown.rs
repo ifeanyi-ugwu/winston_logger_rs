@@ -2,9 +2,12 @@
 
 mod common;
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use common::Capture;
@@ -122,4 +125,27 @@ fn stats_count_the_entries_a_full_queue_dropped() {
         DirectLayer::QUEUE_CAPACITY as u64 + 1
     );
     drop(open);
+}
+
+#[test]
+fn close_async_finishes_when_a_full_queues_worker_shares_the_thread() {
+    let (send, mut spawned) = futures::channel::mpsc::unbounded();
+    let layer = DirectLayer::builder(Arc::new(move |task| send.unbounded_send(task).unwrap()))
+        .transport(Capture::default())
+        .build();
+    let _guard = tracing_subscriber::registry()
+        .with(layer.clone())
+        .set_default();
+    for _ in 0..DirectLayer::QUEUE_CAPACITY + 1 {
+        tracing::info!("queued or dropped");
+    }
+
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let worker = spawned.try_next().unwrap().unwrap();
+        // `join` polls the close before the worker has made any room.
+        futures::executor::block_on(futures::future::join(layer.close_async(), worker));
+        let _ = done.send(());
+    });
+    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
 }

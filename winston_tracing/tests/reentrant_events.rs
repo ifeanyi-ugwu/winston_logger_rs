@@ -6,15 +6,16 @@ mod common;
 
 use std::{
     fmt, io,
-    sync::{mpsc, Arc, OnceLock},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     thread,
     time::Duration,
 };
 
 use common::{Capture, Recorder};
-use logform::{FinalizeExt, Format, LogInfo};
+use futures::future::BoxFuture;
+use logform::{FinalizeExt, Format, FormattedEntry, LogInfo};
 use tracing_subscriber::prelude::*;
-use winston::{default_spawner, Logger, WriteSink};
+use winston::{default_spawner, Logger, Offer, Sink, WriteSink};
 use winston_tracing::{prelude::*, DirectLayer};
 
 struct NoisyFormat;
@@ -39,6 +40,30 @@ impl io::Write for NoisyWriter {
     fn flush(&mut self) -> io::Result<()> {
         tracing::info!("from the writer's flush");
         Ok(())
+    }
+}
+
+/// A sink that is not one of winston's, so only this crate knows that its
+/// events come from the output path.
+#[derive(Default)]
+struct NoisySink(Mutex<()>);
+
+impl Sink<FormattedEntry> for NoisySink {
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        let _writing = self.0.lock().unwrap();
+        tracing::info!("from the sink");
+        Offer::Accepted
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let _writing = self.0.lock().unwrap();
+            tracing::info!("from the sink's flush");
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.flush()
     }
 }
 
@@ -67,6 +92,7 @@ fn installed() -> &'static Installed {
         let direct = DirectLayer::builder(default_spawner())
             .format(NoisyFormat.into_pipeline())
             .sink(WriteSink::new(NoisyWriter))
+            .sink(NoisySink::default())
             .transport(direct_entries.clone())
             .build();
         let logger = Arc::new(
@@ -108,10 +134,12 @@ fn finishes(what: &str, f: impl FnOnce() + Send + 'static) {
 fn events_from_formats_writers_and_values_do_not_reenter_the_layers() {
     let installed = installed();
 
-    finishes("an event through a noisy format and writer", || {
+    finishes("an event through a noisy format, writer and sink", || {
         tracing::info!("request");
     });
-    finishes("a flush of a noisy writer", || installed.direct.flush());
+    finishes("a flush of a noisy writer and sink", || {
+        installed.direct.flush()
+    });
     finishes("recording a noisy value", || {
         let span = tracing::info_span!("job", status = tracing::field::Empty);
         let _entered = span.enter();
@@ -133,7 +161,13 @@ fn events_from_formats_writers_and_values_do_not_reenter_the_layers() {
         assert_eq!(of_interest[1].meta["status"], "formatted");
     }
     let seen = installed.neighbour.seen();
-    for message in ["from the format", "from the writer", "from the value"] {
+    for message in [
+        "from the format",
+        "from the writer",
+        "from the sink",
+        "from the sink's flush",
+        "from the value",
+    ] {
         assert!(seen.iter().any(|s| s == message), "{message}: {seen:?}");
     }
 }

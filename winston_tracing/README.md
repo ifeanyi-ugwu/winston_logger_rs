@@ -65,13 +65,12 @@ also logs through the same `Logger`, or needs one of the features in its column.
 ```rust,no_run
 use std::sync::Arc;
 use tracing_subscriber::prelude::*;
-use winston::{default_spawner, transports::stdout, Logger};
-use winston_tracing::{muted_spawner, prelude::*, SpanEvents};
+use winston::{transports::stdout, Logger};
+use winston_tracing::{prelude::*, SpanEvents};
 
 let logger = Arc::new(
     Logger::builder()
         .level("info")
-        .spawner(muted_spawner(default_spawner()))
         .transport(stdout())
         .build(),
 );
@@ -87,10 +86,9 @@ logger.close();
 
 **Shutdown.** An installed subscriber is never dropped. Keep a clone of the
 `DirectLayer`, or an `Arc` of the `Logger`, and call `close()` before the process
-exits, or queued entries are lost. On an async runtime use `close_async()`. It parks the
-thread while a queue is full, so on a current-thread runtime give the transports workers
-of their own, as `default_spawner` does. Workers sharing the runtime's only thread could
-not empty the queue, and the call would hang.
+exits, or queued entries are lost. On an async runtime use `close_async()`, which yields
+while the transports drain; `close()` never returns on a current-thread runtime that also
+runs the workers.
 
 **Levels.** A layer's level limits that layer alone. Other layers still see every
 event, and spans of any level still contribute their fields. The cost is that `tracing`
@@ -130,16 +128,36 @@ NaN and 128-bit integers, are strings.
 **The `log` crate.** Records bridged by `tracing-log` keep their own target and
 location.
 
-**Transports that use `tracing`.** An event a transport emits while writing is not
-logged back to it, or to any other layer of this crate. `DirectLayer` arranges this
-itself; a `Logger` needs `muted_spawner`, as above. Work a transport hands to another
-task, such as an HTTP client's connection, is not covered. The
-[`muted_spawner`](https://docs.rs/winston_tracing/latest/winston_tracing/fn.muted_spawner.html)
-documentation shows how to exclude it by target.
+**Transports that use `tracing`.** Transports emit events of their own while they write;
+HTTP clients do. If those were logged, each write would cause the next. The layers of this
+crate leave out every event and span entry that comes from a transport's worker, its
+`on_error` hook, a `WriteSink`'s writer, or a format or sink the layer itself is running.
+Other layers still see them, so put a `fmt` layer beside this one to watch a transport.
 
-Calling `Logger::log` or `Logger::flush` yourself is not covered either. If the logger
-has a direct sink (`LoggerTransport::from_sink`) whose writer emits tracing events, and
-`WinstonLayer` is installed, such a call deadlocks.
+The check looks at the current thread. Work a transport hands to another thread or task,
+such as `spawn_blocking` or an HTTP client's connection task, is not covered. Exclude it by
+target:
+
+```rust,no_run
+use tracing_subscriber::{filter::filter_fn, prelude::*};
+use winston::default_spawner;
+use winston_tracing::DirectLayer;
+
+let layer = DirectLayer::builder(default_spawner()).build();
+tracing_subscriber::registry()
+    .with(layer.with_filter(filter_fn(|meta| !meta.target().starts_with("hyper"))))
+    .init();
+```
+
+When the application calls `Logger::log` itself, events from the logger's formats and from
+a `Sink` of your own are not recognised. A format's event is logged as one more entry, and
+a sink that emits an event while it holds its lock deadlocks.
+
+A transport cannot forward entries to these layers by emitting them as `tracing` events,
+since they come from a worker. Hand them to the other `Logger` instead, and await
+`log_async` (winston's `async-log` feature): from a worker, `Logger::log` never waits
+for a full `Block` queue. It drops the entry and counts it in that transport's
+`dropped_total`.
 
 **Rust version.** Rust 1.88 or later.
 
