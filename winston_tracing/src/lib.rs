@@ -1,3 +1,7 @@
+mod reentry;
+
+pub use reentry::muted_spawner;
+
 use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
 use std::{sync::Arc, time::Instant};
 use tracing::{span, Event, Level, Subscriber};
@@ -39,9 +43,15 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let span = ctx.span(id).expect("span not found, this is a bug");
+    // Collected before taking the lock: a value's `Debug` can emit an event,
+    // and that event reads this span.
+    let mut fields = Meta::new();
+    values.record(&mut FieldVisitor(&mut fields));
     let mut extensions = span.extensions_mut();
     if let Some(data) = extensions.get_mut::<SpanData>() {
-        values.record(&mut FieldVisitor(&mut data.fields));
+        for (key, value) in fields {
+            data.fields.insert(key, value);
+        }
     }
 }
 
@@ -189,6 +199,9 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 /// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
 /// the callback block until it delivers.
 ///
+/// Events emitted by a format, a sink or a transport's worker are not logged
+/// by this layer; see [`muted_spawner`] for what that does not cover.
+///
 /// [`level`](DirectLayerBuilder::level) limits this layer without affecting
 /// the rest of the subscriber. The cost is that `tracing` cannot skip verbose
 /// callsites on its behalf. To skip them for the whole subscriber, add a
@@ -222,7 +235,7 @@ pub struct DirectLayer {
 impl DirectLayer {
     pub fn builder(spawn_fn: SpawnFn) -> DirectLayerBuilder {
         DirectLayerBuilder {
-            spawn_fn,
+            spawn_fn: muted_spawner(spawn_fn),
             format: None,
             sinks: Vec::new(),
             max_level: LevelFilter::TRACE,
@@ -233,6 +246,7 @@ impl DirectLayer {
     /// transport and flushed. Clones share the sinks, so keep a clone before
     /// handing the layer to the subscriber.
     pub fn flush(&self) {
+        let _muted = reentry::mute();
         futures::executor::block_on(self.sink.flush());
     }
 }
@@ -318,8 +332,10 @@ where
         if !self.has_sinks || *event.metadata().level() > self.max_level {
             return;
         }
-        let info = build_log_info(event, &ctx);
-        self.sink.offer(info).block();
+        let Some(_muted) = reentry::enter() else {
+            return;
+        };
+        self.sink.offer(build_log_info(event, &ctx)).block();
     }
 }
 
@@ -377,6 +393,10 @@ impl SpanEvents {
 /// alone: neighbouring layers still see every event, and spans of any level
 /// still contribute their fields. To skip verbose callsites for the whole
 /// subscriber, add a [`LevelFilter`] as a layer of its own.
+///
+/// If a transport can emit tracing events, build the logger with
+/// [`muted_spawner`]. Without it, a transport whose queue is full can wait for
+/// itself.
 ///
 /// For new code, prefer [`DirectLayer`] — it composes logform and transports
 /// without the Logger's background thread.
@@ -472,6 +492,9 @@ where
         store_span(attrs, id, &ctx);
 
         if self.span_events.new {
+            let Some(_muted) = reentry::enter() else {
+                return;
+            };
             let mut meta = Meta::new();
             attrs.record(&mut FieldVisitor(&mut meta));
             let metadata = attrs.metadata();
@@ -490,6 +513,9 @@ where
         if !self.span_events.close {
             return;
         }
+        let Some(_muted) = reentry::enter() else {
+            return;
+        };
 
         let span = ctx.span(&id).expect("span not found, this is a bug");
         let extensions = span.extensions();
@@ -523,6 +549,9 @@ where
             .logger
             .is_level_enabled(map_level(event.metadata().level()))
         {
+            let Some(_muted) = reentry::enter() else {
+                return;
+            };
             self.logger.log(build_log_info(event, &ctx));
         }
     }
