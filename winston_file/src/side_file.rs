@@ -7,7 +7,7 @@ use crate::line_reader::Span;
 /// How many side files one log can have before saving another is refused.
 const MAX_SIDE_FILES: u32 = 1000;
 
-/// Create `path` with the permissions of the log it holds content from.
+/// Create `path`, on Unix with the permissions of the log it holds content from.
 ///
 /// Fails if anything is at `path`, a symlink included: a name that can be
 /// predicted must not lead a write out of the log directory. The check and the

@@ -48,9 +48,9 @@ const MAX_HOLD: Duration = Duration::from_secs(60 * 60);
 /// later calls of the same kind do not reach the transport. Each waits out the rest
 /// if it fits its window, and otherwise returns the same error. A call held back this
 /// way counts as a transient failure, so it does not end the outage. An endpoint that
-/// usually asks for more than `limit` therefore loses the entries written during the
-/// delay, each reported as an error. A delay over one hour counts as one hour. The
-/// attempt made by `close` is not held back.
+/// usually asks for more than `limit` therefore loses entries written during the
+/// delay. A delay over one hour counts as one hour. The attempt made by `close` is
+/// not held back.
 ///
 /// A [permanent](crate::TransportError::permanent) error is never retried and
 /// does not change the outage. A transport may raise one before any I/O, for an

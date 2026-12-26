@@ -17,17 +17,18 @@ use winston_transport::Transport;
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
 /// directly into one or more sinks — no [`Logger`] required.
 ///
-/// The layer is a [`Formatted`] stage over a [`Fanout`] of [`Sink`]s, the same
-/// pieces the [`Logger`] is built from. Each transport added with
-/// [`transport`](DirectLayerBuilder::transport) gets its own bounded queue and
-/// worker task, spawned via the `SpawnFn` passed to the builder. The queue
-/// drops the newest entry when full, so the tracing callback never blocks on a
-/// slow transport and one slow transport never delays another. Drops are
-/// counted in [`transport_stats`](DirectLayer::transport_stats).
+/// The layer is a [`Formatted`] stage over a [`Fanout`] of [`Sink`]s. Each
+/// transport added with [`transport`](DirectLayerBuilder::transport) gets its
+/// own bounded queue and worker task, spawned via the `SpawnFn` passed to the
+/// builder. The queue drops the newest entry when full, so the tracing callback
+/// never blocks on a slow transport. Drops are counted in
+/// [`transport_stats`](DirectLayer::transport_stats). A transport that blocks
+/// its thread holds up every worker on that thread, as with
+/// [`single_threaded_spawner`](winston::single_threaded_spawner).
 ///
 /// A sink added with [`sink`](DirectLayerBuilder::sink) is offered every entry
 /// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
-/// the callback block until it delivers.
+/// the callback block until it takes the entry or closes.
 ///
 /// Events emitted by a format, a sink or a transport while it delivers an entry
 /// are not logged; see the crate documentation for what that does not cover.
@@ -47,7 +48,7 @@ use winston_transport::Transport;
 /// tracing_subscriber::registry()
 ///     .with(
 ///         DirectLayer::builder(default_spawner())
-///             .format(logform::json())
+///             .format(winston::format::json())
 ///             .sink(WriteSink::new(std::io::stdout()))
 ///             .build(),
 ///     )
@@ -85,6 +86,15 @@ impl DirectLayer {
     /// Called from a transport or a [`WriteSink`](winston::WriteSink)'s writer
     /// ([`is_delivering`] is `true`), this returns at once without flushing. A
     /// worker cannot wait for itself.
+    ///
+    /// This blocks the calling thread, so it never returns where the
+    /// transports' workers need that thread to run, as on a current-thread
+    /// async runtime. Use [`flush_async`](Self::flush_async) there.
+    ///
+    /// # Panics
+    ///
+    /// Panics inside a `futures` executor, such as
+    /// `futures::executor::block_on`, which cannot be nested.
     pub fn flush(&self) {
         if is_delivering() {
             return;
@@ -128,6 +138,11 @@ impl DirectLayer {
     ///
     /// Called from a transport or a [`WriteSink`](winston::WriteSink)'s writer
     /// ([`is_delivering`] is `true`), this returns at once and closes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics inside a `futures` executor, such as
+    /// `futures::executor::block_on`, which cannot be nested.
     pub fn close(&self) {
         if is_delivering() {
             return;
@@ -376,7 +391,9 @@ impl WinstonLayer {
 /// ```
 ///
 /// When you need a handle to the logger after handing it to the subscriber
-/// (e.g. to flush on shutdown), wrap in `Arc` first:
+/// (e.g. to flush on shutdown), wrap in `Arc` first. An installed subscriber is
+/// never dropped, so nothing else writes out the queued entries before the
+/// process exits:
 ///
 /// ```rust,no_run
 /// use std::sync::Arc;

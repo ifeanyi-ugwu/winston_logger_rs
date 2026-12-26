@@ -59,8 +59,8 @@ impl fmt::Debug for MongoDBOptions {
 /// write tries again. The handles from [`query_handle`](Queryable::query_handle)
 /// and the other handle methods share the transport's client.
 ///
-/// Entries that queue up during a write go out as one `insert_many`. A write
-/// that gets no answer within the
+/// Entries that queue up during a write go out together, up to 64 in one
+/// `insert_many`. A write that gets no answer within the
 /// [write timeout](MongoDBTransportBuilder::write_timeout) fails.
 ///
 /// # Errors
@@ -224,10 +224,15 @@ impl MongoDBTransportBuilder {
     /// The `timestamp` is the entry's own where it has one, so old entries that
     /// are ingested expire by their original time.
     ///
-    /// The setting is part of the index on `timestamp`. If the collection
-    /// already has that index with another setting, the server refuses the
-    /// change and [`ensure_indexes`](MongoDBTransport::ensure_indexes) returns
-    /// its error. Drop the index or change it with `collMod`.
+    /// The setting is part of the index on `timestamp` and has no effect until
+    /// that index exists. Writes through an ingest handle do not create it. Call
+    /// [`ensure_indexes`](MongoDBTransport::ensure_indexes) if those are the only
+    /// writes, or if [`create_indexes`](Self::create_indexes) is off.
+    ///
+    /// If the collection already has that index with another setting, the
+    /// server refuses the change and
+    /// [`ensure_indexes`](MongoDBTransport::ensure_indexes) returns its error. Drop the
+    /// index or change it with `collMod`.
     ///
     /// [`build`](Self::build) refuses less than 1 s, which the server would take
     /// for 0, and more than the server's limit of 2,147,483,647 s.
@@ -422,9 +427,11 @@ impl MongoDBQueryHandle {
     ///
     /// Returns the source plus a [`MongoDBConsumeToken`]. Drain the source
     /// fully, then call [`MongoDBConsumeToken::delete_consumed`] to remove
-    /// exactly the documents that were read. Documents inserted after the
-    /// cursor opened, or skipped by `start`/`limit`, are untouched. This is
-    /// the precise way to "move" logs out of MongoDB into another transport.
+    /// exactly the documents that were read. Documents the source did not
+    /// emit, such as those skipped by `start`/`limit` or inserted after the
+    /// drain, are untouched. A document inserted during the drain can be
+    /// emitted, and is then deleted with the rest. This is the precise way to
+    /// "move" logs out of MongoDB into another transport.
     ///
     /// If you delete before the source is fully drained, only the documents
     /// emitted so far are removed.

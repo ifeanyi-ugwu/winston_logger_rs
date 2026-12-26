@@ -25,17 +25,21 @@ use crate::DailyRotateRotationHandle;
 /// `batch_size` controls the per-`ingest` call size.
 ///
 /// Files go out oldest first. A file that is being compressed, or that another
-/// pass is shipping, is left for the next pass.
+/// pass is shipping, is left for the next pass. A file that another process with
+/// the same filename is writing to is shipped and deleted like any other.
 ///
 /// On a per-file failure, the file is left in place — no delete. The function
 /// continues with the remaining files. Counts of successes and failures are
 /// surfaced via [`ShipStats`]. Failed files will be retried on the next call,
-/// which is the right behavior for periodic shipping.
+/// which is the right behavior for periodic shipping. A retry sends the whole
+/// file again, including entries the target already took, so the target must
+/// tolerate duplicates.
 ///
 /// Lines that are not log entries, such as one that a crash cut short, would be
-/// deleted unread. They are first saved beside the log in `<file>.torn`, which
-/// `max_files` does not count, and then the entries ship. If they cannot be saved,
-/// that is a ship failure. A line longer than [`winston_file::MAX_LINE`] counts as
+/// deleted unread. They are first saved beside the log in `<file>.torn` (or
+/// `<file>.torn.<n>` if that name is taken), and then the entries ship.
+/// `max_files` does not count these files. If the lines cannot be saved, that is
+/// a ship failure. A line longer than [`winston_file::MAX_LINE`] counts as
 /// not an entry, even a valid one.
 ///
 /// The files must therefore hold JSON lines. One in another format ends up in its
@@ -45,15 +49,15 @@ use crate::DailyRotateRotationHandle;
 ///
 /// `ship_rotated_files` is one pass. For "every N seconds, ship whatever has
 /// rotated since last time," wrap it in your own loop with whatever timer
-/// fits your runtime. The shape is intentionally not packaged here —
-/// runtime choice, retry policy, shutdown signal, and observability are all
-/// caller-specific decisions that a one-size helper would prejudge.
+/// fits your runtime. Runtime choice, retry policy, shutdown signal, and
+/// observability are left to the caller.
 ///
-/// ```ignore
+/// ```no_run
 /// use std::time::Duration;
-/// use winston_daily_rotate_file::archive::ship_rotated_files;
+/// use winston_daily_rotate_file::{archive::ship_rotated_files, DailyRotateRotationHandle};
+/// use winston_transport::DynIngestHandle;
 ///
-/// // `rotation`: DailyRotateRotationHandle, `target`: &dyn DynIngestHandle.
+/// # async fn ship_periodically(rotation: DailyRotateRotationHandle, target: &dyn DynIngestHandle) {
 /// loop {
 ///     match ship_rotated_files(&rotation, target, 100).await {
 ///         Ok(stats) => {
@@ -72,6 +76,7 @@ use crate::DailyRotateRotationHandle;
 ///     tokio::time::sleep(Duration::from_secs(60)).await;
 ///     // ...or std::thread::sleep, or whatever timer your runtime uses.
 /// }
+/// # }
 /// ```
 pub async fn ship_rotated_files(
     rotation: &DailyRotateRotationHandle,
@@ -142,21 +147,24 @@ fn open_content(path: &Path) -> std::io::Result<Box<dyn BufRead + Send>> {
     })
 }
 
-/// Outcome of one `ship_rotated_files` pass. Counters are independent — a
-/// pass might successfully ship 3 files, hit a network failure on 1, and
-/// fail to delete 1 of the successfully shipped ones.
+/// Outcome of one `ship_rotated_files` pass. A file counts in one of
+/// `files_shipped`, `ship_failures` and `delete_failures`, or in none of them if
+/// it was left for the next pass.
 #[derive(Debug, Default, Clone)]
 pub struct ShipStats {
     /// Files for which both the ingest and the delete succeeded.
     pub files_shipped: usize,
-    /// Total entries shipped across all successful files.
+    /// Entries in the files the target took, including files that could not be
+    /// deleted afterward.
     pub entries_shipped: usize,
-    /// Files where the ingest itself failed; the file is left in place.
+    /// Files left in place because reading them, saving their lines that are not
+    /// entries, or the ingest failed.
     pub ship_failures: usize,
     /// Files that ingested cleanly but couldn't be deleted afterward; the
     /// next pass will reship them.
     pub delete_failures: usize,
-    /// Files with lines that are not entries, which are now in a `.torn` file.
+    /// Files the target took that had lines that are not entries. Those lines
+    /// are in a `.torn` file.
     pub side_files: usize,
     pub last_ship_error: Option<String>,
     pub last_delete_error: Option<String>,

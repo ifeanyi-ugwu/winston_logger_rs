@@ -84,7 +84,7 @@ own thread; `Logger::builder().spawner(..)` puts workers on a runtime. Inside a
 line is out before `log` returns.
 
 **A full queue.** Each transport declares a `MEDIUM`. A `Local` transport (file,
-terminal) blocks the caller when its queue is full. A `Remote` transport (HTTP,
+`WriterTransport`) blocks the caller when its queue is full. A `Remote` transport (HTTP,
 MongoDB) drops the newest entry, so an unreachable service cannot stall the
 application. Override either with `LoggerTransport::with_overflow_policy`. Drops and
 failed writes are counted in `Logger::transport_stats`.
@@ -105,10 +105,9 @@ logger that feeds it, for example a helper thread that its `close` joins.
 
 A transport that forwards entries to another logger should await `log_async` (feature
 `async-log`) and `flush_async`. Forwarding with `log` drops whatever the other queue has
-no room for: 972 of 1000 entries in one run with a queue of 8. Its `flush` must await
-`flush_async` on that logger and its `close` must await `close_async`, or closing the
-outer logger returns before the inner one has written its entries. It must never await
-either on the logger that feeds it.
+no room for. Its `flush` must await `flush_async` on that logger and its `close` must
+await `close_async`, or closing the outer logger returns before the inner one has
+written its entries. It must never await either on the logger that feeds it.
 
 **Failed writes.** An error from a transport is counted and reported, and the
 transport keeps receiving entries. By default the report is a rate-limited line on
@@ -123,13 +122,15 @@ file transport reads its lines back as JSON and filters on `timestamp`, so give 
 
 **Formats.** Formats come from [logform](../logform). `timestamp().finalize(json())`
 runs `timestamp` once per entry and renders per transport. `timestamp().chain(json())`
-is also a complete format but runs `timestamp` again for each transport. A transport
-that implements `Transport<LogInfo>` (registered with `LoggerTransport::structured`)
-receives the record without a rendered line, and its route skips rendering.
+is also a complete format, but as the logger's format it runs `timestamp` again for each
+transport that renders with it. A structured transport, or one with its own format,
+receives no timestamp from it. A transport that implements `Transport<LogInfo>`
+(registered with `LoggerTransport::structured`) receives the record without a rendered
+line, and its route skips rendering.
 
 **Child loggers.** `logger.child(bindings)` returns a handle that adds the bindings to
 every entry that lacks the key. It shares the parent's transports, and dropping it
-does not close them.
+does not close them while another handle remains.
 
 ## Write a transport
 

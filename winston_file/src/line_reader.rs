@@ -2,8 +2,9 @@ use std::io::{self, BufRead, ErrorKind};
 
 /// The longest line that is read as a log entry, newline included.
 ///
-/// A longer one is never held in memory. Queries pass over it, and a drain sets
-/// it aside like any line that is not an entry.
+/// A longer one is never held in memory. Queries pass over it, or fail on it with
+/// [`FileSource::reject_unparseable`](crate::FileSource::reject_unparseable), and
+/// a drain sets it aside like any line that is not an entry.
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
 /// Reads a log line by line in memory bounded by [`MAX_LINE`].

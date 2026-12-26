@@ -29,22 +29,24 @@ use crate::{
 /// Snapshot of a transport's lifetime counters.
 ///
 /// Returned by [`Logger::transport_stats`](crate::Logger::transport_stats).
-/// All fields are monotonically non-decreasing — instantaneous queue depth
-/// is not (yet) exposed; derive throughput / drop rate by sampling.
+/// All fields are monotonically non-decreasing. Queue depth is not exposed;
+/// derive throughput / drop rate by sampling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransportStats {
-    /// Entries successfully handed to the transport's mailbox.
+    /// Entries successfully handed to the transport's mailbox, or accepted by a
+    /// direct sink. Under [`DropOldest`](crate::OverflowPolicy::DropOldest) this
+    /// includes entries evicted later, which `dropped_total` also counts.
     pub dispatched_total: u64,
     /// Entries dropped at the mailbox boundary because the mailbox was
     /// full and the slot's [`OverflowPolicy`](crate::OverflowPolicy) selected a
-    /// drop variant, or because the entry was logged by a thread that
-    /// [is delivering](crate::is_delivering) another and so cannot wait.
+    /// drop variant, or because a blocking dispatch found it full on a thread
+    /// that [is delivering](crate::is_delivering) another entry and so cannot
+    /// wait.
     pub dropped_total: u64,
     /// Entries lost when a `log_async` future was cancelled while this slot
-    /// was backpressured — the awaiting `send` dropped before it enqueued
-    /// (ADR 0009's cancellation contract). Distinct from `dropped_total`
-    /// (policy drops); always 0 for sync `log` and when the `async-log`
-    /// feature is off.
+    /// was backpressured — the awaiting `send` dropped before it enqueued.
+    /// Distinct from `dropped_total` (policy drops); always 0 for sync `log`
+    /// and when the `async-log` feature is off.
     pub cancelled_total: u64,
     /// Entries that reached the transport and were lost because the write
     /// failed. A failed batch counts every entry in it. A failed `flush` or
@@ -126,16 +128,23 @@ pub(crate) type TransportStatsMap = Arc<RwLock<HashMap<TransportHandle, Arc<Tran
 /// Edge-triggered notification of per-transport backpressure transitions.
 ///
 /// Subscribe via [`Logger::subscribe_backpressure`](crate::Logger::subscribe_backpressure).
-/// Emitted only when a slot's mailbox crosses the empty↔full boundary —
-/// not per-entry — so the event rate stays bounded even under sustained
-/// pressure. Pair with [`TransportStats`] for steady-state numbers.
+/// A mailbox is checked when an entry is offered to it, and an event marks a
+/// change in what entries find: a run of entries that all find it full produces
+/// one `Saturated`. A mailbox that stays near capacity can still alternate once
+/// for every entry the worker takes. A sink added with
+/// [`from_sink`](crate::LoggerTransport::from_sink) emits nothing, even one that
+/// queues entries itself. Pair with [`TransportStats`] for steady-state numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackpressureEvent {
-    /// The slot's mailbox transitioned from has-room to full. Subsequent
-    /// dispatches will trigger the slot's [`OverflowPolicy`](crate::OverflowPolicy).
+    /// An entry found the slot's mailbox full. The slot's
+    /// [`OverflowPolicy`](crate::OverflowPolicy) applies to it and to every later
+    /// entry that finds the mailbox full.
     Saturated { handle: TransportHandle },
-    /// The slot's mailbox transitioned from full back to has-room.
+    /// An entry found room after `Saturated`. Draining alone does not emit this,
+    /// so a mailbox that empties while nothing is logged is reported at the next
+    /// entry. An entry that a `Block` slot waited to enqueue does not emit it
+    /// either.
     Recovered { handle: TransportHandle },
 }
 
@@ -149,8 +158,11 @@ pub(crate) fn emit_event(senders: &EventSenders, event: BackpressureEvent) {
     s.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
 }
 
-/// A runtime-agnostic task spawner.  Pass `tokio::runtime::Handle::spawn`,
-/// `smol::spawn`, or any other executor's spawn primitive wrapped in an `Arc`.
+/// A runtime-agnostic task spawner: a closure that hands each future to an
+/// executor, which has to run it to completion. For a Tokio `Handle` that is
+/// `Arc::new(move |fut| { handle.spawn(fut); })`. Where dropping the returned
+/// task cancels it, as with `smol::spawn`, detach the task:
+/// `Arc::new(|fut| smol::spawn(fut).detach())`.
 pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
 
 /// The built-in spawner: runs each future on its own OS thread. Used
@@ -158,10 +170,9 @@ pub type SpawnFn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>
 ///
 /// Simple and isolating — a transport that blocks in `poll` can't stall any
 /// other. But each transport runs on its own worker thread, so a logger
-/// with many transports spawns many OS threads and oversubscribes the scheduler:
-/// fan-out cost scales super-linearly past ~4 transports (see
-/// `docs/spawner-oversubscription-investigation.md`). For many transports, prefer
-/// [`pooled_spawner`] (bounded threads, tolerates blocking) or
+/// with many transports spawns many OS threads and oversubscribes the scheduler,
+/// and fan-out cost then grows faster than the transport count. For many
+/// transports, prefer [`pooled_spawner`] (bounded threads, tolerates blocking) or
 /// [`single_threaded_spawner`] (fastest, non-blocking sinks only).
 pub fn default_spawner() -> SpawnFn {
     Arc::new(|fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>| {
@@ -224,8 +235,7 @@ pub fn single_threaded_spawner() -> SpawnFn {
 /// scalable middle ground: prefer it for loggers with many transports,
 /// especially a mix of blocking and non-blocking sinks.
 ///
-/// `n` is clamped to at least 1; a good value is roughly the core count. See
-/// `docs/spawner-oversubscription-investigation.md`.
+/// `n` is clamped to at least 1; a good value is roughly the core count.
 pub fn pooled_spawner(n: usize) -> SpawnFn {
     let n = n.max(1);
     let senders: Vec<_> = (0..n)

@@ -60,6 +60,11 @@ impl LogInfo {
     }
 
     /// Convert JSON bytes to LogInfo
+    ///
+    /// Reads the nested `{level, message, meta}` object that
+    /// [`to_bytes`](LogInfo::to_bytes) writes. All three keys are required and
+    /// any other key is ignored. The flat object `json()` writes is not in this
+    /// form; read it with [`str::parse`].
     #[cfg(feature = "serde")]
     pub fn from_bytes(bytes: &[u8]) -> IoResult<Self> {
         serde_json::from_slice(bytes)
@@ -123,7 +128,8 @@ impl LogInfo {
 
     /// The metadata entries that may be written beside `level` and `message`.
     /// An entry named `level` or `message` is excluded: the entry's own level
-    /// and message always win, so every format renders the same fields.
+    /// and message always win, so a format built on this cannot write either
+    /// field twice.
     pub fn extra_meta(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.meta
             .iter()
@@ -143,7 +149,8 @@ impl LogInfo {
 
     /// Returns a flattened JSON representation where metadata fields are at the root level.
     /// This is used by transports for consistent serialization and querying.
-    /// Users query fields directly without "meta." prefix.
+    /// Users query fields directly without "meta." prefix. Entries named `level`
+    /// or `message` are left out, as in [`extra_meta`](LogInfo::extra_meta).
     pub fn to_flat_value(&self) -> Value {
         let mut flat = serde_json::Map::new();
         flat.insert("level".to_string(), Value::String(self.level.clone()));
@@ -199,23 +206,27 @@ impl fmt::Display for LogInfo {
 /// `{`, from the left, is tried as the start of the block, and the first one
 /// that reads cleanly to the end of the line wins; the message is the trimmed
 /// text before it. If none does, the whole text is the message and the
-/// metadata is empty. A line has at most 32 candidates, the first 16 and the
-/// last 16 braces, so the cost stays linear in its length.
+/// metadata is empty. The candidates are the first 16 braces, the last 16 and
+/// the brace closed by the last `}`, so the cost stays linear in the line's
+/// length.
 ///
 /// Reading a block:
 ///
 /// - Keys are bare or quoted. Values are quoted strings (`'` or `"`, with
 ///   backslash escapes), numbers, `true`, `false`, `null`, nested `{...}` and
 ///   `[...]`, or bare text up to the next `,` or the closing `}`.
-/// - A quote starts a string only at the start of a value and only when its
-///   partner is on the line; `O'Brien` and a lone `'tis` are plain text.
-/// - A valid JSON object is read as JSON, keeping its key order.
+/// - A quote starts a string only at the start of a key or value and only when
+///   its partner is on the line; `O'Brien` and a lone `'tis` are plain text.
+/// - A valid JSON object is read as JSON, keeping the order of its top-level
+///   keys.
+/// - In any other block, `{...}` and `[...]` values are read up to 16 levels
+///   deep. One nested further is bare text unless it is valid JSON, and a
+///   `[...]` past the limit can turn the arrays around it into bare text too.
 /// - A damaged pair never discards the block. A trailing comma is ignored, an
 ///   empty value is the empty string, a pair without a colon is dropped, and a
 ///   value that is not followed by `,` or `}` is read again as bare text, as
 ///   is a `[` or `{` that is never closed (`a: [1, 5)` is the text `[1`).
-/// - A missing closing `}` is tolerated: the end of the line closes any open
-///   brace.
+/// - A missing final `}` is tolerated: the end of the line closes the block.
 /// - A block with no readable pair is not a block unless it is `{}`, so
 ///   `fn {x}` keeps its braces in the message.
 /// - After the block only whitespace and the characters `. ; , }` may follow.

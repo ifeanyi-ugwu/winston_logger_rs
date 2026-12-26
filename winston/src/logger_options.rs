@@ -65,21 +65,24 @@ impl LoggerOptions {
     /// [`LoggerTransport`].
     ///
     /// # Example
-    /// ```ignore
-    /// use winston_rs::LoggerOptions;
+    /// ```no_run
+    /// use winston::{
+    ///     format::json,
+    ///     transports::{stdout, File},
+    ///     LoggerOptions, LoggerTransport,
+    /// };
     ///
     /// // Raw transport
     /// let options = LoggerOptions::new()
     ///     .transport(stdout())
-    ///     .transport(FileTransport::new("app.log"));
+    ///     .transport(File::builder().filename("app.log").build());
     ///
     /// // Pre-configured transport
-    /// let options = LoggerOptions::new()
-    ///     .transport(
-    ///         LoggerTransport::new(FileTransport::new("app.log"))
-    ///             .with_level("debug")
-    ///             .with_format(json())
-    ///     );
+    /// let options = LoggerOptions::new().transport(
+    ///     LoggerTransport::new(File::builder().filename("debug.log").build())
+    ///         .with_level("debug")
+    ///         .with_format(json()),
+    /// );
     /// ```
     ///
     /// Each call to [`transport`](Self::transport) appends a new transport,
@@ -106,9 +109,11 @@ impl LoggerOptions {
     /// replaces the logger's transports. Each is assigned a unique
     /// [`TransportHandle`].
     ///
-    /// ```ignore
-    /// use winston::LoggerOptions;
+    /// ```no_run
+    /// use winston::{transports::File, LoggerOptions};
     ///
+    /// let file_a = File::builder().filename("a.log").build();
+    /// let file_b = File::builder().filename("b.log").build();
     /// let options = LoggerOptions::new().transports(vec![file_a, file_b]);
     /// ```
     pub fn transports<I>(mut self, transports: I) -> Self
@@ -130,6 +135,8 @@ impl LoggerOptions {
     /// # Arguments
     ///
     /// * `levels` - A `HashMap` where the key is the level name and the value is its severity.
+    ///   A lower number is more severe. A level admits every level whose number is
+    ///   equal to its own or lower.
     ///
     /// With no level set, or one the table lacks, the logger uses `info` if the
     /// table has it, and the table's least severe level if not. An empty table
@@ -156,10 +163,12 @@ impl std::fmt::Debug for LoggerOptions {
 /// `Block` propagates pressure end-to-end: a saturated `Block` slot parks
 /// the calling thread on the slot's mailbox `Condvar` until room appears. The
 /// transport wakes parked callers once per batch of entries it takes, or after
-/// about a millisecond, rather than on every entry. An entry logged on
-/// the thread that is delivering another does not wait: it is dropped when the
+/// about a millisecond, rather than on every entry. A `log` call on the thread
+/// that is delivering another entry does not wait: its entry is dropped when the
 /// mailbox is full (see [`is_delivering`](crate::is_delivering)).
-/// Pick this for durability sinks (file, daily-rotate) where dropping is
+/// `Logger::log_async`, from the `async-log` feature, waits there too, and yields
+/// the task instead of parking the thread.
+/// Pick `Block` for durability sinks (file, daily-rotate) where dropping is
 /// unacceptable. Under sustained pressure a `Block` slot will slow the
 /// producer to the sink's rate — that's the design ("slowest pipe sets
 /// the pace"); pick a Drop policy on a transport where you don't want
@@ -167,7 +176,7 @@ impl std::fmt::Debug for LoggerOptions {
 ///
 /// `DropNewest` short-circuits at the mailbox boundary: the new entry is
 /// dropped, the slot never parks the caller. Pick this for telemetry
-/// lanes (HTTP, Mongo, console) where freshness matters more than
+/// lanes (HTTP, Mongo) where not stalling the caller matters more than
 /// completeness.
 ///
 /// `DropOldest` evicts the head of the mailbox and pushes the new entry —

@@ -1,8 +1,8 @@
 //! The sink contract and its combinators.
 //!
-//! A [`Sink`] accepts one entry at a time without blocking and reports what it
-//! did with it as an [`Offer`]. Queues, formatters, fan-out and direct writers
-//! are all sinks or wrap one, so any of them composes with any other.
+//! A [`Sink`] accepts one entry at a time without waiting for room and reports
+//! what it did with it as an [`Offer`]. Queues, formatters, fan-out and direct
+//! writers are all sinks or wrap one, so any of them composes with any other.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,12 +16,15 @@ use crate::delivery::{in_writer, Mark};
 
 /// A destination for entries of type `E`.
 pub trait Sink<E>: Send + Sync {
-    /// Offer one entry. Never blocks: a sink that cannot take the entry now
-    /// returns [`Offer::Pending`], and the caller decides how to wait.
+    /// Offer one entry without waiting for room: a full sink whose policy is to
+    /// wait returns [`Offer::Pending`], and the caller decides how to wait. A
+    /// direct sink such as [`WriteSink`] writes on the caller's thread before
+    /// returning, so the call can block on that write.
     fn offer(&self, entry: E) -> Offer;
 
-    /// Resolves once every entry this sink accepted earlier has been written
-    /// and the underlying destination flushed.
+    /// Resolves once the sink has attempted to write every entry it accepted
+    /// earlier and to flush the underlying destination. A failure is not
+    /// returned.
     fn flush(&self) -> BoxFuture<'_, ()>;
 
     /// Flush, then release the destination. Entries offered afterwards return
@@ -48,7 +51,8 @@ pub enum Offer {
     Accepted,
     /// A level or format stage rejected the entry. This is not an error.
     Filtered,
-    /// The sink was full and its overflow policy discarded the entry.
+    /// The sink discarded the entry: it was full under a drop policy, or a
+    /// direct write failed or was refused.
     Dropped,
     /// The sink is closed.
     Closed,
@@ -58,16 +62,18 @@ pub enum Offer {
 }
 
 impl Offer {
-    /// Park the calling thread until a pending offer is delivered. No-op for
-    /// every other outcome. See [`Pending::block`] for when it does not park.
+    /// Park the calling thread until the sink takes a pending entry or closes.
+    /// An entry still waiting when the sink closes is discarded. No-op for every
+    /// other outcome. See [`Pending::block`] for when it does not park.
     pub fn block(self) {
         if let Offer::Pending(p) = self {
             p.block();
         }
     }
 
-    /// Yield the task until a pending offer is delivered. No-op for every
-    /// other outcome. Dropping the future abandons the entry.
+    /// Yield the task until the sink takes a pending entry or closes. An entry
+    /// still waiting when the sink closes is discarded. No-op for every other
+    /// outcome. Dropping the future abandons the entry.
     #[cfg(feature = "async-log")]
     pub async fn wait(self) {
         if let Offer::Pending(p) = self {
@@ -78,22 +84,25 @@ impl Offer {
 
 /// A full sink's claim on the next free slot, holding the entry until then.
 pub trait Pending: Send {
-    /// Park the calling thread until the entry is delivered. While
+    /// Park the calling thread until the sink takes the entry or closes. While
     /// [`is_delivering`](crate::is_delivering) is `true` the thread can be the
     /// one that makes room, so an implementation drops the entry instead.
     fn block(self: Box<Self>);
 
-    /// Yield the task until the entry is delivered. Dropping the future
-    /// abandons the entry.
+    /// Yield the task until the sink takes the entry or closes. Dropping the
+    /// future abandons the entry.
     #[cfg(feature = "async-log")]
     fn wait(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
 /// Offers each entry to every child sink.
 ///
-/// `offer` runs one non-blocking pass over all children, so a child that is
-/// full never delays the others. Children that returned [`Offer::Pending`]
-/// are waited on together afterwards.
+/// `offer` makes one pass over all children without waiting for room, so a full
+/// child does not hold up the offers to the others. Children that returned
+/// [`Offer::Pending`] are waited on afterwards: [`Offer::block`] takes them one
+/// at a time in order, and `Offer::wait` takes them together. `offer` returns
+/// [`Offer::Pending`] if any child did and [`Offer::Accepted`] otherwise, even
+/// when a child filtered or dropped the entry.
 pub struct Fanout<E> {
     sinks: Vec<Arc<dyn Sink<E>>>,
 }
@@ -203,8 +212,11 @@ impl<S: Sink<FormattedEntry>> Sink<LogInfo> for Formatted<S> {
 }
 
 /// Writes each entry as a line to `W` on the caller's thread. There is no
-/// queue and no worker, so the line is written before `offer` returns and
-/// survives a crash that follows. The caller pays for the write.
+/// queue and no worker, so the line is handed to `W` before `offer` returns.
+/// With an unbuffered writer such as [`File`](std::fs::File) the line survives a
+/// crash of the process that follows. `offer` does not flush, so a
+/// [`BufWriter`](std::io::BufWriter) can still hold the line and lose it. The
+/// caller pays for the write.
 ///
 /// An entry or a flush that arrives from inside this sink's own writer, as when
 /// the writer emits a `tracing` event, is dropped and counted. The same applies

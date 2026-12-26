@@ -131,11 +131,20 @@ impl FileTransportBuilder {
 
 /// File-backed transport.
 ///
-/// Each entry is one line, handed to the operating system before `log` returns.
-/// Entries waiting in the queue go out together in one write. An entry that has
-/// been logged therefore survives a crash of the process and is visible to a
-/// query. `flush` and `close` also wait for the disk, which is what protects
-/// entries from a power loss; that wait can take milliseconds.
+/// Each entry is written as the logger's format renders it, followed by a
+/// newline, and is handed to the operating system before [`Transport::log`]
+/// returns. Entries waiting in the queue go out together in one write. A written
+/// entry survives a crash of the process and is visible to a query. A `Logger`
+/// writes from a queue, so its `log` can return before that; its `flush` waits
+/// for the queue. `flush` and `close` also wait for the disk, which is what
+/// protects entries from a power loss; that wait can take milliseconds.
+///
+/// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
+/// rest is held in memory and goes out with the next write or `flush` that
+/// succeeds. A crash before then loses it.
+///
+/// Queries read only JSON lines with string `level` and `message` fields, and
+/// skip anything else. A format such as `logform::json()` produces them.
 ///
 /// The writer is shared with every [`FileRotateHandle`] and ingest handle taken
 /// from the transport, so lines from them never interleave and a rotation never
@@ -165,7 +174,8 @@ impl FileTransport {
     /// A crash or a full disk can leave the file without a final newline. It is
     /// ended in place, so the next entry gets its own line, and nothing already in
     /// the file changes: another process may be writing to it. If the line cannot
-    /// be ended now, the newline goes out ahead of the first entry.
+    /// be ended now, the newline goes out ahead of the first entry. The end of a
+    /// file that cannot be read is not checked.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
         let path = std::path::absolute(&options.filename)?;
         let writer = open_log(&path)?;
@@ -181,7 +191,7 @@ impl FileTransport {
 
     /// Extract a handle for out-of-band file rotation. Pull this off before
     /// handing the transport to a Logger; the handle keeps working after the
-    /// transport is consumed by the `WritableStream`.
+    /// Logger has taken the transport.
     ///
     /// See [`FileRotateHandle::rotate_and_drain`] for the destructive
     /// proxy pattern (atomic rename → drain into another sink → delete).
@@ -311,9 +321,8 @@ impl Ingestible for FileTransport {
     }
 }
 
-/// Read-only handle the Logger keeps after the transport's writer half has
-/// been moved into a `WritableStream`. Holds the file path and opens a fresh
-/// `FileSource` per query.
+/// Read-only handle the Logger keeps after the transport has moved into its
+/// worker. Holds the file path and opens a fresh `FileSource` per query.
 struct FileQueryHandle {
     path: PathBuf,
 }
@@ -353,13 +362,15 @@ impl FileRotateHandle {
     /// # Failure modes
     ///
     /// - The rename or the reopen could fail (disk full, permissions, …).
-    ///   In that case the live writer is unchanged — no data lost.
+    ///   In that case the live writer is unchanged — no data lost. If the
+    ///   reopen fails and the rename cannot be undone, the writer may go on
+    ///   appending to the renamed file; the error says so.
     /// - The renamed file could conflict with an existing file. The renamed
     ///   path includes a timestamp + counter to make this practically
     ///   impossible.
-    /// - The lines that are not entries could fail to be saved. The renamed file
-    ///   is then left for [`Self::list_pending_drains`], and nothing has been
-    ///   yielded from it.
+    /// - After the rename, the file could fail to be opened, or its lines that
+    ///   are not entries to be saved. It is then left for
+    ///   [`Self::list_pending_drains`], and nothing has been yielded from it.
     pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
         let renamed_path = {
             let mut writer = self.writer.lock();
@@ -403,11 +414,11 @@ impl FileRotateHandle {
         FileDrain::open(renamed_path)
     }
 
-    /// List drain files left behind by a [`Self::rotate_and_drain`] that
-    /// didn't finish — i.e. the process crashed after the rename but before
-    /// the caller drained and deleted the renamed file. These are frozen
-    /// snapshots (the live writer reopened a fresh file at the original
-    /// path), so they're safe to read.
+    /// List the files renamed by [`Self::rotate_and_drain`] that are still
+    /// beside the log. These are the ones a crash or an error left behind, and
+    /// also any that are being drained now or that the caller kept. The live
+    /// writer has moved on to a fresh file at the original path, unless
+    /// `rotate_and_drain` reported that it could not.
     ///
     /// Startup-recovery pattern: after building the transport but before
     /// handing it to a Logger, call this, re-ship each file via
@@ -456,9 +467,11 @@ impl FileDrain {
     /// deleted.
     ///
     /// Lines that are not log entries would be deleted unread, so they are first
-    /// saved in `<path>.torn`, and the source passes over them. If they cannot be
-    /// saved this fails before any entry is yielded. Opening the file again saves
-    /// them only once. A line longer than [`MAX_LINE`] counts as not an entry.
+    /// saved in `<path>.torn`, or `<path>.torn.<n>` if that name is taken (see
+    /// [`side_file`](Self::side_file)), and the source passes over them. If they
+    /// cannot be saved this fails before any entry is yielded. Opening the file
+    /// again saves them only once. A line longer than [`MAX_LINE`] counts as not
+    /// an entry.
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let lines = non_entry_lines(BufReader::new(File::open(&path)?))?;
@@ -613,11 +626,18 @@ impl FileSource {
 
     /// Build a source over an arbitrary line reader. Useful when the bytes
     /// aren't a plain file — e.g. wrap a `flate2::read::GzDecoder` to read a
-    /// gzipped rotated log file:
+    /// gzipped rotated log file. Here the lines are in memory:
     ///
-    /// ```ignore
-    /// let r = BufReader::new(GzDecoder::new(File::open(path)?));
-    /// let source = FileSource::from_reader(Box::new(r), LogQuery::all());
+    /// ```
+    /// use std::io::Cursor;
+    /// use winston_file::FileSource;
+    /// use winston_transport::{LogQuery, QuerySource};
+    ///
+    /// let lines = Cursor::new(r#"{"level":"info","message":"ready"}"#);
+    /// let mut source = FileSource::from_reader(Box::new(lines), LogQuery::all());
+    /// let entry = futures::executor::block_on(source.next())?.unwrap();
+    /// assert_eq!(entry.message, "ready");
+    /// # Ok::<(), winston_transport::TransportError>(())
     /// ```
     pub fn from_reader(reader: Box<dyn BufRead + Send>, query: LogQuery) -> Self {
         Self {
@@ -634,8 +654,8 @@ impl FileSource {
 
     /// Fail on the first line that is not a JSON object with string `level`
     /// and `message` fields, in place of skipping it. Blank lines are still
-    /// skipped. Required when the file is deleted once read, since a skipped
-    /// line is deleted unread.
+    /// skipped. Use it when the file is deleted once read, since a skipped line
+    /// is deleted unread. [`FileDrain`] saves such lines beforehand instead.
     pub fn reject_unparseable(mut self) -> Self {
         self.reject_unparseable = true;
         self

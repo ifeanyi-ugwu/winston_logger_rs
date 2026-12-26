@@ -37,7 +37,9 @@ fn stream_error(e: TransportError) -> StreamError {
 /// writer waits for queued writes and leaves the transport's buffers alone. They
 /// are flushed when the stream ends: by the transport's `close` when it is
 /// closed, and by `flush` when it is aborted or a write fails. `close` does not
-/// run in the last two cases, since the stream drops the sink.
+/// run in the last two cases, since the stream drops the sink. Dropping every
+/// handle to the stream without closing or aborting it calls neither `flush` nor
+/// `close`.
 pub struct TransportSink<T>(pub T);
 
 impl<E, T> WritableSink<E> for TransportSink<T>
@@ -101,7 +103,8 @@ impl ReadableSource<LogInfo> for BoxedQuerySource {
 ///
 /// Each `log` waits for the sink to finish the write, so the stream never queues
 /// an entry. `flush` does nothing, because a `WritableSink` has no flush: a sink
-/// that buffers empties its buffer in its own `close`.
+/// that buffers empties its buffer in its own `close`. A failed write drops the
+/// sink without calling `close` or `abort`.
 ///
 /// `E` is the entry type the sink takes. A sink of `LogInfo` is registered with
 /// `LoggerTransport::structured`.
@@ -168,6 +171,10 @@ where
 /// Run `format` as a `TransformStream`: each written `LogInfo` is transformed
 /// and the result is readable on the other side. An entry the format drops
 /// produces no output.
+///
+/// The readable side buffers nothing. A write waits until the other side is
+/// reading, even for an entry the format drops. Drive the writer and the reader
+/// together.
 pub fn transform_stream<F, R>(
     format: F,
     spawn: impl FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,

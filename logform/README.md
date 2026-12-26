@@ -53,7 +53,8 @@ assert_eq!(info.without_meta("tags").meta.len(), 1);
 ```
 
 A metadata entry named `level` or `message` never replaces the entry's own
-level or message. Every built-in format leaves it out of the output.
+level or message. `json`, `simple`, `logstash` and `pretty_print` leave it out
+of their output.
 
 `LogInfo` parses from the JSON that `json()` writes and from the text form
 `[LEVEL] message {key: value}`. One flat entry does not round-trip: when `meta`
@@ -105,8 +106,10 @@ line:
 - With an unclosed `{` and a colon in the message (`cfg {name: x {a: 1}`), the
   first brace that reads to the end of the line is the block, so `name` is
   `x {a: 1`.
-- A quote opens a string whenever a partner exists later on the line, even in
-  another pair: `{a: 'tis, b: dogs'}` is one value.
+- A quote at the start of a key or value opens a string whenever a partner
+  exists later on the line, even in another pair: `{a: 'tis, b: dogs'}` is one
+  value. When other text follows the closing quote, as in `{a: 'x' y}`, the
+  value is bare text and keeps its quotes.
 
 The `serde` feature derives `Serialize` and `Deserialize` for `LogInfo` and
 `Meta` and adds `to_bytes` and `from_bytes`.
@@ -194,7 +197,7 @@ Terminals render a `LogInfo` to a string:
 | `printf(fn)` | Whatever the closure returns. |
 | `pretty_print()` | Multi-line, `util.inspect`-like, optionally coloured. |
 | `logstash()` | `@message`, `@timestamp` and `@fields`. |
-| `cli()` | Padded, coloured `level: message`. |
+| `cli()` | Padded, coloured `level: message`, without metadata. |
 
 ### `timestamp`
 
@@ -275,7 +278,7 @@ assert_eq!(format.finalize(&LogInfo::new("info", "hi")).unwrap(), "info - hi");
 
 ### `pretty_print`
 
-Strings print in single quotes with quotes, backslashes and control characters
+Strings print in single quotes with `'`, backslashes and control characters
 escaped, so a value cannot add a line to the output. Characters that reorder
 text or print as nothing are written as `\u{202e}` and the like, in keys and
 values alike: the soft hyphen (U+00AD), the combining grapheme joiner (U+034F),
@@ -306,7 +309,7 @@ as `\x1b`.
   unpack.
 - `ms` prints `+250ms`, never `+2s`.
 - A custom `timestamp` pattern uses `strftime` syntax and UTC by default.
-- `json()` sorts keys and drops a metadata entry named `level` or `message`.
+- `json()` drops a metadata entry named `level` or `message`.
 
 ## Features
 
@@ -320,4 +323,4 @@ with `cargo doc --open -p logform`.
 
 ## License
 
-MIT. See [LICENSE.md](LICENSE.md).
+MIT. See [LICENSE.md](https://docs.rs/crate/logform/latest/source/LICENSE.md).

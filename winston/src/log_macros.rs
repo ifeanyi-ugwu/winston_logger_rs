@@ -44,15 +44,24 @@ macro_rules! log {
 /// It expands to an `async {}` block, so the suspend point stays **visible** at
 /// the call site — invoke it with `.await`:
 ///
-/// ```ignore
-/// log_async!(logger, info, "saved", user = id).await;   // explicit logger
-/// log_async!(info, "saved").await;                       // global logger
+/// ```no_run
+/// use winston::{log_async, Logger};
+///
+/// async fn save(logger: Logger, id: u64) {
+///     log_async!(logger, info, "saved", user = id).await; // explicit logger
+///     log_async!(info, "saved").await; // global logger
+/// }
 /// ```
 ///
-/// The level-gate is lazy (nothing is built when the level is off), and the
-/// entry never crosses an `.await` before it is enqueued. Opt-in behind the
-/// `async-log` feature; see [`Logger::log_async`](crate::Logger::log_async) for
-/// the cancellation contract.
+/// The level-gate is lazy (nothing is built when the level is off). While a
+/// `Block` transport is full the future holds the entry, and dropping the future
+/// then loses it for that transport. Opt-in behind the `async-log` feature; see
+/// [`Logger::log_async`](crate::Logger::log_async) for the cancellation
+/// contract.
+///
+/// # Panics
+/// The global logger forms panic when polled if the global logger is not
+/// initialized.
 #[cfg(feature = "async-log")]
 #[macro_export]
 macro_rules! log_async {
@@ -146,10 +155,15 @@ macro_rules! create_log_methods {
 /// [`create_log_methods!`] methods; call them with `.await`. Opt-in behind the
 /// `async-log` feature.
 ///
-/// ```ignore
+/// The trait is defined where the macro is invoked. Import it from there to
+/// call the methods in another module.
+///
+/// ```
 /// winston::create_async_log_methods!(info, warn, error);
-/// use winston::AsyncLoggerMethods as _; // bring the methods into scope
-/// logger.info_async("ready", None).await;
+///
+/// async fn ready(logger: winston::Logger) {
+///     logger.info_async("ready", None).await;
+/// }
 /// ```
 #[cfg(feature = "async-log")]
 #[macro_export]
@@ -246,14 +260,20 @@ macro_rules! create_level_macros {
 
 /// Async twin of [`create_level_macros!`]: for each `$level`, generates a
 /// `${level}_async!` macro (e.g. `info` → `info_async!`) that dispatches through
-/// [`log_async!`]. Each generated macro expands to an awaited `async {}` block —
+/// [`log_async!`]. Each generated macro expands to an `async {}` block —
 /// call it with `.await`. Opt-in behind the `async-log` feature.
 ///
-/// ```ignore
+/// The global logger takes metadata only in the `@global` form.
+///
+/// ```no_run
 /// winston::create_async_level_macros!(error, warn, info, debug, trace);
-/// // then, on an async runtime:
-/// info_async!(logger, "ready").await;
-/// warn_async!("degraded", region = r).await;   // global logger
+///
+/// async fn run(logger: winston::Logger, region: &str) {
+///     info_async!(logger, "ready").await;
+///     warn_async!("degraded").await; // global logger
+///     warn_async!(@global, "degraded", winston::meta!(region = region)).await;
+/// }
+/// # fn main() {}
 /// ```
 #[cfg(feature = "async-log")]
 #[macro_export]

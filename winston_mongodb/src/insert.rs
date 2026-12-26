@@ -13,6 +13,11 @@ use crate::document::Unstorable;
 ///
 /// Wrapped in the [permanent](TransportError::permanent) error a write returns;
 /// reach it with [`TransportError::downcast_ref`].
+///
+/// The transport stores the other entries of the batch. An
+/// [ingest handle](crate::MongoDBIngestHandle) does too when the server rejects
+/// an entry, but it sends none of a batch holding one that cannot be sent, such
+/// as an entry over 16 MiB or nested too deeply.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RejectedEntries {

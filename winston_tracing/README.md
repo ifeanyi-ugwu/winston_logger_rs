@@ -118,7 +118,8 @@ tracing_subscriber::registry()
 an outer one. `target`, `module_path`, `file` and `line` give the event's source
 location. A field of that name recorded on the event replaces it, and one recorded on a
 span around the event does not. `module_path` appears only when it differs from
-`target`. `span` is the name of the closest span, unless a `span` field was recorded.
+`target`. `span` is the name of the closest span, unless the event or that span has a
+`span` field.
 
 A field named `level` becomes `meta_level`, because the entry has a level of its own,
 and a span field named `message` becomes `meta_message`. Recording both `level` and
@@ -136,10 +137,10 @@ crate leave out every event and span entry that comes from a transport's worker,
 Other layers still see them, so put a `fmt` layer beside this one to watch a transport.
 
 The check looks at the current thread. Work a transport hands to another thread or task,
-such as `spawn_blocking` or an HTTP client's connection task, is not covered. On a
-`WinstonLayer` it can deadlock: a transport that awaits a helper thread never makes room in
-its full `Block` queue, and the helper waits for that room to log its event. Exclude such
-work by target:
+such as `spawn_blocking` or an HTTP client's connection task, is not covered. It can
+deadlock a `WinstonLayer`, or a `DirectLayer` given a `Queued` through `sink`: a transport
+that awaits a helper thread never makes room in its full `Block` queue, and the helper
+waits for that room to log its event. Exclude such work by target:
 
 ```rust,no_run
 use tracing_subscriber::{filter::filter_fn, prelude::*};
