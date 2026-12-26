@@ -43,10 +43,17 @@ impl Field {
         Filter::Field(self.0, test)
     }
 
+    /// Matches when the path reaches anything, including `null`, an object or an
+    /// empty array. To test for absence, negate it: `!field("a").exists()`.
     pub fn exists(self) -> Filter {
         self.test(Test::Exists)
     }
 
+    /// Matches a value equal to `value`. On an array, one equal element is enough,
+    /// so this is also the test for membership.
+    ///
+    /// `eq(Literal::Null)` matches an explicit null and not a missing field. An
+    /// `f32` is widened to `f64`, so `eq(0.1f32)` does not match a JSON `0.1`.
     pub fn eq(self, value: impl Into<Literal>) -> Filter {
         self.test(Test::Eq(value.into()))
     }
@@ -57,6 +64,9 @@ impl Field {
         !self.eq(value)
     }
 
+    /// Matches a value equal to at least one of `values`, by the rules of
+    /// [`Field::eq`]. With no values it matches nothing. To mix types, pass
+    /// [`Literal`]s.
     pub fn is_in<V: Into<Literal>>(self, values: impl IntoIterator<Item = V>) -> Filter {
         self.test(Test::In(values.into_iter().map(Into::into).collect()))
     }
@@ -73,18 +83,31 @@ impl Field {
         all(values.into_iter().map(|v| self.clone().eq(v)))
     }
 
+    /// Matches a value greater than `bound`.
+    ///
+    /// Numbers compare by value, times by instant and strings by bytes, so
+    /// `"10"` is less than `"9"` and uppercase sorts before lowercase. A value of
+    /// another type does not match, so `!field("a").gt(1)` matches more than
+    /// `field("a").lte(1)` does.
+    ///
+    /// To hold one value inside a range use [`Field::between`], because separate
+    /// bounds may be met by different elements of an array.
     pub fn gt(self, bound: impl Into<Ordered>) -> Filter {
         self.test(Test::Cmp(CmpOp::Gt, bound.into()))
     }
 
+    /// Matches a value greater than or equal to `bound`, ordered as in
+    /// [`Field::gt`].
     pub fn gte(self, bound: impl Into<Ordered>) -> Filter {
         self.test(Test::Cmp(CmpOp::Gte, bound.into()))
     }
 
+    /// Matches a value less than `bound`, ordered as in [`Field::gt`].
     pub fn lt(self, bound: impl Into<Ordered>) -> Filter {
         self.test(Test::Cmp(CmpOp::Lt, bound.into()))
     }
 
+    /// Matches a value less than or equal to `bound`, ordered as in [`Field::gt`].
     pub fn lte(self, bound: impl Into<Ordered>) -> Filter {
         self.test(Test::Cmp(CmpOp::Lte, bound.into()))
     }
@@ -95,18 +118,29 @@ impl Field {
         self.test(Test::Between(low.into(), high.into()))
     }
 
+    /// Matches a string beginning with `prefix`, case-sensitively. An empty prefix
+    /// matches every string and no value of another type.
     pub fn starts_with(self, prefix: impl Into<String>) -> Filter {
         self.test(Test::StartsWith(prefix.into()))
     }
 
+    /// Matches a string ending with `suffix`, case-sensitively. An empty suffix
+    /// matches every string and no value of another type.
     pub fn ends_with(self, suffix: impl Into<String>) -> Filter {
         self.test(Test::EndsWith(suffix.into()))
     }
 
+    /// Matches a string that has `part` as a substring, case-sensitively.
+    ///
+    /// This is not array membership, which is [`Field::eq`]. On an array it matches
+    /// if any string element has the substring, so `["abc"]` contains `"bc"`.
     pub fn contains(self, part: impl Into<String>) -> Filter {
         self.test(Test::Contains(part.into()))
     }
 
+    /// Matches a string in which `pattern` is found anywhere. Anchor it with `^`
+    /// and `$` to match the whole string. A `(?i)` flag gives a case-insensitive
+    /// text test.
     pub fn regex(self, pattern: Pattern) -> Filter {
         self.test(Test::Regex(pattern))
     }

@@ -97,7 +97,10 @@ impl From<f32> for Number {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Ordered {
+    /// An integer or a float, compared by exact value.
     Number(Number),
+    /// Compared by bytes, so case matters and digits are not read as numbers. It
+    /// does not match a time in a record.
     Str(String),
     /// Also compares with a string holding an RFC 3339 time.
     Time(DateTime<Utc>),
@@ -107,8 +110,12 @@ pub enum Ordered {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Literal {
+    /// An explicit null, which a missing field does not equal. No `From`
+    /// conversion produces it, so name the variant.
     Null,
+    /// A boolean. It does not equal `1` or `"true"`.
     Bool(bool),
+    /// A number, a string or a time.
     Ordered(Ordered),
 }
 
@@ -161,10 +168,20 @@ impl From<Ordered> for Literal {
 pub struct Pattern(Regex);
 
 impl Pattern {
+    /// Compiles `source` in the syntax of the `regex` crate, which has no
+    /// look-around or backreferences. Compile once and clone to reuse it.
+    ///
+    /// # Errors
+    ///
+    /// If the syntax is invalid, or the compiled expression exceeds the size limit
+    /// of the `regex` crate.
     pub fn new(source: &str) -> Result<Self, regex::Error> {
         Regex::new(source).map(Pattern)
     }
 
+    /// The expression as given to [`Pattern::new`], inline flags included. Two
+    /// patterns are equal when their sources are, so equivalent expressions written
+    /// differently are unequal.
     pub fn source(&self) -> &str {
         self.0.as_str()
     }
@@ -189,9 +206,14 @@ pub trait Record {
 
 /// An array inside a record.
 pub trait List {
+    /// The number of elements. Matching asks [`List::at`] only for indices below
+    /// it.
     fn len(&self) -> usize;
+    /// The element at `index`, or `None` when out of range. Matching skips a `None`,
+    /// so return `Some(ValueRef::Null)` for a null element.
     fn at(&self, index: usize) -> Option<ValueRef<'_>>;
 
+    /// True if [`List::len`] is zero.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -200,12 +222,25 @@ pub trait List {
 /// A borrowed view of one value in a record.
 #[non_exhaustive]
 pub enum ValueRef<'a> {
+    /// A value that is present and null. For an absent key, [`Record::get`] returns
+    /// `None`.
     Null,
+    /// A boolean.
     Bool(bool),
+    /// An integer or a float. `.into()` builds it from a primitive integer up to
+    /// `i128` or from a float.
     Number(Number),
+    /// A string, borrowed from the record or computed on request. One holding an
+    /// RFC 3339 time also compares with a time in a filter.
     Str(Cow<'a, str>),
+    /// A time. It compares only with a time in a filter, not with a string, and the
+    /// text tests do not apply to it.
     Time(DateTime<Utc>),
+    /// An array. A path enters the records in it, and a test at the end of a path
+    /// applies to each element. Arrays nested directly inside are not entered.
     List(&'a dyn List),
+    /// A nested record, in which the next key of a path is looked up. At the end of
+    /// a path only [`Test::Exists`](crate::Test::Exists) holds for it.
     Record(&'a dyn Record),
 }
 

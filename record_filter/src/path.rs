@@ -41,12 +41,21 @@ fn reserved(c: char) -> bool {
     matches!(c, '[' | ']' | '*')
 }
 
+/// Why a [`FieldPath`] was rejected, whether it was parsed from a string or
+/// built by [`FieldPath::from_segments`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PathError {
+    /// A key is empty, as in `""`, `a..b` or `a.`, or
+    /// [`FieldPath::from_segments`] was given no keys.
     EmptySegment,
+    /// The path starts with `$`. Only the first key is restricted, and no escape
+    /// allows it there.
     LeadingDollar,
+    /// A key holds this character: `[`, `]` or `*`. It cannot be escaped.
     Reserved(char),
+    /// A backslash is not followed by `.` or `\`. Only parsing returns this, since
+    /// [`FieldPath::from_segments`] takes backslashes literally.
     Escape,
 }
 
