@@ -282,3 +282,22 @@ fn a_writer_transport_accepts_a_writer_that_is_not_sync() {
     logger.flush().unwrap();
     assert!(total.recv().unwrap() > "hello".len());
 }
+
+#[test]
+fn the_builders_can_be_named() {
+    fn with_debug(builder: winston::LoggerBuilder) -> winston::LoggerBuilder {
+        builder.level("debug")
+    }
+    fn only_errors(builder: winston::TransportBuilder<'_>) -> winston::TransportBuilder<'_> {
+        builder.with_level("error")
+    }
+    let logger = with_debug(Logger::builder()).build();
+    let transport = MockTransport::new();
+    only_errors(logger.transport(transport.clone())).add();
+
+    log!(logger, debug, "skipped");
+    log!(logger, error, "kept");
+    wait_for_logs(&logger);
+
+    assert_eq!(transport.log_count(), 1);
+}

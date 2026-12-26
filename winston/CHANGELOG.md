@@ -12,6 +12,7 @@ Releases before this file are recorded in the git tags and history.
 ### Added
 
 - `Logger::clear_transports` and `winston::clear_transports`, which remove every transport.
+- `LoggerBuilder` and `TransportBuilder` are exported, so callers can name them.
 - Per-transport `with_overflow_policy`, `with_queue_capacity` and `on_error`, and `LoggerTransport::structured` for transports that take the entry unrendered.
 - `Logger::transport_stats` and `Logger::subscribe_backpressure`.
 - `Logger::child`, which adds fixed metadata to every entry logged through it.
