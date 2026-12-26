@@ -174,11 +174,18 @@ impl TransportEntry for LogInfo {
 /// with the same input is then safe: it neither loses nor duplicates an entry, as
 /// far as the backend can tell. [`Retry`](crate::Retry) relies on this.
 ///
-/// The one exception is `log_batch` on a transport that leaves
-/// [`BATCHED`](Transport::BATCHED) `false`. The default writes entry by entry, so
-/// its `Err` leaves the entries before the failed one delivered, also through
-/// `Retry`. The Logger calls `log_batch` only when `BATCHED` is `true`, so only
-/// code that calls it directly sees this.
+/// There are two exceptions:
+///
+/// - `log_batch` on a transport that leaves [`BATCHED`](Transport::BATCHED)
+///   `false`. The default writes entry by entry, so its `Err` leaves the entries
+///   before the failed one delivered, also through `Retry`. The Logger calls
+///   `log_batch` only when `BATCHED` is `true`, so only code that calls it
+///   directly sees this.
+/// - A transport may deliver the entries it can and return a
+///   [permanent](TransportError::permanent) error that names the rejected ones,
+///   such as `RejectedEntries` in `winston_mongodb`. The transport documents this,
+///   and whether repeating the call would write the delivered entries again.
+///   `Retry` never repeats a permanent error, so it adds no duplicates.
 ///
 /// - Do not collect entries for a later send across `log` calls. Their `log` has
 ///   already returned `Ok`, so when that send fails no caller can repeat them.
@@ -225,7 +232,8 @@ pub trait Transport<E = FormattedEntry>: Send + 'static {
     /// batch is reported once, whatever the number of entries it covered.
     ///
     /// An override is all or nothing under the [error contract](Transport#errors):
-    /// `Err` means that no entry of the batch was delivered. A backend that can
+    /// `Err` means that no entry of the batch was delivered, unless it is a
+    /// permanent error that names the rejected entries. A backend that can
     /// store part of a batch needs a stable key per entry, so that repeating the
     /// batch skips the entries it already holds.
     ///

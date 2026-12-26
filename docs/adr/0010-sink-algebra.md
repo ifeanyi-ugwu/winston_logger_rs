@@ -105,16 +105,20 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
   and that the transport holds no partial state from it. Repeating the call with the same
   input neither loses nor duplicates an entry, as far as the backend allows. A transport
   does not collect entries across `log` calls; batching belongs to the queue. `flush`
-  empties write buffers only. The one exception is `log_batch` on a transport without
-  `BATCHED`: the default writes entry by entry, so its `Err` leaves the entries before the
-  failed one delivered, also through `Retry`. The Logger calls `log_batch` only on a
-  `BATCHED` transport, so only direct callers see this.
+  empties write buffers only. There are two exceptions:
+  - `log_batch` on a transport without `BATCHED`. The default writes entry by entry, so its
+    `Err` leaves the entries before the failed one delivered, also through `Retry`. The
+    Logger calls `log_batch` only on a `BATCHED` transport, so only direct callers see this.
+  - A transport may deliver the entries it can and return a permanent error that names the
+    rejected ones, such as `RejectedEntries` in `winston_mongodb`. The transport documents
+    this and whether a repeat would write the delivered entries again. `Retry` never repeats
+    a permanent error, so it adds no duplicates.
 - `DynIngestHandle::ingest` is at least once. `Ok` means the store acknowledged every
   entry. After an `Err` any part of the batch may have been written, so the caller keeps its
   copy and repeats the whole batch.
 - A network transport sets `BATCHED`, makes `log_batch` all or nothing from the caller's
-  view, classifies its failures as permanent or transient, and never fails a write because
-  of optional setup such as an index.
+  view apart from rejected entries, classifies its failures as permanent or transient, and
+  never fails a write because of optional setup such as an index.
 - There is no `start`. A transport that needs a connection opens it lazily on the first
   `log` and retries on the next, so a failed startup recovers.
 - `Queryable` and `Ingestible` are optional capabilities. `Transport` carries neither.

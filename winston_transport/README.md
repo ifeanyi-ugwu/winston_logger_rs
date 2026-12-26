@@ -43,8 +43,10 @@ impl Transport for Stderr {
   keeps receiving entries.
 - An `Err` means that nothing from the call was delivered and that the transport kept
   no part of it, so the same call can be repeated. Do not collect entries across `log`
-  calls to send later; use `log_batch`. The default `log_batch` is the exception: it
-  stops at the first error and leaves the entries before it delivered.
+  calls to send later; use `log_batch`. Two exceptions:
+  the default `log_batch` stops at the first error and leaves the entries before it
+  delivered, and a transport may deliver what it can and name the rejected entries in a
+  permanent error.
 - Build an error with `TransportError::permanent` when repeating the call cannot help,
   such as a rejected payload, and with `TransportError::other` otherwise. An error hook
   reaches the original error through `downcast_ref`.
