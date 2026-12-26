@@ -71,10 +71,14 @@ path separator.
 
 **File names.** The first file of a date is `app.log.2026-01-31`, the next ones are
 `app.log_1.2026-01-31` and so on, and a compressed one ends in `.gz`. Each start of the
-process begins a new file. Only names of exactly this form are deleted or shipped, so
-other files can share the directory. The exception is a second logger whose filename is
-the first one's plus `_<number>`, such as `app` and `app_1`: give those separate
-directories.
+process begins a new file. Only names of exactly this form, or the form an earlier
+release gave them, are deleted or shipped, so other files can share the directory.
+
+**One filename per logger.** Two loggers with the same filename in one directory take
+each other's files for their own, even if their date patterns differ: an hourly
+`app.2026-01-31_10.gz` is also the name of a daily archive. The same goes for a filename
+that is another one plus `_<number>`, such as `app` and `app_1`. Give those loggers
+different names or separate directories.
 
 **One process per filename.** A second process or transport with the same filename and
 directory would treat this one's current file as rotated.

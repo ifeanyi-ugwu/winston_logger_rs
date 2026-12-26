@@ -83,11 +83,12 @@ fn retention_deletes_only_files_the_transport_generated() {
     assert_eq!(left.len(), FOREIGN.len() + 1, "{left:?}");
 }
 
-/// Names earlier releases gave an archive or a file whose first choice was taken.
+/// Names earlier releases gave archives whose first choice was taken, in the
+/// order they were made.
 const LEGACY: [&str; 3] = [
     "app.log.2000-01-01_1.gz",
-    "app.log.2000-01-01_2.gz",
     "app.log_1.2000-01-01_1.gz",
+    "app.log.2000-01-01_2.gz",
 ];
 
 #[test]
