@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["rt"] }
 winston_transport.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 whatwg_streams.workspace = true
 winston_streams.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
