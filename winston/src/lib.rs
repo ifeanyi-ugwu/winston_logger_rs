@@ -37,7 +37,7 @@
 //! [`transports::stderr`] have no queue and write on the calling thread.
 //!
 //! By default a full queue blocks the caller for a [`Medium::Local`] transport and
-//! drops the new entry for a [`Medium::Remote`] one. See [`OverflowPolicy`].
+//! drops the newest entry for a [`Medium::Remote`] one. See [`OverflowPolicy`].
 //!
 //! `flush` and `close` block the thread. On an async runtime use
 //! [`Logger::flush_async`] and [`Logger::close_async`].
@@ -71,10 +71,6 @@ mod queued;
 mod sink;
 #[cfg(test)]
 mod test_support;
-/// The built-in transports ([`stdout`](transports::stdout),
-/// [`stderr`](transports::stderr), [`File`](transports::File) and
-/// [`WriterTransport`](transports::WriterTransport)), and everything in
-/// `winston_transport`.
 pub mod transports;
 
 pub use delivery::is_delivering;
