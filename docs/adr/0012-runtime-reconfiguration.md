@@ -39,7 +39,11 @@ There is no operation that resets every setting. Setting each one does it.
 - Every caller of `configure` changes, and none changes meaning without a compile error,
   except `configure(Default::default())`, which meant `configure(None)` and removed every
   transport, and now changes nothing.
-- A `LoggerTransport` is still `Clone` and attaches once. One already attached is skipped and
+- A listed clone of a transport the logger is running carries over, taking the clone's level
+  and format. Attaching consumes the transport, so it cannot be closed and reopened, and
+  closing it for being listed would contradict the list being the whole new set. Queue
+  settings are fixed when the worker starts.
+- A `LoggerTransport` otherwise attaches once. One that cannot attach is skipped and
   reported, and a list in which none attaches leaves the current transports in place.
 - A child shares its parent's core, so `configure` on either affects both. A child's bindings
   are kept.

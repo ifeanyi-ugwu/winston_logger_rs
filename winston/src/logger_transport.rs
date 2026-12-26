@@ -180,6 +180,11 @@ impl LoggerTransport {
         self.query_handle.as_ref()
     }
 
+    /// Whether `other` is this transport or a clone of it, whatever their settings.
+    pub(crate) fn is_clone_of(&self, other: &LoggerTransport) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+    }
+
     /// Take the one-shot writer builder. Returns `None` if already consumed.
     /// Only slot admission calls this.
     pub(crate) fn take_backend(&self) -> Option<Backend> {
