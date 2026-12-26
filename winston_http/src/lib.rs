@@ -4,7 +4,41 @@
 //! as an array. The Logger's queue batches entries that are waiting, so a burst
 //! becomes one request and a quiet service sends each entry as it arrives. The
 //! transport keeps no buffer of its own, so an `Err` leaves nothing queued here
-//! and [`Retry`](winston_transport::Retry) can repeat the call.
+//! and [`Retry`](winston_transport::Retry) can repeat the call. An `Err` from a
+//! timeout or a lost answer does not prove the endpoint stored nothing, so a
+//! repeat can deliver an entry twice. Each entry carries a content-derived `_id`
+//! for the receiver to deduplicate on.
+//!
+//! # Runtime requirement
+//!
+//! Requests run on a tokio runtime. The transport captures the current runtime
+//! when it is built, or at its first write if it was built outside one, and
+//! sends through it from whichever executor drives the Logger. If that runtime
+//! has shut down, a write uses the runtime running at that moment. Without a
+//! runtime at either point a write fails with a permanent error. Dropping a write
+//! aborts its request. Construct the Logger with [`tokio_spawner`] to run its
+//! per-transport task on tokio too:
+//!
+//! ```ignore
+//! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
+//! logger.add_transport(HttpTransport::builder().url("https://...").build());
+//! ```
+//!
+//! A transport built inside a current-thread runtime sends on that runtime's
+//! thread. Blocking the thread while a write is in flight, as the synchronous
+//! `Logger::close` and `Logger::flush` do, leaves the request unable to run, and
+//! its timeout cannot fire. Use `Logger::close_async` there.
+//!
+//! # Errors
+//!
+//! A non-2xx answer is an [`HttpError`] that carries the status and any
+//! `Retry-After` delay; reach it with `TransportError::downcast_ref`. Redirects
+//! are not followed: a client that follows them turns the POST into a GET and
+//! drops the body, so a 3xx is an error, and so is an answer from a URL other than
+//! the one requested, which a supplied client that follows redirects produces. A
+//! 3xx and a 4xx other than 408 and 429 are permanent. Other failures are
+//! transient, except a request that cannot be built, which is permanent. No error
+//! text contains the URL.
 
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{
@@ -15,6 +49,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap, error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration,
 };
+use tokio::runtime::Handle;
 use winston_transport::{
     content_id, DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
 };
@@ -69,6 +104,30 @@ impl Error for RequestError {
 }
 
 #[derive(Debug)]
+struct NoRuntime;
+
+impl fmt::Display for NoRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the HTTP transport needs a tokio runtime and none is running")
+    }
+}
+
+impl Error for NoRuntime {}
+
+#[derive(Debug)]
+struct RuntimeGone;
+
+impl fmt::Display for RuntimeGone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the tokio runtime the HTTP transport was built in has shut down and none is running",
+        )
+    }
+}
+
+impl Error for RuntimeGone {}
+
+#[derive(Debug)]
 struct Redirected;
 
 impl fmt::Display for Redirected {
@@ -78,6 +137,26 @@ impl fmt::Display for Redirected {
 }
 
 impl Error for Redirected {}
+
+/// Aborts the request task when the write that spawned it is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+struct SendAborted;
+
+impl fmt::Display for SendAborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the request task was cancelled before it finished")
+    }
+}
+
+impl Error for SendAborted {}
 
 fn is_permanent_status(status: u16) -> bool {
     (300..500).contains(&status) && status != 408 && status != 429
@@ -105,6 +184,7 @@ struct Sender {
     url: String,
     headers: Option<HashMap<String, String>>,
     timeout: Option<Duration>,
+    runtime: Option<Handle>,
 }
 
 impl Sender {
@@ -140,15 +220,7 @@ impl Sender {
             .or_insert(HeaderValue::from_static("application/json"));
 
         let requested = request.url().clone();
-        let response = self.client.execute(request).await.map_err(|e| {
-            let permanent = e.is_builder();
-            let err = RequestError(e.without_url());
-            if permanent {
-                TransportError::permanent(err)
-            } else {
-                TransportError::other(err)
-            }
-        })?;
+        let response = self.execute(request).await?;
         if response.url() != &requested {
             // A client that follows redirects has already turned the POST into a
             // GET without its body, so the answer says nothing about delivery.
@@ -175,6 +247,52 @@ impl Sender {
             TransportError::other(err)
         })
     }
+
+    /// Sends `request` on a tokio runtime, whichever executor polls this. The task
+    /// is aborted if this future is dropped, so a cancelled write does not
+    /// deliver later.
+    async fn execute(&self, request: reqwest::Request) -> TransportResult<reqwest::Response> {
+        let first = self
+            .runtime
+            .clone()
+            .or_else(|| Handle::try_current().ok())
+            .ok_or_else(|| TransportError::permanent(NoRuntime))?;
+        let again = request.try_clone();
+
+        let outcome = match self.spawn_on(&first, request).await {
+            // The runtime the transport was built in has shut down. Another one
+            // may be running the Logger now.
+            Err(e) if e.is_cancelled() => match (again, Handle::try_current().ok()) {
+                (Some(request), Some(current)) => self.spawn_on(&current, request).await,
+                _ => return Err(TransportError::permanent(RuntimeGone)),
+            },
+            other => other,
+        };
+        match outcome {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => {
+                let permanent = e.is_builder();
+                let err = RequestError(e.without_url());
+                Err(if permanent {
+                    TransportError::permanent(err)
+                } else {
+                    TransportError::other(err)
+                })
+            }
+            Err(e) if e.is_cancelled() => Err(TransportError::permanent(RuntimeGone)),
+            Err(_) => Err(TransportError::other(SendAborted)),
+        }
+    }
+
+    async fn spawn_on(
+        &self,
+        runtime: &Handle,
+        request: reqwest::Request,
+    ) -> Result<Result<reqwest::Response, reqwest::Error>, tokio::task::JoinError> {
+        let client = self.client.clone();
+        let mut task = AbortOnDrop(runtime.spawn(async move { client.execute(request).await }));
+        (&mut task.0).await
+    }
 }
 
 pub struct HttpTransport {
@@ -197,6 +315,7 @@ impl HttpTransport {
                 url: options.url,
                 headers: options.headers,
                 timeout: options.timeout,
+                runtime: Handle::try_current().ok(),
             },
         }
     }
@@ -693,6 +812,29 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[0].headers["x-from-client"], "yes");
     }
 
+    #[test]
+    fn a_write_with_no_runtime_is_a_permanent_error() {
+        let (port, _) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("no runtime");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("tokio runtime"), "{err}");
+    }
+
+    #[test]
+    fn a_transport_built_in_a_runtime_sends_from_another_executor() {
+        let (port, seen) = scripted_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut transport =
+            runtime.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+
+        futures::executor::block_on(transport.log(entry("a"))).expect("log");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
     #[tokio::test]
     async fn retry_recovers_a_failed_write_on_the_tokio_spawner() {
         let (port, seen) = scripted_server(vec![(503, vec![]), (503, vec![])]);
@@ -727,6 +869,72 @@ mod tests {
             target.iter().all(|s| s.body.is_empty()),
             "the body moved on"
         );
+    }
+
+    #[test]
+    fn a_write_after_its_runtime_shut_down_uses_the_runtime_that_is_running() {
+        let (port, seen) = scripted_server(vec![]);
+        let built_in = tokio::runtime::Runtime::new().unwrap();
+        let mut transport =
+            built_in.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+        drop(built_in);
+        let running = tokio::runtime::Runtime::new().unwrap();
+
+        running
+            .block_on(transport.log(entry("a")))
+            .expect("log through the live runtime");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn a_write_after_its_runtime_shut_down_with_none_running_is_permanent() {
+        let (port, _) = scripted_server(vec![]);
+        let built_in = tokio::runtime::Runtime::new().unwrap();
+        let mut transport =
+            built_in.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+        drop(built_in);
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("gone");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("shut down"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_write_cancels_its_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = closed.clone();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let flag = flag.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    // The request is read to its end, then the connection idles until
+                    // the client hangs up.
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+
+        let dropped = tokio::time::timeout(Duration::from_millis(300), transport.log(entry("a")));
+        assert!(dropped.await.is_err(), "the server never answers");
+
+        for _ in 0..40 {
+            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the request was still open 2 s after its write was dropped");
     }
 
     #[tokio::test]
