@@ -30,8 +30,10 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 /// - `Retry` is idle for longer than `limit` between the last transient failure
 ///   of that kind and the next call of that kind. Time inside any call does not
 ///   count as idle: not a call of the other kind, a refused one, or one that its
-///   caller drops half-way. A queue that drains against a dead endpoint therefore
-///   does not end the outage.
+///   caller drops half-way. Time between calls does, including the time the
+///   Logger's `on_error` hook takes on the worker. A queue that drains against a
+///   dead endpoint therefore does not end the outage, unless the time between
+///   calls adds up to more than `limit` before the next transient failure.
 ///
 /// A [permanent](crate::TransportError::permanent) error is never retried and
 /// does not change the outage. A transport may raise one before any I/O, for an
@@ -40,8 +42,9 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 /// `Logger::close` waits for the queue to drain. While no call succeeds, that
 /// takes at most twice `limit`, one window for writes and one for flushes, plus
 /// the time of one attempt per call and of the closing attempt, which is not
-/// retried. Each success restores a window, so an endpoint that fails on and off
-/// can hold `close` for longer.
+/// retried. Two things restore a window and can hold `close` for longer: a
+/// success, from an endpoint that fails on and off, and time between calls that
+/// adds up to more than `limit`, from a slow `on_error` hook.
 ///
 /// `limit` bounds the pauses, not the attempts: a transport that can hang needs a
 /// timeout of its own.
@@ -597,6 +600,25 @@ mod tests {
         block_on(t.log(entry("refused"))).unwrap_err();
         block_on(t.log(entry("x"))).unwrap_err();
         assert_eq!(t.inner.0, 2);
+    }
+
+    #[test]
+    fn short_pauses_between_calls_add_up_to_an_idle_gap() {
+        for (pauses, reopened) in [(50, false), (51, true)] {
+            use_virtual_time();
+            let mut t = Retry::new(Flaky::<false>::failing(usize::MAX), LIMIT);
+            block_on(t.log(entry("x"))).unwrap_err();
+
+            t.inner.permanent = true;
+            for _ in 0..pauses {
+                block_on(t.log(entry("refused"))).unwrap_err();
+                advance(LIMIT / 50);
+            }
+            t.inner.permanent = false;
+            t.inner.attempts = 0;
+            block_on(t.log(entry("x"))).unwrap_err();
+            assert_eq!(t.inner.attempts > 1, reopened, "{pauses} pauses");
+        }
     }
 
     #[test]

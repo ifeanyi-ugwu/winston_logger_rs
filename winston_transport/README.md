@@ -76,10 +76,14 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
   succeeds, and any `Ok` from `flush` counts, whether or not there was something to flush.
 - It also ends when more than `limit` of idle time passes between the last transient
   failure of that kind and the next call of that kind. Time inside a call is not idle,
-  including a call of the other kind and one that ends in a permanent error.
+  including a call of the other kind and one that ends in a permanent error. A call that
+  its caller drops half-way is not counted as idle either. Time between calls is idle,
+  including the time a logger's `on_error` hook takes.
 - `Logger::close` waits for the queue to drain. While no call succeeds, that takes at most
-  twice `limit`, plus one attempt per call and one closing attempt that is not retried. Each
-  success restores a window, so an endpoint that fails on and off can take longer.
+  twice `limit`, plus one attempt per call and one closing attempt that is not retried,
+  unless the time between calls (for example a slow `on_error` hook) adds up to more than
+  `limit`. That restores a window, and so does each success, so an endpoint that fails on
+  and off can take longer too.
 - A `TransportError::permanent` error is never retried and does not change the outage.
 - The wait works on any executor and does not block it. It does hold the transport's
   worker, so pair `Retry` with a `Remote` transport.

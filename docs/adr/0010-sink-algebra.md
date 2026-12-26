@@ -216,13 +216,16 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
     `Retry` cannot tell whether there was anything to flush.
   - It also ends when `Retry` is idle for longer than the limit between the last transient
     failure of that kind and the next call of that kind. Time inside a call is not idle,
-    including a call of the other kind and one that ends in a permanent error, so a draining
-    queue never leaves such a gap.
+    including a call of the other kind and one that ends in a permanent error. A call that
+    its caller drops half-way is not counted as idle either. Time between calls is idle,
+    including the time the `on_error` hook takes on the worker. A draining queue therefore
+    leaves no such gap, unless the time between calls adds up to more than the limit.
   - A permanent error is never retried and does not change the outage: a transport may raise
     it before any I/O, so it says nothing about the endpoint.
   - While no call succeeds, `close` waits for at most two windows, plus one attempt per call
-    and one closing attempt that is not retried. Each success restores a window, so an
-    endpoint that fails on and off can hold it for longer.
+    and one closing attempt that is not retried, unless the time between calls (for example
+    a slow `on_error` hook) adds up to more than the limit. That restores a window, and so
+    does each success, so an endpoint that fails on and off can hold it for longer too.
   - The wait does not block the executor and needs no particular runtime. The worker is held
     during it, so under `Block` a producer waits for the rest of the window. Nothing checks
     for that pairing.
