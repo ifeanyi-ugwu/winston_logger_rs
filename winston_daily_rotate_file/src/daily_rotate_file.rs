@@ -13,13 +13,26 @@ use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, Transpor
 use crate::file_names::FileNames;
 use crate::log_files::{Claim, LogFiles};
 
+/// What [`DailyRotateFile::new`] takes. [`DailyRotateFile::builder`] fills in
+/// the defaults.
 pub struct DailyRotateFileOptions {
+    /// Name the files are built from. It may include a directory.
     pub filename: PathBuf,
+    /// [strftime pattern](chrono::format::strftime). A new file starts when its
+    /// output changes. It must include the year and every unit from there down to
+    /// the smallest one, and have no path separator.
     pub date_pattern: String,
+    /// Files to keep, counting the current one. Empty files are not counted, and
+    /// are deleted once their date has passed.
     pub max_files: Option<u32>,
+    /// Bytes at which a new file starts. A larger entry gets a file of its own.
     pub max_size: Option<u64>,
+    /// Directory `filename` is resolved in, the working directory if `None`. An
+    /// absolute `filename` ignores it.
     pub dirname: Option<PathBuf>,
+    /// Compress a file with gzip once it is rotated.
     pub zipped_archive: bool,
+    /// Take dates in UTC in place of local time.
     pub utc: bool,
 }
 
