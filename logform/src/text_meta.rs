@@ -16,6 +16,24 @@ const MAX_DEPTH: usize = 16;
 const WORK_PER_BYTE: usize = 16;
 const NONE: usize = usize::MAX;
 
+/// Runs `f` on a thread and fails the calling test, by name, if it has not
+/// finished after `seconds`. A parser that regressed to rescanning from every
+/// brace would otherwise hang the whole suite with no failure to read.
+#[cfg(test)]
+pub(crate) fn within<T: Send + 'static>(
+    seconds: u64,
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(f());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(seconds))
+        .unwrap_or_else(|_| panic!("{what}: not finished after {seconds}s"))
+}
+
 /// Upper bound on [`split_counted`] work for a line of `len` bytes.
 #[cfg(test)]
 pub(crate) const fn work_bound(len: usize) -> usize {
@@ -35,7 +53,8 @@ pub(crate) fn split_counted(rest: &str) -> (Option<(&str, Meta)>, usize) {
         .filter(|&(_, b)| b == b'{')
         .map(|(i, _)| i)
         .collect();
-    let candidates: Vec<usize> = if opens.len() <= 2 * CANDIDATES_PER_SIDE {
+    let mut work = rest.len();
+    let mut candidates: Vec<usize> = if opens.len() <= 2 * CANDIDATES_PER_SIDE {
         opens
     } else {
         let tail = opens.len() - CANDIDATES_PER_SIDE;
@@ -45,7 +64,13 @@ pub(crate) fn split_counted(rest: &str) -> (Option<(&str, Meta)>, usize) {
             .copied()
             .collect()
     };
-    let mut work = 0;
+    // The brace that closes at the last `}` is the likeliest block however
+    // many braces precede it, so it is tried even past the caps.
+    if let Some(outer) = brace_closed_by_last(rest) {
+        if let Err(at) = candidates.binary_search(&outer) {
+            candidates.insert(at, outer);
+        }
+    }
     for start in candidates {
         let (meta, spent) = attempt(&rest[start..]);
         work += spent;
@@ -56,16 +81,43 @@ pub(crate) fn split_counted(rest: &str) -> (Option<(&str, Meta)>, usize) {
     (None, work)
 }
 
+/// Offset of the `{` that pairs with the last `}` when braces are counted
+/// without regard to quotes.
+fn brace_closed_by_last(rest: &str) -> Option<usize> {
+    let last = rest.rfind('}')?;
+    let mut open = Vec::new();
+    for (i, b) in rest.bytes().enumerate().take(last + 1) {
+        match b {
+            b'{' => open.push(i),
+            b'}' if i == last => return open.pop(),
+            b'}' => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn work_limit(len: usize) -> usize {
+    WORK_PER_BYTE * len + 1024
+}
+
 /// Tries to read `block` (text from a `{` to the end of the line) as the
 /// metadata block.
 fn attempt(block: &str) -> (Option<Meta>, usize) {
+    attempt_with_limit(block, work_limit(block.len()))
+}
+
+/// [`attempt`] that gives up once it has spent `limit` work.
+fn attempt_with_limit(block: &str, limit: usize) -> (Option<Meta>, usize) {
     let trimmed = block.trim_end_matches(|c: char| c.is_whitespace() || ".;,".contains(c));
     if let Some(pairs) = json_pairs(trimmed) {
         return (Some(into_meta(pairs)), trimmed.len());
     }
-    let mut parser = Parser::new(block);
+    let mut parser = Parser::new(block, limit);
     let (entries, end, closed) = parser.object(0, 0);
-    let accepted = !parser.exhausted
+    let accepted = !parser.abandoned
         && block[end..]
             .chars()
             .all(|c| c.is_whitespace() || ".;,}".contains(c))
@@ -130,19 +182,19 @@ struct Parser<'a> {
     no_close: [usize; 2],
     work: usize,
     limit: usize,
-    exhausted: bool,
+    abandoned: bool,
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, limit: usize) -> Self {
         let mut parser = Parser {
             text,
             s: text.as_bytes(),
             matches: vec![NONE; text.len()],
             no_close: [NONE; 2],
             work: 0,
-            limit: WORK_PER_BYTE * text.len() + 1024,
-            exhausted: false,
+            limit,
+            abandoned: false,
         };
         parser.match_brackets();
         parser
@@ -151,7 +203,7 @@ impl<'a> Parser<'a> {
     fn tick(&mut self, n: usize) {
         self.work += n;
         if self.work > self.limit {
-            self.exhausted = true;
+            self.abandoned = true;
         }
     }
 
@@ -167,8 +219,9 @@ impl<'a> Parser<'a> {
         while i < s.len() {
             self.work += 1;
             let b = s[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
+            let ws = self.ws_len(i);
+            if ws > 0 {
+                i += ws;
                 continue;
             }
             let at_value_start = matches!(previous, None | Some(b',' | b':' | b'{' | b'['));
@@ -230,17 +283,43 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Byte length of the whitespace character at `i`, or 0.
+    fn ws_len(&self, i: usize) -> usize {
+        let b = self.s[i];
+        if b < 0x80 {
+            return usize::from(b.is_ascii_whitespace());
+        }
+        if !self.text.is_char_boundary(i) {
+            return 0;
+        }
+        self.text[i..]
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+            .map_or(0, char::len_utf8)
+    }
+
     fn skip_ws(&self, mut i: usize) -> usize {
-        while i < self.s.len() && self.s[i].is_ascii_whitespace() {
-            i += 1;
+        while i < self.s.len() {
+            let len = self.ws_len(i);
+            if len == 0 {
+                break;
+            }
+            i += len;
         }
         i
     }
 
-    /// End of bare text starting at `i`: the next `,` or `close`.
+    /// End of bare text starting at `i`: the next `,` or `close`. A matched
+    /// `{...}` inside the text is skipped whole, so `/users/{id}` and
+    /// `${HOME}` stay in the value. Without a closed outer block there is no
+    /// way to tell which braces are the text's own, so none are skipped.
     fn bare_end(&mut self, i: usize, close: u8) -> usize {
         let mut j = i;
         while j < self.s.len() && self.s[j] != b',' && self.s[j] != close {
+            if self.s[j] == b'{' && self.matches[0] != NONE && self.matches[j] != NONE {
+                j = self.matches[j];
+            }
             j += 1;
         }
         self.tick(j - i + 1);
@@ -257,7 +336,7 @@ impl<'a> Parser<'a> {
         let mut entries = Vec::new();
         let mut i = open + 1;
         loop {
-            if self.exhausted {
+            if self.abandoned {
                 return (entries, self.s.len(), false);
             }
             i = self.skip_ws(i);
@@ -288,7 +367,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         let mut i = open + 1;
         loop {
-            if self.exhausted {
+            if self.abandoned {
                 return (items, self.s.len(), false);
             }
             i = self.skip_ws(i);
@@ -327,6 +406,12 @@ impl<'a> Parser<'a> {
         self.tick(j - i + 1);
         if j < self.s.len() && self.s[j] == b':' {
             let key = self.text[i..j].trim();
+            if key.contains('{') {
+                // A brace before the colon means this `{` opened text, not a
+                // block (`unexpected token '{' {line: 3}`).
+                self.abandoned = true;
+                return None;
+            }
             if !key.is_empty() {
                 return Some((key.to_string(), j + 1));
             }
@@ -356,7 +441,8 @@ impl<'a> Parser<'a> {
             b'{' if depth < MAX_DEPTH && self.matches[start] != NONE => {
                 let (entries, end, _) = self.object(start, depth + 1);
                 let k = self.skip_ws(end);
-                if ends_here(self, k) {
+                let readable = !entries.is_empty() || is_blank(&self.text[start + 1..end - 1]);
+                if ends_here(self, k) && readable {
                     let map: Map<String, Value> = entries.into_iter().collect();
                     return (Value::Object(map), k);
                 }
@@ -410,13 +496,15 @@ fn unquote(quoted: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// The work spent is within the fixed multiple of the input length that
     /// the candidate and per-candidate caps allow, and well under what
     /// rescanning from every brace would need.
     fn assert_bounded(unit: &str, copies: usize) {
         let line = format!("m {}", unit.repeat(copies));
-        let (_, work) = split_counted(&line);
+        let input = line.clone();
+        let work = within(30, "adversarial line", move || split_counted(&input).1);
         assert!(
             work <= work_bound(line.len()),
             "{unit:?} x {copies}: {work} > {}",
@@ -445,10 +533,143 @@ mod tests {
         assert!(split_counted("m {}").0.is_some());
     }
 
+    fn nested_objects(count: usize) -> String {
+        (0..count)
+            .map(|i| format!("a{i}: {{x: 1}}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn expected_nested(count: usize) -> Vec<(String, Value)> {
+        let mut pairs = vec![("q".to_string(), json!("}"))];
+        pairs.extend((0..count).map(|i| (format!("a{i}"), json!({"x": 1}))));
+        pairs
+    }
+
+    fn read(line: &str) -> (String, Vec<(String, Value)>) {
+        let (found, _) = split_counted(line);
+        let (message, meta) = found.unwrap_or_else(|| panic!("no block in {line:?}"));
+        (
+            message.to_string(),
+            meta.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// The block opens with a quoted `}` so that counting braces alone cannot
+    /// find its end, which leaves the candidate caps as the only way in.
+    fn crowded_line(braces_before: usize, nested: usize) -> (String, String) {
+        let message = format!("m {}", "{x} ".repeat(braces_before))
+            .trim()
+            .to_string();
+        let line = format!("{message} {{q: \"}}\", {}}}", nested_objects(nested));
+        (message, line)
+    }
+
     #[test]
-    fn deep_nesting_is_read_as_text_beyond_the_depth_cap() {
-        let line = format!("[I] m {{a: {}1{}}}", "{b: ".repeat(40), "}".repeat(40));
+    fn a_block_at_the_sixteenth_brace_from_the_left_is_found() {
+        let (message, line) = crowded_line(15, 20);
+        assert_eq!(read(&line), (message, expected_nested(20)));
+    }
+
+    #[test]
+    fn a_block_at_the_sixteenth_brace_from_the_right_is_found() {
+        let (message, line) = crowded_line(40, 15);
+        assert_eq!(read(&line), (message, expected_nested(15)));
+    }
+
+    #[test]
+    fn the_brace_closed_by_the_last_brace_is_tried_past_the_caps() {
+        let message = format!("m {}", "{x} ".repeat(40)).trim().to_string();
+        let line = format!("{message} {{{}}}", nested_objects(40));
+        let expected: Vec<(String, Value)> = (0..40)
+            .map(|i| (format!("a{i}"), json!({"x": 1})))
+            .collect();
+        assert_eq!(read(&line), (message, expected));
+    }
+
+    #[test]
+    fn a_block_beyond_both_caps_with_no_matching_last_brace_is_a_known_limit() {
+        // 17 braces before the block and 17 inside it, and a quoted `}` hides
+        // the block's end from brace counting: the last nested object is read
+        // as the block instead.
+        let (message, line) = crowded_line(17, 17);
         let (found, _) = split_counted(&line);
-        assert!(found.is_some());
+        let (got_message, meta) = found.unwrap();
+        assert_ne!(got_message, message);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta["x"], json!(1));
+    }
+
+    #[test]
+    fn nesting_is_read_to_the_depth_cap_and_as_text_below_it() {
+        // The documented cap, written out so that changing the constant fails.
+        const CAP: usize = 16;
+        let levels = 20;
+        let mut text = String::from("[I] m ");
+        for i in 0..levels {
+            text.push_str(&format!("{{k{i}: "));
+        }
+        text.push('1');
+        text.push_str(&"}".repeat(levels));
+        let rest = text.strip_prefix("[I] ").unwrap();
+        // Objects exist down to depth MAX_DEPTH; the value under the last
+        // key is the remaining text.
+        let inner: String = {
+            let mut t = String::new();
+            for i in CAP + 1..levels {
+                t.push_str(&format!("{{k{i}: "));
+            }
+            t.push('1');
+            t.push_str(&"}".repeat(levels - CAP - 1));
+            t
+        };
+        let mut expected = json!(inner);
+        for i in (1..=CAP).rev() {
+            expected = json!({ format!("k{i}"): expected });
+        }
+        let (found, _) = split_counted(rest);
+        let (message, meta) = found.unwrap();
+        assert_eq!(message, "m");
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta["k0"], expected);
+    }
+
+    #[test]
+    fn an_attempt_stops_when_its_work_limit_is_spent() {
+        let block = "{a: 1, b: [1, 2], c: {d: 'x'}}";
+        let (meta, work) = attempt_with_limit(block, usize::MAX);
+        assert!(meta.is_some());
+        assert!(work > 10);
+        assert!(attempt_with_limit(block, 10).0.is_none());
+    }
+
+    #[test]
+    fn the_work_limit_clears_the_heaviest_shapes_found() {
+        // Nesting that rereads values as bare text did the most work per byte
+        // of any shape tried, about 9 per byte; the limit sits above that.
+        for (prefix, middle, suffix) in [
+            ("{a: [", "1", "] j}"),
+            ("{a: {b: ", "x", "} y, z: 1}"),
+            ("{a: [{a: [", "1", "], b} j], c}"),
+        ] {
+            let block = format!("{}{}{}", prefix.repeat(40), middle, suffix.repeat(40));
+            let unlimited = attempt_with_limit(&block, usize::MAX);
+            let limited = attempt(&block);
+            assert_eq!(limited.0.is_some(), unlimited.0.is_some(), "{prefix}");
+            assert!(unlimited.1 < work_limit(block.len()), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn the_candidate_cap_keeps_a_brace_run_from_costing_a_rescan_per_brace() {
+        // Without the cap this input takes minutes.
+        let line = format!("m {}", "{".repeat(30_000));
+        let input = line.clone();
+        let work = within(20, "candidate cap regression", move || {
+            split_counted(&input).1
+        });
+        assert!(work <= work_bound(line.len()), "{work}");
     }
 }

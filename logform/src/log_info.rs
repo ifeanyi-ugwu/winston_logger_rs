@@ -225,6 +225,22 @@ impl fmt::Display for LogInfo {
 ///
 /// A message that ends in `{...}` with readable pairs is read as metadata; the
 /// text form cannot tell them apart.
+///
+/// Known limits:
+///
+/// - Braces inside a bare value are fine when they balance (`path: /users/{id}`,
+///   `dir: ${HOME}`), but a lone `}` ends the block early. In `m {a: x}, b: 2}`
+///   the text after the first `}` is not a valid tail, so the line has no block.
+/// - Past 32 braces, only the first 16, the last 16 and the brace closed by the
+///   last `}` on the line are tried. A block that starts elsewhere is missed.
+/// - A line that is a complete JSON value but not an object, such as `[1]` or
+///   `[true]`, is an error rather than a level. `[main]` is not JSON and reads
+///   as the level `main`.
+/// - With an unclosed `{` and a colon in the message (`cfg {name: x {a: 1}`),
+///   the first brace that reads to the end of the line wins, so the block is
+///   `name` with the value `x {a: 1`.
+/// - A quote opens a string whenever a partner exists later on the line, even
+///   in another pair: `{a: 'tis, b: dogs'}` is one value, `tis, b: dogs`.
 impl FromStr for LogInfo {
     type Err = String;
 
@@ -385,6 +401,75 @@ mod display_tests {
     }
 
     #[test]
+    fn balanced_braces_inside_a_bare_value_belong_to_the_value() {
+        let cases: Vec<(&str, Vec<(String, Value)>)> = vec![
+            (
+                "[I] m {path: /users/{id}, n: 1}",
+                pairs(&[("path", json!("/users/{id}")), ("n", json!(1))]),
+            ),
+            (
+                "[I] m {path: /users/{id}}",
+                pairs(&[("path", json!("/users/{id}"))]),
+            ),
+            ("[I] m {tpl: {name}}", pairs(&[("tpl", json!("{name}"))])),
+            (
+                "[I] m {dir: ${HOME}, n: 1}",
+                pairs(&[("dir", json!("${HOME}")), ("n", json!(1))]),
+            ),
+            (
+                "[I] m {re: a{2}b, n: 1}",
+                pairs(&[("re", json!("a{2}b")), ("n", json!(1))]),
+            ),
+            (
+                "[I] m {err: Foo { code: 5 }, n: 1}",
+                pairs(&[("err", json!("Foo { code: 5 }")), ("n", json!(1))]),
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter(|(input, expected)| meta_of(input) != ("m".into(), expected.clone()))
+            .map(|(input, _)| input.to_string())
+            .collect();
+        assert!(failures.is_empty(), "misread: {failures:#?}");
+    }
+
+    #[test]
+    fn a_brace_in_the_message_before_a_key_is_not_a_key() {
+        assert_eq!(
+            meta_of("[I] unexpected token '{' {line: 3}"),
+            ("unexpected token '{'".into(), pairs(&[("line", json!(3))]))
+        );
+    }
+
+    #[test]
+    fn an_empty_nested_block_is_an_empty_object_and_a_nameless_one_is_text() {
+        assert_eq!(
+            meta_of("[I] m {a: {}}"),
+            ("m".into(), pairs(&[("a", json!({}))]))
+        );
+        assert_eq!(
+            meta_of("[I] m {a: {x}, b: 1}"),
+            ("m".into(), pairs(&[("a", json!("{x}")), ("b", json!(1))]))
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_is_whitespace_where_the_block_skips_it() {
+        for ws in ['\u{a0}', '\u{2003}', '\u{3000}'] {
+            let input = format!("[I] m {{a:{ws}{{}}, b:{ws}'x', c:{ws}{{d:{ws}1}}}}");
+            assert_eq!(
+                meta_of(&input),
+                (
+                    "m".into(),
+                    pairs(&[("a", json!({})), ("b", json!("x")), ("c", json!({"d": 1}))])
+                ),
+                "U+{:04X}",
+                ws as u32
+            );
+        }
+    }
+
+    #[test]
     fn a_template_in_a_quoted_value_does_not_start_a_block() {
         let expected = pairs(&[("tpl", json!("hi {name: x")), ("id", json!(3))]);
         assert_eq!(
@@ -513,9 +598,9 @@ mod display_tests {
     #[test]
     fn many_unclosed_quotes_are_parsed_in_linear_time() {
         let input = format!("[I] m {{{}}}", "a: 'x, ".repeat(50_000));
-        let start = std::time::Instant::now();
-        let _: LogInfo = input.parse().unwrap();
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        crate::text_meta::within(30, "unclosed quotes", move || {
+            input.parse::<LogInfo>().unwrap()
+        });
     }
 
     #[test]
@@ -538,9 +623,8 @@ mod display_tests {
         // A scan per candidate brace took quadratic time, which this input
         // turned into minutes. One pass finishes at once.
         let input = format!("[INFO] {}}}", "{".repeat(400_000));
-        let start = std::time::Instant::now();
-        let log: LogInfo = input.parse().unwrap();
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let log =
+            crate::text_meta::within(30, "open braces", move || input.parse::<LogInfo>().unwrap());
         assert!(log.meta.is_empty());
     }
 

@@ -95,7 +95,18 @@ line:
   keeps its braces.
 - A message that ends in `{a: 1}` is read as metadata. The text form cannot
   tell the two apart.
-- Only the first 16 and the last 16 braces on a line are tried.
+- Braces inside a bare value are part of it when they balance
+  (`path: /users/{id}`, `dir: ${HOME}`). A lone `}` ends the block early:
+  `m {a: x}, b: 2}` has no block.
+- Past 32 braces on a line, only the first 16, the last 16 and the brace
+  closed by the last `}` are tried.
+- A line that is a whole JSON value but not an object, such as `[1]` or
+  `[true]`, is an error rather than a level. `[main]` reads as the level.
+- With an unclosed `{` and a colon in the message (`cfg {name: x {a: 1}`), the
+  first brace that reads to the end of the line is the block, so `name` is
+  `x {a: 1`.
+- A quote opens a string whenever a partner exists later on the line, even in
+  another pair: `{a: 'tis, b: dogs'}` is one value.
 
 The `serde` feature derives `Serialize` and `Deserialize` for `LogInfo` and
 `Meta` and adds `to_bytes` and `from_bytes`.
