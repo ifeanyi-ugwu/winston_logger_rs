@@ -12,6 +12,25 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 #[cfg(feature = "async-log")]
 use event_listener::Event;
 
+/// How many messages the consumer takes before it wakes parked producers. A
+/// wake for each one costs a thread switch per message once the queue is full.
+const WAKE_BATCH: usize = 64;
+
+/// The longest a batch is allowed to form. A consumer slower than this wakes
+/// producers on every message.
+const WAKE_AFTER: Duration = Duration::from_millis(1);
+
+struct State<T> {
+    queue: VecDeque<T>,
+    /// The last message is in. Only barriers are accepted after it.
+    sealed: bool,
+    /// Producers parked on `producer_condvar`.
+    parked: usize,
+    /// Messages taken, and time passed, since parked producers were last woken.
+    taken: usize,
+    since: Instant,
+}
+
 /// A bounded SPSC mailbox tailored to the per-transport pump.
 ///
 /// `fmpsc::channel` is unsuitable here for two reasons:
@@ -45,25 +64,6 @@ use event_listener::Event;
 /// `AtomicWaker` was replaced). Closing the sender drains-then-ends the receiver;
 /// dropping the receiver discards what is still queued and unblocks any waiting
 /// producer with an error.
-/// How many messages the consumer takes before it wakes parked producers. A
-/// wake for each one costs a thread switch per message once the queue is full.
-const WAKE_BATCH: usize = 64;
-
-/// The longest a batch is allowed to form. A consumer slower than this wakes
-/// producers on every message.
-const WAKE_AFTER: Duration = Duration::from_millis(1);
-
-struct State<T> {
-    queue: VecDeque<T>,
-    /// The last message is in. Only barriers are accepted after it.
-    sealed: bool,
-    /// Producers parked on `producer_condvar`.
-    parked: usize,
-    /// Messages taken, and time passed, since parked producers were last woken.
-    taken: usize,
-    since: Instant,
-}
-
 pub(crate) struct MailboxInner<T> {
     state: Mutex<State<T>>,
     capacity: usize,
