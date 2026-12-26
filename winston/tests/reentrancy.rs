@@ -46,11 +46,13 @@ impl Chatty {
 
     fn logger(&self, spawner: SpawnFn) -> Logger {
         let logger = Logger::builder().spawner(spawner).build();
-        logger.add_transport(
-            LoggerTransport::new(self.clone())
-                .with_queue_capacity(1)
-                .with_overflow_policy(OverflowPolicy::Block),
-        );
+        logger
+            .add_transport(
+                LoggerTransport::new(self.clone())
+                    .with_queue_capacity(1)
+                    .with_overflow_policy(OverflowPolicy::Block),
+            )
+            .unwrap();
         logger
     }
 
@@ -108,11 +110,13 @@ fn an_entry_a_worker_cannot_queue_is_counted_as_dropped() {
     let stats = finishes(|| {
         let transport = Chatty::new();
         let logger = Logger::builder().build();
-        let handle = logger.add_transport(
-            LoggerTransport::new(transport.clone())
-                .with_queue_capacity(1)
-                .with_overflow_policy(OverflowPolicy::Block),
-        );
+        let handle = logger
+            .add_transport(
+                LoggerTransport::new(transport.clone())
+                    .with_queue_capacity(1)
+                    .with_overflow_policy(OverflowPolicy::Block),
+            )
+            .unwrap();
         transport.target.set(logger.clone()).unwrap();
 
         logger.log(LogInfo::new("info", "outer"));
@@ -196,9 +200,11 @@ fn a_direct_writer_can_log_into_its_own_logger() {
     let (after_log, after_flush) = finishes(move || {
         let target = Target::default();
         let logger = Logger::builder().build();
-        let handle = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(
-            ChattyWriter::new(&target, &writer_out),
-        )));
+        let handle = logger
+            .add_transport(LoggerTransport::from_sink(WriteSink::new(
+                ChattyWriter::new(&target, &writer_out),
+            )))
+            .unwrap();
         target.set(logger.clone()).unwrap();
 
         logger.log(LogInfo::new("info", "outer"));
@@ -247,9 +253,11 @@ fn a_direct_writer_does_not_wait_for_room_in_a_queue() {
         let queue = Logger::builder()
             .spawner(Arc::new(std::mem::forget))
             .build();
-        let handle = queue.add_transport(
-            LoggerTransport::new(common::MockTransport::new()).with_queue_capacity(1),
-        );
+        let handle = queue
+            .add_transport(
+                LoggerTransport::new(common::MockTransport::new()).with_queue_capacity(1),
+            )
+            .unwrap();
         target.set(queue.clone()).unwrap();
         let direct = Logger::builder()
             .transport(LoggerTransport::from_sink(WriteSink::new(
@@ -293,14 +301,18 @@ fn a_direct_writer_can_log_into_another_writer_and_then_into_its_own() {
     }
     finishes(|| {
         let other = Logger::builder().build();
-        let to_other = other.add_transport(LoggerTransport::from_sink(WriteSink::new(io::sink())));
+        let to_other = other
+            .add_transport(LoggerTransport::from_sink(WriteSink::new(io::sink())))
+            .unwrap();
         let own = Target::default();
         let logger = Logger::builder().build();
-        let to_own = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Both {
-            other: other.clone(),
-            own: Arc::clone(&own),
-            first: true,
-        })));
+        let to_own = logger
+            .add_transport(LoggerTransport::from_sink(WriteSink::new(Both {
+                other: other.clone(),
+                own: Arc::clone(&own),
+                first: true,
+            })))
+            .unwrap();
         own.set(logger.clone()).unwrap();
 
         logger.log(LogInfo::new("info", "outer"));

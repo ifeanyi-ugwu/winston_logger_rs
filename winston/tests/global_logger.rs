@@ -42,7 +42,7 @@ fn test_global_add_transport() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     winston::log(LogInfo::new("info", "Test"));
     winston::flush().unwrap();
@@ -60,10 +60,10 @@ fn test_global_remove_transport() {
     // An entry logged while the logger has no transport is held for the next
     // one added, which would be another test's.
     let kept = MockTransport::new();
-    winston::add_transport(kept.clone());
+    winston::add_transport(kept.clone()).unwrap();
 
     let transport = MockTransport::new();
-    let transport_handle = winston::add_transport(transport.clone());
+    let transport_handle = winston::add_transport(transport.clone()).unwrap();
 
     assert!(winston::remove_transport(transport_handle));
 
@@ -82,7 +82,7 @@ fn test_global_log() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     winston::log(LogInfo::new("info", "Global message"));
     winston::flush().unwrap();
@@ -98,7 +98,7 @@ fn test_global_try_log_when_initialized() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     assert!(winston::try_log(LogInfo::new("info", "Try log")));
     winston::flush().unwrap();
@@ -127,7 +127,7 @@ fn test_global_flush() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     for i in 0..5 {
         winston::log(LogInfo::new("info", format!("Message {}", i)));
@@ -154,7 +154,7 @@ fn test_global_query() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(winston::LoggerTransport::queryable(transport.clone()));
+    winston::add_transport(winston::LoggerTransport::queryable(transport.clone())).unwrap();
 
     winston::log(LogInfo::new("info", "Info log"));
     winston::log(LogInfo::new("error", "Error log"));
@@ -182,7 +182,7 @@ fn test_global_configure() {
 
     winston::configure(winston::LoggerOptions::new()
             .level("error")
-            .add_transport(transport.clone()));
+            .add_transport(transport.clone()).unwrap());
 
     winston::log(LogInfo::new("info", "Filtered"));
     winston::log(LogInfo::new("error", "Passes"));
@@ -201,7 +201,7 @@ fn test_global_close() {
     }
 
      let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     winston::log(LogInfo::new("info", "Before close"));
     winston::close();

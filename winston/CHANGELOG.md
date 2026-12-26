@@ -33,13 +33,14 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** Only transports registered as queryable are queried. Wrap a file transport in `LoggerTransport::queryable`, or use `queryable_transport` on the builder; `.transport(..)` alone returns no query results.
 - **Breaking:** `query` is async and returns one result per queryable transport instead of one combined `Result`. Use `query_blocking` from synchronous code.
 - **Breaking:** `flush` returns `Result<(), FlushError>` instead of `Result<(), String>`.
+- **Breaking:** `add_transport` and `TransportBuilder::add` return `Result<TransportHandle, AddTransportError>`, an error when the logger is closed or the transport is already attached.
 - **Breaking:** `channel_capacity`, `backpressure_strategy` and `BackpressureStrategy` are removed. Set `with_queue_capacity` and `with_overflow_policy` on each transport.
 - **Breaking:** `is_level_enabled_fast` is renamed to `is_level_enabled`.
 - **Breaking:** `LoggerTransport` is no longer generic over the entry type, and formats are `logform` 0.8 formats.
 - **Breaking:** `stdout()` and `stderr()` return a `LoggerTransport` and write on the calling thread. Attach one with `add_transport(stdout().with_level("info"))`; `transport(stdout())` and `LoggerTransport::new(stdout())` do not compile. `WriterTransport` is still there for other writers.
 - **Breaking:** When a transport has its own format, the logger format's transforms (such as `timestamp`) now run first instead of being skipped.
 - **Breaking:** A format made only of transforms, such as `timestamp()` or `colorize()`, needs `.into_pipeline()` when passed to `format` or `with_format`. A chain ending in a renderer such as `json()` works as is.
-- **Breaking:** A `LoggerTransport` can be attached once, its clones included; attaching it again adds nothing and is reported on stderr. Build one for each logger. A `configure` that lists a clone of a transport the logger is running keeps it running, under the clone's level and format, and one in which no transport can be attached keeps the current ones.
+- **Breaking:** A `LoggerTransport` can be attached once, its clones included; attaching it again adds nothing. `add_transport` returns an error; the builder and `configure` report it on stderr. Build one for each logger. A `configure` that lists a clone of a transport the logger is running keeps it running, under the clone's level and format, and one in which no transport can be attached keeps the current ones.
 - **Breaking:** `LoggerTransport::get_transport` is removed.
 - **Breaking:** Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones. Set `with_overflow_policy` to block for a remote one.
 - **Breaking:** `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.

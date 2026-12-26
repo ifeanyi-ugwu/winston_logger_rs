@@ -11,7 +11,7 @@ fn test_global_close() {
     }
 
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     winston::log(LogInfo::new("info", "Before close"));
     winston::close();

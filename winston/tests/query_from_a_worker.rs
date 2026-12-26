@@ -61,11 +61,13 @@ fn query_blocking_from_a_worker_is_refused_and_loses_nothing() {
             let (answers, answered) = mpsc::channel();
             let written = Arc::new(Mutex::new(0));
             let logger = Logger::builder().spawner(spawner).build();
-            logger.add_transport(LoggerTransport::queryable(Asking {
-                logger: Arc::clone(&own),
-                answers,
-                written: Arc::clone(&written),
-            }));
+            logger
+                .add_transport(LoggerTransport::queryable(Asking {
+                    logger: Arc::clone(&own),
+                    answers,
+                    written: Arc::clone(&written),
+                }))
+                .unwrap();
             let _ = own.set(logger.clone());
             for _ in 0..3 {
                 logger.log(LogInfo::new("info", "x"));

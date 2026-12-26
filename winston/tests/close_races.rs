@@ -126,7 +126,9 @@ fn returns_with_a_suspended_log_async(
             Arc::clone(&transport.closed),
         );
         let logger = Logger::builder().build();
-        logger.add_transport(LoggerTransport::new(transport).with_queue_capacity(1));
+        logger
+            .add_transport(LoggerTransport::new(transport).with_queue_capacity(1))
+            .unwrap();
         logger.log(entry());
         started.recv().unwrap();
         logger.log(entry());
@@ -298,16 +300,18 @@ fn close_after_a_worker(on_close: Option<Action>, extra: Option<LoggerTransport>
     let (hand_over, handed_over) = mpsc::channel::<Logger>();
     let (ended_tx, ended) = mpsc::channel();
     let logger = Logger::builder().build();
-    logger.add_transport(Acting {
-        on_log: Some(Box::new(move || {
-            handed_over.recv().unwrap().close();
-            ended_tx.send(()).unwrap();
-        })),
-        on_close,
-        ..Default::default()
-    });
+    logger
+        .add_transport(Acting {
+            on_log: Some(Box::new(move || {
+                handed_over.recv().unwrap().close();
+                ended_tx.send(()).unwrap();
+            })),
+            on_close,
+            ..Default::default()
+        })
+        .unwrap();
     if let Some(extra) = extra {
-        logger.add_transport(extra);
+        logger.add_transport(extra).unwrap();
     }
     logger.log(entry());
     hand_over.send(logger.clone()).unwrap();

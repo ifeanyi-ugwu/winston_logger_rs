@@ -66,7 +66,7 @@ fn test_concurrent_add_remove_transport() {
                 let transport = MockTransport::new();
 
                 // Add transport
-                let transport_handle = logger.add_transport(transport.clone());
+                let transport_handle = logger.add_transport(transport.clone()).unwrap();
 
                 // Log some messages
                 for i in 0..10 {
@@ -87,7 +87,7 @@ fn test_concurrent_add_remove_transport() {
 
     // Logger should still be functional
     let final_transport = MockTransport::new();
-    logger.add_transport(final_transport.clone());
+    logger.add_transport(final_transport.clone()).unwrap();
     logger.log(LogInfo::new("info", "Final message"));
     logger.flush().unwrap();
 
@@ -119,7 +119,7 @@ fn test_concurrent_configure() {
         handle.join().unwrap();
     }
 
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
 
     logger.flush().unwrap();
 
@@ -312,11 +312,13 @@ fn backpressure_events_alternate_under_concurrent_producers() {
 
     let logger = Logger::builder().build();
     let mut events = logger.subscribe_backpressure();
-    logger.add_transport(
-        LoggerTransport::new(Null)
-            .with_queue_capacity(1)
-            .with_overflow_policy(OverflowPolicy::DropNewest),
-    );
+    logger
+        .add_transport(
+            LoggerTransport::new(Null)
+                .with_queue_capacity(1)
+                .with_overflow_policy(OverflowPolicy::DropNewest),
+        )
+        .unwrap();
 
     let producers = 4;
     let barrier = Barrier::new(producers);

@@ -287,10 +287,16 @@ pub(crate) struct Route {
     pub(crate) renders: bool,
 }
 
+/// For a caller of [`build_route`] that cannot return the refusal.
+pub(crate) fn report_skipped() {
+    report(format_args!(
+        "[winston] a transport that is already attached was skipped"
+    ));
+}
+
 /// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
 /// wire its mailbox at the transport's `queue_capacity`. Returns `None` if the
-/// transport's worker builder was already consumed (e.g. a duplicate add), which
-/// is reported.
+/// transport's worker builder was already consumed (e.g. a duplicate add).
 pub(crate) fn build_route(
     spawn_fn: &SpawnFn,
     stats_map: &TransportStatsMap,
@@ -306,12 +312,7 @@ pub(crate) fn build_route(
     let capacity = transport.queue_capacity();
     let on_error = transport.error_hook().cloned();
     let renders = transport.renders();
-    let Some(backend) = transport.take_backend() else {
-        report(format_args!(
-            "[winston] a transport that is already attached was skipped"
-        ));
-        return None;
-    };
+    let backend = transport.take_backend()?;
 
     let stats = stats_map
         .write()

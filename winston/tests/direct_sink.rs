@@ -44,7 +44,7 @@ fn direct_route_honours_level_and_counts_dispatches() {
     let out = Shared::default();
     let transport = LoggerTransport::from_sink(WriteSink::new(out.clone())).with_level("warn");
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(transport);
+    let handle = logger.add_transport(transport).unwrap();
 
     logger.log(LogInfo::new("info", "skipped"));
     logger.log(LogInfo::new("error", "kept"));
@@ -65,7 +65,9 @@ fn direct_route_counts_failed_writes() {
         }
     }
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Broken)));
+    let handle = logger
+        .add_transport(LoggerTransport::from_sink(WriteSink::new(Broken)))
+        .unwrap();
 
     logger.log(LogInfo::new("info", "lost"));
 
@@ -91,7 +93,9 @@ fn a_fanout_of_closed_sinks_does_not_count_a_dispatch() {
     futures::executor::block_on(queue.close());
     let fanout = Fanout::new(vec![Arc::new(queue) as Arc<dyn Sink<FormattedEntry>>]);
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(LoggerTransport::from_sink(fanout));
+    let handle = logger
+        .add_transport(LoggerTransport::from_sink(fanout))
+        .unwrap();
 
     logger.log(LogInfo::new("info", "taken by no child"));
 

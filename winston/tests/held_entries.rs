@@ -3,7 +3,7 @@ mod common;
 use common::MockTransport;
 use logform::LogInfo;
 use std::sync::{Arc, Barrier};
-use winston::{Logger, LoggerOptions, LoggerTransport};
+use winston::{AddTransportError, Logger, LoggerOptions, LoggerTransport};
 
 fn entry(message: &str) -> LogInfo {
     LogInfo::new("info", message)
@@ -17,7 +17,7 @@ fn clearing_the_transports_keeps_held_entries() {
     logger.clear_transports();
 
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.flush().unwrap();
 
     assert_eq!(transport.log_count(), 1);
@@ -34,7 +34,7 @@ fn a_transport_that_cannot_be_attached_keeps_held_entries() {
     logger.configure(LoggerOptions::new().transport(used));
 
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.flush().unwrap();
 
     assert_eq!(transport.log_count(), 1);
@@ -48,7 +48,7 @@ fn only_the_earliest_1024_entries_are_held() {
     }
 
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.flush().unwrap();
 
     assert_eq!(transport.log_count(), 1024);
@@ -64,7 +64,10 @@ fn a_closed_logger_delivers_nothing_to_a_later_transport() {
     logger.close();
 
     let added = MockTransport::new();
-    logger.add_transport(added.clone());
+    assert_eq!(
+        logger.add_transport(added.clone()),
+        Err(AddTransportError::Closed)
+    );
     let configured = MockTransport::new();
     logger.configure(LoggerOptions::new().transport(configured.clone()));
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -88,7 +91,7 @@ fn an_entry_racing_the_first_transport_is_delivered() {
             })
         };
         start.wait();
-        logger.add_transport(transport.clone());
+        logger.add_transport(transport.clone()).unwrap();
         writer.join().unwrap();
         logger.flush().unwrap();
 

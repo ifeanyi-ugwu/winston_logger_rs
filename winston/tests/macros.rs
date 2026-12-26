@@ -161,7 +161,7 @@ fn test_log_macro_with_global_logger() {
     if !winston::is_initialized() {
         winston::init(Logger::builder().build());
     }
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     log!(info, "Global message");
     winston::flush().unwrap();
@@ -188,7 +188,7 @@ fn test_log_macro_with_global_and_metadata() {
             winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
         );
     }
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     log!(warn, "Global warning", code = 404, reason = "not found");
     winston::flush().unwrap();
@@ -218,7 +218,7 @@ fn test_log_macro_with_global_and_meta_macro() {
             winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
         );
     }
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
 
     log!(
         error,
@@ -244,7 +244,7 @@ fn global_transport() -> MockTransport {
         winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
     );
     let transport = MockTransport::new();
-    winston::add_transport(transport.clone());
+    winston::add_transport(transport.clone()).unwrap();
     transport
 }
 

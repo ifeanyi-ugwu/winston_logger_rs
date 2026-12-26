@@ -1,4 +1,7 @@
-use crate::{logger::TransportHandle, Logger};
+use crate::{
+    logger::{AddTransportError, TransportHandle},
+    Logger,
+};
 use std::sync::OnceLock;
 
 static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
@@ -16,7 +19,7 @@ static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
 ///
 /// // Create and configure logger
 /// let logger = Logger::new(None);
-/// logger.add_transport(stdout());
+/// logger.add_transport(stdout()).unwrap();
 ///
 /// // Make it global
 /// winston::init(logger);
@@ -206,11 +209,14 @@ pub async fn close_async() {
 
 /// Add a transport to the global logger and return a handle for later removal.
 ///
+/// # Errors
+/// As [`Logger::add_transport`].
+///
 /// # Panics
 /// Panics if the global logger is not initialized.
 pub fn add_transport(
     transport: impl crate::logger_transport::IntoLoggerTransport,
-) -> TransportHandle {
+) -> Result<TransportHandle, AddTransportError> {
     global_logger().add_transport(transport)
 }
 

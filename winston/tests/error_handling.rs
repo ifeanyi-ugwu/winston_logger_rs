@@ -59,7 +59,7 @@ fn test_logging_without_transports_then_adding() {
 
     // Add transport - should process buffer
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
 
     // Log another message
     logger.log(LogInfo::new("info", "Direct message"));
@@ -114,7 +114,7 @@ fn test_rapid_configure_calls() {
 
     // Logger should still be functional
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.log(LogInfo::new("info", "After reconfig"));
     logger.flush().unwrap();
 
@@ -163,12 +163,12 @@ fn test_remove_all_transports_then_add() {
 
     let logger = Logger::builder() /*.add_transport(transport1.clone())*/
         .build();
-    let transport1_handle = logger.add_transport(transport1.clone());
+    let transport1_handle = logger.add_transport(transport1.clone()).unwrap();
 
     logger.remove_transport(transport1_handle);
 
     // Add new transport after removing all
-    logger.add_transport(transport2.clone());
+    logger.add_transport(transport2.clone()).unwrap();
 
     logger.log(LogInfo::new("info", "Test"));
     logger.flush().unwrap();
@@ -218,7 +218,7 @@ fn a_panic_ends_only_its_own_transport(spawner: SpawnFn) {
     assert_eq!(messages(&surviving), ["first", "second"]);
 
     let added = MockTransport::new();
-    logger.add_transport(added.clone());
+    logger.add_transport(added.clone()).unwrap();
     logger.log(LogInfo::new("info", "third"));
     logger.flush().unwrap();
     assert_eq!(messages(&added), ["third"]);
@@ -245,7 +245,7 @@ fn a_transport_panicking_in_close_leaves_the_others_on_its_thread() {
             .spawner(single_threaded_spawner())
             .transport(surviving.clone())
             .build();
-        let panics = logger.add_transport(Panics { on_close: true });
+        let panics = logger.add_transport(Panics { on_close: true }).unwrap();
 
         logger.remove_transport(panics);
         logger.log(LogInfo::new("info", "after"));

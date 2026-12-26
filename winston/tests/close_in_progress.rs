@@ -55,15 +55,17 @@ fn waits(end: fn(&Logger, TransportHandle), wait: fn(&Logger)) {
             let written = Arc::new(Mutex::new(0));
             let closed = Arc::new(AtomicBool::new(false));
             let logger = Logger::builder().spawner(spawner).build();
-            let handle = logger.add_transport(Slow {
-                action: Some(Box::new(move || {
-                    let (logger, handle) = handed_over.recv().unwrap();
-                    end(&logger, handle);
-                    ended_tx.send(()).unwrap();
-                })),
-                written: Arc::clone(&written),
-                closed: Arc::clone(&closed),
-            });
+            let handle = logger
+                .add_transport(Slow {
+                    action: Some(Box::new(move || {
+                        let (logger, handle) = handed_over.recv().unwrap();
+                        end(&logger, handle);
+                        ended_tx.send(()).unwrap();
+                    })),
+                    written: Arc::clone(&written),
+                    closed: Arc::clone(&closed),
+                })
+                .unwrap();
             for i in 0..11 {
                 logger.log(LogInfo::new("info", format!("{i}")));
             }
@@ -188,15 +190,17 @@ fn close_from_a_worker_with(spawner: SpawnFn, direct: LoggerTransport) -> Logger
     let (hand_over, handed_over) = mpsc::channel::<Logger>();
     let (ended_tx, ended) = mpsc::channel();
     let logger = Logger::builder().spawner(spawner).build();
-    logger.add_transport(Slow {
-        action: Some(Box::new(move || {
-            handed_over.recv().unwrap().close();
-            ended_tx.send(()).unwrap();
-        })),
-        written: Arc::default(),
-        closed: Arc::default(),
-    });
-    logger.add_transport(direct);
+    logger
+        .add_transport(Slow {
+            action: Some(Box::new(move || {
+                handed_over.recv().unwrap().close();
+                ended_tx.send(()).unwrap();
+            })),
+            written: Arc::default(),
+            closed: Arc::default(),
+        })
+        .unwrap();
+    logger.add_transport(direct).unwrap();
     logger.log(LogInfo::new("info", "x"));
     hand_over.send(logger.clone()).unwrap();
     ended.recv().unwrap();

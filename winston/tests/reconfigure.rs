@@ -52,7 +52,7 @@ fn held_entry_survives(change: LoggerOptions) {
     logger.configure(change);
 
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.flush().unwrap();
 
     assert_eq!(transport.log_count(), 1);
@@ -182,7 +182,7 @@ fn a_listed_live_transport_keeps_running_and_an_unlisted_one_closes() {
     );
     let live = LoggerTransport::new(kept.clone());
     let logger = Logger::builder().transport(unlisted.clone()).build();
-    let handle = logger.add_transport(live.clone());
+    let handle = logger.add_transport(live.clone()).unwrap();
 
     logger.configure(
         LoggerOptions::new()
@@ -233,7 +233,7 @@ fn a_transport_of_another_logger_or_a_removed_one_keeps_the_current_set() {
     let removed = LoggerTransport::new(MockTransport::new());
     let current = MockTransport::new();
     let logger = Logger::builder().transport(current.clone()).build();
-    let handle = logger.add_transport(removed.clone());
+    let handle = logger.add_transport(removed.clone()).unwrap();
     logger.remove_transport(handle);
 
     logger.configure(LoggerOptions::new().transport(other));

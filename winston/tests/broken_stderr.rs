@@ -45,7 +45,7 @@ fn child() {
         logger.log(LogInfo::new("info", i.to_string()));
     }
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
     logger.flush().unwrap();
     assert_eq!(transport.log_count(), 1024);
 

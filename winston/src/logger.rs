@@ -27,7 +27,7 @@ static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 /// [`Logger::add_transport`] and the chain started by [`Logger::transport`] return
 /// one. For a transport given to the builder or to [`LoggerOptions`], the handle
 /// is seen only in query results and backpressure events. Loggers never share a
-/// handle. A handle returned when nothing was attached matches no transport.
+/// handle.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TransportHandle(pub(crate) usize);
 
@@ -70,6 +70,27 @@ impl std::fmt::Display for FlushError {
 
 impl std::error::Error for FlushError {}
 
+/// Why [`Logger::add_transport`] attached nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AddTransportError {
+    /// The logger is closed.
+    Closed,
+    /// The [`LoggerTransport`], or a clone of it, was attached before.
+    AlreadyAttached,
+}
+
+impl std::fmt::Display for AddTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddTransportError::Closed => f.write_str("the logger is closed"),
+            AddTransportError::AlreadyAttached => f.write_str("the transport was already attached"),
+        }
+    }
+}
+
+impl std::error::Error for AddTransportError {}
+
 /// Settings for a transport about to be attached, from [`Logger::transport`].
 /// Nothing is attached until `add`.
 #[must_use = "nothing is attached until `add` is called"]
@@ -107,8 +128,12 @@ impl<'a> TransportBuilder<'a> {
     }
 
     /// Attaches the transport and starts its worker, as
-    /// [`Logger::add_transport`] does. On a closed logger nothing is attached.
-    pub fn add(self) -> TransportHandle {
+    /// [`Logger::add_transport`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`AddTransportError::Closed`] if the logger is closed.
+    pub fn add(self) -> Result<TransportHandle, AddTransportError> {
         self.logger.add_transport(self.logger_transport)
     }
 }
@@ -162,10 +187,9 @@ impl Core {
         // spawns the per-transport worker on `spawn_fn`.
         let mut routes = Vec::new();
         for (handle, transport) in options.transports.unwrap_or_default() {
-            if let Some(route) =
-                build_route(&spawn_fn, &stats_map, &event_senders, handle, transport)
-            {
-                routes.push(route);
+            match build_route(&spawn_fn, &stats_map, &event_senders, handle, transport) {
+                Some(route) => routes.push(route),
+                None => pipeline::report_skipped(),
             }
         }
 
@@ -414,14 +438,17 @@ impl Core {
         Ok(entries)
     }
 
-    fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
+    fn add_transport(
+        &self,
+        transport: impl IntoLoggerTransport,
+    ) -> Result<TransportHandle, AddTransportError> {
         let handle = TransportHandle::new();
         let logger_transport = transport.into_logger_transport();
 
         let (routing, held) = {
             let _admin = self.admin_lock.lock();
             if self.is_closed() {
-                return handle;
+                return Err(AddTransportError::Closed);
             }
             let cur = self.routing.load_full();
             let Some(route) = build_route(
@@ -431,7 +458,7 @@ impl Core {
                 handle,
                 logger_transport,
             ) else {
-                return handle;
+                return Err(AddTransportError::AlreadyAttached);
             };
             let mut routes = cur.routes.clone();
             routes.push(route);
@@ -443,7 +470,7 @@ impl Core {
         }
         routing.drain(held);
 
-        handle
+        Ok(handle)
     }
 
     /// Store `routing` and take the held entries it has routes for. Call with
@@ -530,13 +557,16 @@ impl Core {
             if let Some(at) = left.iter().position(|route| route.runs(&transport)) {
                 routes.push(left.remove(at).with_settings_of(&transport));
             } else {
-                routes.extend(build_route(
+                match build_route(
                     &self.spawn_fn,
                     &self.stats_map,
                     &self.event_senders,
                     handle,
                     transport,
-                ));
+                ) {
+                    Some(route) => routes.push(route),
+                    None => pipeline::report_skipped(),
+                }
             }
         }
         // With none of them attached, closing the current ones would leave the
@@ -961,13 +991,22 @@ impl Logger {
 
     /// Attach a transport.
     ///
-    /// A [`LoggerTransport`] can be attached once, its clones included; one that
-    /// already was is skipped and reported on stderr.
+    /// A [`LoggerTransport`] can be attached once, its clones included.
     ///
     /// While the logger has no transport it holds the first 1024 entries for
     /// the next one and drops later ones, reporting both on stderr. After
     /// [`close`](Logger::close) nothing is attached and nothing is delivered.
-    pub fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
+    ///
+    /// # Errors
+    ///
+    /// [`AddTransportError::Closed`] if the logger is closed. A
+    /// [`LoggerTransport`] it refuses is not used up: a clone of it can be
+    /// attached to another logger. [`AddTransportError::AlreadyAttached`] if
+    /// the transport was attached before, even if it has since been removed.
+    pub fn add_transport(
+        &self,
+        transport: impl IntoLoggerTransport,
+    ) -> Result<TransportHandle, AddTransportError> {
         self.core.add_transport(transport)
     }
 
@@ -1275,7 +1314,7 @@ mod tests {
             let logger = Logger::new(None);
             let transport = TestTransport::new();
 
-            let handle = logger.add_transport(transport);
+            let handle = logger.add_transport(transport).unwrap();
 
             {
                 let state = logger.core.routing();
@@ -1291,8 +1330,8 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(None);
 
-            let handle1 = logger.add_transport(TestTransport::new());
-            let handle2 = logger.add_transport(TestTransport::new());
+            let handle1 = logger.add_transport(TestTransport::new()).unwrap();
+            let handle2 = logger.add_transport(TestTransport::new()).unwrap();
 
             let state = logger.core.routing();
             assert_eq!(state.routes.len(), 2);
@@ -1304,7 +1343,7 @@ mod tests {
     fn test_remove_transport() {
         finishes(|| {
             let logger = Logger::new(None);
-            let handle = logger.add_transport(TestTransport::new());
+            let handle = logger.add_transport(TestTransport::new()).unwrap();
 
             assert!(logger.remove_transport(handle));
 
@@ -1324,7 +1363,7 @@ mod tests {
     fn test_remove_transport_twice() {
         finishes(|| {
             let logger = Logger::new(None);
-            let handle = logger.add_transport(TestTransport::new());
+            let handle = logger.add_transport(TestTransport::new()).unwrap();
 
             assert!(logger.remove_transport(handle));
             assert!(!logger.remove_transport(handle));
@@ -1515,7 +1554,8 @@ mod tests {
             let handle = logger
                 .transport(transport.clone())
                 .with_level("error")
-                .add();
+                .add()
+                .unwrap();
 
             logger.log(LogInfo::new("info", "Should be filtered"));
             logger.log(LogInfo::new("error", "Should pass"));
@@ -1534,7 +1574,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("warn")));
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "Should be filtered"));
             logger.log(LogInfo::new("debug", "Should be filtered"));
@@ -1554,7 +1594,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("trace")));
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("trace", "Should pass"));
             logger.log(LogInfo::new("debug", "Should pass"));
@@ -1579,7 +1619,8 @@ mod tests {
             let _handle = logger
                 .transport(transport.clone())
                 .with_level("error")
-                .add();
+                .add()
+                .unwrap();
 
             logger.log(LogInfo::new("info", "Filtered by transport"));
             logger.log(LogInfo::new("error", "Passes transport filter"));
@@ -1596,7 +1637,7 @@ mod tests {
     fn test_log_after_close_is_discarded_not_buffered() {
         finishes(|| {
             let logger = Logger::new(None);
-            logger.add_transport(TestTransport::new());
+            logger.add_transport(TestTransport::new()).unwrap();
             logger.close();
 
             logger.log(LogInfo::new("info", "after close"));
@@ -1621,8 +1662,9 @@ mod tests {
             logger
                 .transport(restricted.clone())
                 .with_level("error")
-                .add();
-            logger.add_transport(open.clone());
+                .add()
+                .unwrap();
+            logger.add_transport(open.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "hello"));
             logger.flush().unwrap();
@@ -1641,7 +1683,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("error")));
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("warn", "Should be filtered"));
             logger.flush().unwrap();
@@ -1659,7 +1701,7 @@ mod tests {
     fn test_configure_clears_transports() {
         finishes(|| {
             let logger = Logger::new(None);
-            logger.add_transport(TestTransport::new());
+            logger.add_transport(TestTransport::new()).unwrap();
 
             let state = logger.core.routing();
             assert_eq!(state.routes.len(), 1);
@@ -1678,7 +1720,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("info")));
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "before configure"));
             logger.flush().unwrap();
@@ -1713,7 +1755,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(None);
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "Test"));
             assert!(logger.flush().is_ok());
@@ -1726,7 +1768,7 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(None);
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "Test"));
             logger.close();
@@ -1759,7 +1801,7 @@ mod tests {
             assert_eq!(logger.core.hold.len(), 1);
 
             let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
+            logger.add_transport(transport.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "Direct"));
             logger.flush().unwrap();
@@ -1776,7 +1818,9 @@ mod tests {
         finishes(|| {
             let logger = Logger::new(None);
             let transport = TestTransport::new();
-            logger.add_transport(crate::LoggerTransport::queryable(transport));
+            logger
+                .add_transport(crate::LoggerTransport::queryable(transport))
+                .unwrap();
 
             logger.log(LogInfo::new("info", "Test message"));
             logger.flush().unwrap();
@@ -1804,8 +1848,8 @@ mod tests {
             let transport1 = TestTransport::new();
             let transport2 = TestTransport::new();
 
-            let handle1 = logger.add_transport(transport1.clone());
-            let handle2 = logger.add_transport(transport2.clone());
+            let handle1 = logger.add_transport(transport1.clone()).unwrap();
+            let handle2 = logger.add_transport(transport2.clone()).unwrap();
 
             logger.log(LogInfo::new("info", "Test"));
             logger.flush().unwrap();
@@ -1862,7 +1906,7 @@ mod tests {
             let logger = Logger::new(None);
             let transport = TestTransport::new();
 
-            let handle = logger.add_transport(transport.clone());
+            let handle = logger.add_transport(transport.clone()).unwrap();
 
             {
                 let state = logger.core.routing();
@@ -1884,7 +1928,7 @@ mod tests {
             let transport = TestTransport::new();
 
             let configured = LoggerTransport::new(transport.clone()).with_level("error".to_owned());
-            let handle = logger.add_transport(configured);
+            let handle = logger.add_transport(configured).unwrap();
 
             logger.log(LogInfo::new("info", "Should be filtered"));
             logger.log(LogInfo::new("error", "Should pass"));
@@ -1917,8 +1961,12 @@ mod tests {
             let logger = Logger::new(None);
             let t1 = TestTransport::new();
             let t2 = TestTransport::new();
-            logger.add_transport(crate::LoggerTransport::queryable(t1.clone()));
-            logger.add_transport(crate::LoggerTransport::queryable(t2.clone()));
+            logger
+                .add_transport(crate::LoggerTransport::queryable(t1.clone()))
+                .unwrap();
+            logger
+                .add_transport(crate::LoggerTransport::queryable(t2.clone()))
+                .unwrap();
 
             logger.log(LogInfo::new("info", "first"));
             logger.log(LogInfo::new("info", "second"));
@@ -1937,7 +1985,7 @@ mod tests {
     fn test_transport_stats_counts_dispatched() {
         finishes(|| {
             let logger = Logger::new(None);
-            let handle = logger.add_transport(TestTransport::new());
+            let handle = logger.add_transport(TestTransport::new()).unwrap();
 
             for i in 0..5 {
                 logger.log(LogInfo::new("info", format!("msg {}", i)));
@@ -2311,7 +2359,7 @@ mod tests {
             .with_queue_capacity(1)
             .with_overflow_policy(OverflowPolicy::Block);
             let logger = Logger::new(None);
-            let handle = logger.add_transport(lt);
+            let handle = logger.add_transport(lt).unwrap();
             // Drops before `logger`, so a failed assertion opens the gate and the
             // close on unwinding finishes.
             let permit_tx = permit_tx;

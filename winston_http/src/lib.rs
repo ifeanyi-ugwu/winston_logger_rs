@@ -27,7 +27,7 @@
 //!
 //! ```ignore
 //! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-//! logger.add_transport(HttpTransport::builder().url("https://...").build()?);
+//! logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
 //! ```
 //!
 //! A current-thread runtime runs a request only while its thread is driving the
@@ -582,7 +582,7 @@ pub type TokioSpawner =
 ///
 /// ```ignore
 /// let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-/// logger.add_transport(HttpTransport::builder().url("https://...").build()?);
+/// logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.

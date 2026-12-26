@@ -85,7 +85,9 @@ pub use global::{
 };
 /// Formats, from the `logform` crate.
 pub use logform as format;
-pub use logger::{FlushError, Logger, TransportBuilder, TransportHandle, TransportQueryResult};
+pub use logger::{
+    AddTransportError, FlushError, Logger, TransportBuilder, TransportHandle, TransportQueryResult,
+};
 pub use logger_builder::LoggerBuilder;
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::{IntoLoggerTransport, LoggerTransport};

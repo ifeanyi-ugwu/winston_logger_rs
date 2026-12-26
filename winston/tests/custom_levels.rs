@@ -170,8 +170,8 @@ fn an_unknown_level_is_reported_once_for_each_change() {
     let stderr = stderr_of("an_unknown_level_is_reported_once_for_each_change", || {
         let logger = Logger::builder().level("nope").build();
         let transport = LoggerTransport::new(MockTransport::new()).with_level("eror");
-        let handle = logger.add_transport(transport);
-        logger.add_transport(MockTransport::new());
+        let handle = logger.add_transport(transport).unwrap();
+        logger.add_transport(MockTransport::new()).unwrap();
         logger.remove_transport(handle);
     });
     assert_eq!(
@@ -192,7 +192,7 @@ fn an_unknown_level_is_reported_once_for_each_change() {
 fn an_unset_level_is_not_reported() {
     let stderr = stderr_of("an_unset_level_is_not_reported", || {
         let logger = Logger::builder().levels(custom()).build();
-        logger.add_transport(MockTransport::new());
+        logger.add_transport(MockTransport::new()).unwrap();
         logger.configure(LoggerOptions::new().levels(custom()));
     });
     assert!(!stderr.contains("level table"), "{stderr}");
@@ -246,7 +246,7 @@ fn an_unknown_entry_level_is_reported_once_however_it_is_logged() {
             logger.log_lazy("trace", || unreachable!("the level is off"));
         }
         let child = logger.child(Default::default());
-        logger.add_transport(MockTransport::new());
+        logger.add_transport(MockTransport::new()).unwrap();
         child.log(LogInfo::new("info", "from a child"));
         std::thread::scope(|scope| {
             for _ in 0..16 {
@@ -335,7 +335,7 @@ fn delivery_reports_an_unknown_level_that_skipped_the_pre_filter() {
         let held = Logger::new(None);
         held.log(LogInfo::new("info", "held"));
         held.configure(LoggerOptions::new().levels(custom()));
-        held.add_transport(MockTransport::new());
+        held.add_transport(MockTransport::new()).unwrap();
     });
     assert_eq!(reports_of(&stderr, "info"), 2, "{stderr}");
 }
