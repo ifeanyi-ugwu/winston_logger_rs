@@ -319,3 +319,17 @@ fn a_changed_queue_capacity_on_a_carried_transport_is_reported() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_carried_transport_takes_the_format_of_the_listed_clone() {
+    let written = Rendered::default();
+    let live = LoggerTransport::new(written.clone());
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    let listed = live.with_format(logform::printf(|info| format!("listed {}", info.message)));
+    logger.configure(LoggerOptions::new().transport(listed));
+    logger.log(entry("info"));
+    logger.flush().unwrap();
+
+    assert_eq!(*written.0.lock().unwrap(), ["listed message"]);
+}
