@@ -69,6 +69,11 @@ impl DirectLayer {
     /// [`transport`](DirectLayerBuilder::transport).
     pub const QUEUE_CAPACITY: usize = 1024;
 
+    /// Starts a layer with no format and no sinks, at [`LevelFilter::TRACE`].
+    ///
+    /// `spawn_fn` runs the worker of each [`transport`](DirectLayerBuilder::transport),
+    /// and is called as the transport is added.
+    /// [`default_spawner`](winston::default_spawner) gives each one an OS thread.
     pub fn builder(spawn_fn: SpawnFn) -> DirectLayerBuilder {
         DirectLayerBuilder {
             spawn_fn,
@@ -165,6 +170,8 @@ impl DirectLayer {
     }
 }
 
+/// Builder for [`DirectLayer`], from [`DirectLayer::builder`]. One format serves
+/// every sink.
 pub struct DirectLayerBuilder {
     spawn_fn: SpawnFn,
     format: Option<Arc<FormatPipeline>>,
@@ -224,6 +231,7 @@ impl DirectLayerBuilder {
         self
     }
 
+    /// Finishes the layer. Without a sink or a transport it logs nothing.
     pub fn build(self) -> DirectLayer {
         DirectLayer {
             has_sinks: !self.sinks.is_empty(),
@@ -295,11 +303,18 @@ pub struct SpanEvents {
 }
 
 impl SpanEvents {
+    /// Emits an entry when a span is created, not each time it is entered. Of the
+    /// span's own fields it has those set at creation, not those recorded later. It
+    /// has the span's level. Off by default.
     pub fn on_new(mut self) -> Self {
         self.new = true;
         self
     }
 
+    /// Emits an entry when a span closes, not each time it is exited: its last handle
+    /// is dropped and its child spans have closed. It has the fields recorded during
+    /// the span's life, the [`duration_ms`](SpanEvents) and the span's level. Off by
+    /// default.
     pub fn on_close(mut self) -> Self {
         self.close = true;
         self
@@ -336,6 +351,11 @@ pub struct WinstonLayer {
 }
 
 impl WinstonLayer {
+    /// Wraps `logger`, with span entries off. The layer gives no access to the logger
+    /// afterwards, so pass an `Arc` and keep a clone to flush or close it.
+    ///
+    /// The five `tracing` levels log as `error`, `warn`, `info`, `debug` and `trace`.
+    /// A custom level table that lacks one of these names never logs that level.
     pub fn new(logger: impl Into<Arc<Logger>>) -> Self {
         Self {
             logger: logger.into(),
@@ -416,6 +436,8 @@ impl WinstonLayer {
 /// logger.flush().unwrap();
 /// ```
 pub trait LoggerTracingExt {
+    /// The same as [`WinstonLayer::new`]. It consumes `self`, so clone an `Arc` first
+    /// to keep the logger.
     fn layer(self) -> WinstonLayer;
 }
 
@@ -467,6 +489,8 @@ where
     }
 }
 
+/// Brings [`LoggerTracingExt`] into scope. `with` and `init` on a subscriber also
+/// need `tracing_subscriber::prelude`.
 pub mod prelude {
     pub use super::LoggerTracingExt;
 }
