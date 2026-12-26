@@ -11,8 +11,8 @@
 //! entry.
 //!
 //! Give each logger its own filename, and each process too if `max_files` is set or
-//! files are shipped. [`DailyRotateFile`] says why: files can be deleted while in
-//! use.
+//! files are shipped. Otherwise a file can be deleted while it is being written to,
+//! see [`DailyRotateFile`].
 //!
 //! The transport cannot be queried. To read entries back through a logger, use
 //! [`winston_file::FileTransport`].

@@ -105,8 +105,9 @@ impl DailyRotateFile {
     /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) if the filename does not end
     /// in a UTF-8 file name or the
     /// [date pattern](DailyRotateFileOptions::date_pattern) cannot be used. Otherwise
-    /// the I/O error from creating the directory, listing it or creating the file. A
-    /// failed cleanup or retention is reported on stderr and does not fail the call.
+    /// the I/O error from resolving a relative path, creating the directory, listing it
+    /// or creating the file. A failed cleanup or retention is reported on stderr and
+    /// does not fail the call.
     pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
         let now = Utc::now();
         let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
@@ -346,9 +347,8 @@ impl DailyRotateRotationHandle {
 /// Sets the options of a [`DailyRotateFile`]. Only the filename is required.
 ///
 /// By default the date pattern is `%Y-%m-%d`, dates are local, the directory is the
-/// working directory, and nothing is compressed. There is no size limit and no
-/// `max_files`, so retention deletes no file with entries. Nothing is checked or
-/// created before [`build`](Self::build).
+/// working directory, and nothing is compressed. Files have no size limit and old
+/// ones are kept. Nothing is checked or created before [`build`](Self::build).
 pub struct DailyRotateFileBuilder {
     filename: Option<PathBuf>,
     date_pattern: String,
@@ -398,9 +398,9 @@ impl DailyRotateFileBuilder {
         self
     }
 
-    /// The number of files to keep, counting the current one. By default retention
-    /// never runs. This counts files, not days: with [`max_size`](Self::max_size), one
-    /// day can use several.
+    /// The number of files to keep, counting the current one. By default all are kept.
+    /// This counts files, not days: with [`max_size`](Self::max_size), one day can use
+    /// several.
     ///
     /// It is applied when the transport is built and at each rotation, also to files
     /// left by earlier runs. `0` behaves as `1`, since the current file is always kept.
@@ -432,8 +432,8 @@ impl DailyRotateFileBuilder {
     }
 
     /// Whether to gzip a file to `<name>.gz` and delete the original as part of the
-    /// rotation. Off by default. Compression runs on the transport's worker, so entries
-    /// logged meanwhile wait for it.
+    /// rotation. Off by default. Compression runs inside the write that rotates, and
+    /// nothing is written to the new file until it is done.
     ///
     /// A file left by an earlier run is not compressed at startup, but at the first
     /// rotation after its date has passed. Empty files are not compressed. A failure is
@@ -444,7 +444,7 @@ impl DailyRotateFileBuilder {
         self
     }
 
-    /// Whether dates are taken in UTC in place of local time, which is the default.
+    /// Whether dates are taken in UTC. The default is `false`, for local time.
     /// This decides both the date in the name and when it changes, at UTC or local
     /// midnight for a daily pattern. It is needed for `%Z` in the date pattern. It does
     /// not affect timestamps inside entries, which come from the format.
