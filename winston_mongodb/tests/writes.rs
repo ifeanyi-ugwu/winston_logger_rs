@@ -10,12 +10,18 @@ use std::time::Duration;
 use support::{FakeMongo, Fault};
 use winston_mongodb::{
     mongodb::bson::doc, mongodb::bson::Document, mongodb::Client, MongoDBTransport,
-    MongoDBTransportBuilder,
+    MongoDBTransportBuilder, RejectedEntries,
 };
-use winston_transport::{FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Transport};
+use winston_transport::{
+    FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Retry, Transport, TransportError,
+};
 
 fn entry(message: &str) -> FormattedEntry {
     FormattedEntry::new(LogInfo::new("info", message), None)
+}
+
+fn entries(messages: &[&str]) -> Vec<FormattedEntry> {
+    messages.iter().map(|m| entry(m)).collect()
 }
 
 fn builder(server: &FakeMongo) -> MongoDBTransportBuilder {
@@ -24,6 +30,46 @@ fn builder(server: &FakeMongo) -> MongoDBTransportBuilder {
 
 fn transport(server: &FakeMongo) -> MongoDBTransport {
     builder(server).build()
+}
+
+fn retried(server: &FakeMongo) -> Retry<MongoDBTransport> {
+    Retry::new(transport(server), Duration::from_secs(5)).initial_delay(Duration::from_millis(1))
+}
+
+fn assert_rejected(err: &TransportError, index: usize) {
+    assert!(err.is_permanent(), "{err}");
+    let rejected = &err.downcast_ref::<RejectedEntries>().unwrap().rejected;
+    let indexes: Vec<_> = rejected.iter().map(|entry| entry.index).collect();
+    assert_eq!(indexes, [index], "{err}");
+}
+
+#[tokio::test]
+async fn an_entry_bson_cannot_hold_does_not_take_its_batch_with_it() {
+    let server = FakeMongo::start();
+    let mut bad = entry("bad");
+    bad.info.meta.insert("nul\0key", json!(1));
+
+    let err = retried(&server)
+        .log_batch(vec![entry("a"), bad, entry("b")])
+        .await
+        .unwrap_err();
+
+    assert_rejected(&err, 1);
+    assert_eq!(server.state().messages(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn an_entry_the_server_rejects_does_not_take_its_batch_with_it() {
+    let server = FakeMongo::start();
+    server.state().reject.insert("bad".into(), 121);
+
+    let err = retried(&server)
+        .log_batch(entries(&["a", "bad", "b"]))
+        .await
+        .unwrap_err();
+
+    assert_rejected(&err, 1);
+    assert_eq!(server.state().messages(), ["a", "b"]);
 }
 
 #[tokio::test]
@@ -103,6 +149,79 @@ async fn a_transport_and_its_handles_share_one_connection() {
     assert_eq!(connections.len(), 1, "{connections:?}");
 }
 
+#[tokio::test]
+async fn an_entry_refused_by_the_applications_unique_index_is_not_taken_for_stored() {
+    let server = FakeMongo::start();
+    let text = "E11000 duplicate key error collection: db.logs index: request_1 dup key: { }";
+    let duplicate = (11000, text.into());
+    server.state().reject_once.insert("b".into(), duplicate);
+
+    let err = transport(&server)
+        .log_batch(entries(&["a", "b"]))
+        .await
+        .unwrap_err();
+
+    assert_rejected(&err, 1);
+}
+
+#[tokio::test]
+async fn only_a_refusal_that_a_repeat_would_meet_again_is_permanent() {
+    let unauthorized = 13;
+    let not_primary = 10107;
+    let unknown = 123_456;
+    for (code, permanent) in [(unauthorized, true), (not_primary, false), (unknown, false)] {
+        let server = FakeMongo::start();
+        server.state().faults.push_back(Fault::Command(code));
+        let err = transport(&server).log(entry("a")).await.unwrap_err();
+        assert_eq!(err.is_permanent(), permanent, "{err}");
+    }
+}
+
+#[tokio::test]
+async fn an_ingest_with_an_unstorable_entry_sends_nothing() {
+    let server = FakeMongo::start();
+    let transport = transport(&server);
+    let bad = LogInfo::new("info", "bad").with_meta("nul\0key", 1);
+    let batch = vec![LogInfo::new("info", "a"), bad];
+
+    for ingest in [
+        transport.ingest_handle(),
+        transport.idempotent_ingest_handle(),
+    ] {
+        let err = ingest.ingest(batch.clone()).await.unwrap_err();
+        assert_rejected(&err, 1);
+    }
+    assert!(server.state().docs.is_empty());
+}
+
+#[tokio::test]
+async fn an_idempotent_ingest_can_be_repeated_on_any_collection() {
+    for clustered in [false, true] {
+        let server = FakeMongo::start();
+        server.state().clustered = clustered;
+        let ingest = transport(&server).idempotent_ingest_handle();
+        let batch = vec![LogInfo::new("info", "a")];
+
+        ingest.ingest(batch.clone()).await.unwrap();
+        ingest.ingest(batch).await.unwrap();
+
+        assert_eq!(server.state().messages(), ["a"]);
+    }
+}
+
+#[tokio::test]
+async fn an_idempotent_ingest_cut_off_part_way_can_be_repeated() {
+    let server = FakeMongo::start();
+    server.state().faults.push_back(Fault::StoreThenHangUp(1));
+    let ingest = transport(&server).idempotent_ingest_handle();
+    let batch = vec![LogInfo::new("info", "a"), LogInfo::new("info", "b")];
+
+    ingest.ingest(batch.clone()).await.unwrap_err();
+    ingest.ingest(batch).await.unwrap();
+
+    assert_eq!(server.state().messages(), ["a", "b"]);
+}
+
 fn index_keys() -> [Document; 2] {
     [doc! { "timestamp": 1 }, doc! { "level": 1, "timestamp": 1 }]
 }
@@ -128,7 +247,7 @@ async fn ensuring_indexes_reports_a_refusal_and_attempts_them_all() {
 
     let err = transport(&server).ensure_indexes().await.unwrap_err();
 
-    assert!(err.to_string().contains("not authorized"), "{err}");
+    assert!(err.is_permanent(), "{err}");
     assert_eq!(server.state().index_requests, index_keys());
 }
 

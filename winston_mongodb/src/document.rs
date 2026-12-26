@@ -11,15 +11,79 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use logform::LogInfo;
-use mongodb::bson::{self, Bson, Document, RawDocument};
+use mongodb::bson::{self, Bson, Document, RawDocument, RawDocumentBuf};
 use serde_json::Value;
 use winston_transport::{TransportError, TransportResult};
 
-pub(crate) struct Fields {
-    pub timestamp: DateTime<Utc>,
-    pub level: String,
-    pub message: String,
-    pub meta: HashMap<String, Value>,
+/// The largest document the server accepts.
+const MAX_SIZE: usize = 16 * 1024 * 1024;
+
+/// The deepest nesting MongoDB documents as supported. The server refuses a
+/// whole message over one document that is too deep.
+const MAX_DEPTH: usize = 100;
+
+/// Why an entry has no document.
+#[derive(Debug)]
+pub(crate) struct Unstorable(pub String);
+
+struct Fields {
+    timestamp: DateTime<Utc>,
+    level: String,
+    message: String,
+    meta: HashMap<String, Value>,
+}
+
+/// The document for `info` under `id`, dated `now` if the entry has no time of
+/// its own.
+pub(crate) fn to_document(
+    id: Bson,
+    info: LogInfo,
+    now: DateTime<Utc>,
+) -> Result<RawDocumentBuf, Unstorable> {
+    let fields = to_fields(info, now);
+    let mut doc = Document::new();
+    doc.insert("_id", id);
+    doc.insert("timestamp", bson::DateTime::from_chrono(fields.timestamp));
+    doc.insert("level", fields.level);
+    doc.insert("message", fields.message);
+    for (key, value) in fields.meta {
+        doc.insert(key, to_bson(value, 1)?);
+    }
+    let raw = RawDocumentBuf::from_document(&doc).map_err(|e| Unstorable(e.to_string()))?;
+    let size = raw.as_bytes().len();
+    if size > MAX_SIZE {
+        return Err(Unstorable(format!(
+            "a document of {size} bytes exceeds {MAX_SIZE}"
+        )));
+    }
+    Ok(raw)
+}
+
+fn to_bson(value: Value, depth: usize) -> Result<Bson, Unstorable> {
+    if depth > MAX_DEPTH {
+        return Err(Unstorable(format!("nested deeper than {MAX_DEPTH} levels")));
+    }
+    Ok(match value {
+        Value::Null => Bson::Null,
+        Value::Bool(b) => Bson::Boolean(b),
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(int), ..) => Bson::Int64(int),
+            (_, Some(wide), _) => return Err(Unstorable(format!("{wide} exceeds an i64"))),
+            (.., float) => Bson::Double(float.unwrap_or(f64::NAN)),
+        },
+        Value::String(s) => Bson::String(s),
+        Value::Array(items) => Bson::Array(
+            items
+                .into_iter()
+                .map(|item| to_bson(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(map) => Bson::Document(
+            map.into_iter()
+                .map(|(key, value)| Ok((key, to_bson(value, depth + 1)?)))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
 }
 
 fn rfc3339(value: &str) -> Option<DateTime<Utc>> {
@@ -30,7 +94,7 @@ fn rfc3339(value: &str) -> Option<DateTime<Utc>> {
 
 /// The entry's own RFC 3339 `timestamp` becomes the document's date. Any other
 /// `timestamp` is kept as `original_timestamp` and the date is `now`.
-pub(crate) fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
+fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
     let mut meta: HashMap<String, Value> = info
         .meta
         .into_iter()
@@ -115,7 +179,6 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use mongodb::bson::RawDocumentBuf;
     use serde_json::json;
 
     fn now() -> DateTime<Utc> {
@@ -167,6 +230,23 @@ mod tests {
         assert_eq!(fields.meta.get("meta_message"), Some(&json!("inner")));
         assert_eq!(fields.meta.get("meta__id"), Some(&json!("abc")));
         assert!(!fields.meta.contains_key("_id"));
+    }
+
+    fn stored(info: LogInfo) -> Result<RawDocumentBuf, Unstorable> {
+        to_document(Bson::Int32(1), info, now())
+    }
+
+    #[test]
+    fn an_entry_the_server_would_refuse_a_batch_over_has_no_document() {
+        let nested = |levels| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+        let long = |bytes| json!("x".repeat(bytes));
+
+        for fits in [nested(MAX_DEPTH - 1), long(MAX_SIZE - 1000)] {
+            assert!(stored(entry(&[("n", fits)])).is_ok());
+        }
+        for refused in [nested(MAX_DEPTH), long(MAX_SIZE)] {
+            assert!(stored(entry(&[("n", refused)])).is_err());
+        }
     }
 
     #[test]

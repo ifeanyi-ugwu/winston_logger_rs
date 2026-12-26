@@ -15,74 +15,27 @@
 mod backend;
 mod connection;
 mod document;
+mod insert;
 
 use crate::connection::{Connection, Source};
+use crate::insert::{driver_error, Batch};
 pub use backend::MongoBackend;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::StreamExt;
+pub use insert::{RejectedEntries, RejectedEntry};
 use logform::{FormattedEntry, LogInfo};
 pub use mongodb;
 use mongodb::{
-    bson::doc,
-    bson::Bson,
-    bson::Document,
-    bson::RawDocumentBuf,
-    bson::{self},
-    options::FindOptions,
-    Client, Collection,
+    bson::doc, bson::oid::ObjectId, bson::Bson, bson::Document, bson::RawDocumentBuf,
+    options::FindOptions, Client, Collection,
 };
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration,
-};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration};
 use tokio::{runtime::Handle, sync::OnceCell};
 use winston_transport::{
     content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
     DynQuerySource, EntryView, Ingestible, LogQuery, Medium, Order, QuerySource, Queryable,
     Transport, TransportError, TransportResult,
 };
-
-#[derive(Debug, Serialize, Deserialize)]
-struct LogDocument {
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    timestamp: DateTime<Utc>,
-    level: String,
-    message: String,
-    #[serde(flatten)]
-    meta: HashMap<String, serde_json::Value>,
-}
-
-impl LogDocument {
-    fn from_entry(info: LogInfo) -> Self {
-        let document::Fields {
-            timestamp,
-            level,
-            message,
-            meta,
-        } = document::to_fields(info, Utc::now());
-        Self {
-            timestamp,
-            level,
-            message,
-            meta,
-        }
-    }
-}
-
-/// Like [`LogDocument`] but with an explicit string `_id` — used by the
-/// idempotent ingest path, where `_id` is the entry's `content_id`. Inserting
-/// the same logical entry twice then collides on `_id` and is a no-op.
-#[derive(Debug, Serialize)]
-struct LogDocumentWithId {
-    #[serde(rename = "_id")]
-    id: String,
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    timestamp: DateTime<Utc>,
-    level: String,
-    message: String,
-    #[serde(flatten)]
-    meta: HashMap<String, serde_json::Value>,
-}
 
 /// Where to store entries. Its `Debug` output leaves the connection string out,
 /// since that can hold a password.
@@ -113,6 +66,11 @@ impl fmt::Debug for MongoDBOptions {
 /// Entries that queue up during a write go out as one `insert_many`. A write
 /// that gets no answer within the
 /// [write timeout](MongoDBTransportBuilder::write_timeout) fails.
+///
+/// # Errors
+///
+/// An entry MongoDB cannot store does not fail the others in its batch. They are
+/// stored, and the write returns a permanent [`RejectedEntries`].
 ///
 /// # Indexes
 ///
@@ -263,20 +221,14 @@ impl Transport for MongoDBTransport {
         if entries.is_empty() {
             return Ok(());
         }
-        let docs: Vec<LogDocument> = entries
-            .into_iter()
-            .map(|entry| LogDocument::from_entry(entry.info))
-            .collect();
+        let batch = Batch::new(
+            entries
+                .into_iter()
+                .map(|e| document::to_document(ObjectId::new().into(), e.info, Utc::now())),
+        );
         let connection = Arc::clone(&self.connection);
         connection
-            .run_write(async {
-                let collection = connection.collection().await?;
-                collection
-                    .insert_many(docs)
-                    .await
-                    .map_err(TransportError::other)?;
-                Ok(())
-            })
+            .run_write(async { batch.insert(&connection.collection().await?).await })
             .await?;
 
         if std::mem::take(&mut self.create_indexes) {
@@ -304,9 +256,11 @@ impl Ingestible for MongoDBTransport {
 
 /// Stores batches produced elsewhere, one `insert_many` per batch.
 ///
-/// When `idempotent`, documents are keyed on `content_id` as `_id` and
-/// duplicate-key errors on re-insert are swallowed (the doc is already
-/// there). Otherwise it's a plain `insert_many` with auto-generated `_id`s.
+/// A batch holding an entry that has no BSON form is refused whole with a
+/// permanent [`RejectedEntries`], before anything is sent. Any other error can
+/// leave part of the batch stored. Repeating it is safe through the
+/// [idempotent](MongoDBTransport::idempotent_ingest_handle) handle; the plain
+/// one stores that part again.
 pub struct MongoDBIngestHandle {
     connection: Arc<Connection>,
     idempotent: bool,
@@ -321,81 +275,19 @@ impl DynIngestHandle for MongoDBIngestHandle {
             if logs.is_empty() {
                 return Ok(());
             }
+            let batch = Batch::new(logs.into_iter().map(|info| {
+                let id = if self.idempotent {
+                    Bson::String(content_id(&info))
+                } else {
+                    Bson::ObjectId(ObjectId::new())
+                };
+                document::to_document(id, info, Utc::now())
+            }))
+            .check()?;
             self.connection
-                .run_write(async {
-                    if self.idempotent {
-                        let collection: Collection<LogDocumentWithId> =
-                            self.connection.collection().await?;
-                        let docs: Vec<LogDocumentWithId> = logs
-                            .into_iter()
-                            .map(|info| {
-                                let id = content_id(&info);
-                                let LogDocument {
-                                    timestamp,
-                                    level,
-                                    message,
-                                    meta,
-                                } = LogDocument::from_entry(info);
-                                LogDocumentWithId {
-                                    id,
-                                    timestamp,
-                                    level,
-                                    message,
-                                    meta,
-                                }
-                            })
-                            .collect();
-                        match collection
-                            .insert_many(docs)
-                            .with_options(
-                                mongodb::options::InsertManyOptions::builder()
-                                    .ordered(false)
-                                    .build(),
-                            )
-                            .await
-                        {
-                            Ok(_) => Ok(()),
-                            // With `ordered: false`, a batch that's entirely (or
-                            // partly) already-present comes back as a write error
-                            // whose entries are all duplicate-key (code 11000); the
-                            // new docs still got inserted. Treat that as success —
-                            // that's the whole point of idempotent ingest. Any
-                            // other write error (or a write-concern error) is real.
-                            Err(e) if is_all_duplicate_key(&e) => Ok(()),
-                            Err(e) => Err(TransportError::other(e)),
-                        }
-                    } else {
-                        let collection: Collection<LogDocument> =
-                            self.connection.collection().await?;
-                        let docs: Vec<LogDocument> =
-                            logs.into_iter().map(LogDocument::from_entry).collect();
-                        collection
-                            .insert_many(docs)
-                            .await
-                            .map_err(TransportError::other)?;
-                        Ok(())
-                    }
-                })
+                .run_write(async { batch.insert(&self.connection.collection().await?).await })
                 .await
         })
-    }
-}
-
-/// `true` iff `e` is an `insert_many` failure whose every write error is a
-/// duplicate-key error (MongoDB code 11000) and there's no write-concern
-/// error — i.e. nothing went wrong except "some of these were already there."
-fn is_all_duplicate_key(e: &mongodb::error::Error) -> bool {
-    use mongodb::error::ErrorKind;
-    match *e.kind {
-        ErrorKind::InsertMany(ref ime) => {
-            ime.write_concern_error.is_none()
-                && ime
-                    .write_errors
-                    .as_ref()
-                    .map(|errs| !errs.is_empty() && errs.iter().all(|w| w.code == 11000))
-                    .unwrap_or(false)
-        }
-        _ => false,
     }
 }
 
@@ -499,7 +391,7 @@ impl MongoDBConsumeToken {
                 let collection = self.connection.collection::<Document>().await?;
                 let filter = doc! { "_id": { "$in": ids } };
                 let result = collection.delete_many(filter).await;
-                Ok(result.map_err(TransportError::other)?.deleted_count)
+                Ok(result.map_err(driver_error)?.deleted_count)
             })
             .await
     }
@@ -535,7 +427,7 @@ impl Selection {
             .find(filter)
             .with_options(find)
             .await
-            .map_err(TransportError::other)?;
+            .map_err(driver_error)?;
 
         Ok(Self {
             cursor,
@@ -552,7 +444,7 @@ impl Selection {
             let Some(raw) = self.cursor.next().await else {
                 break;
             };
-            let raw = raw.map_err(TransportError::other)?;
+            let raw = raw.map_err(driver_error)?;
             let mut entry = document::to_entry(&raw, !self.fields.is_empty())?;
             // `_id` is MongoDB's, not part of the entry. `fields` can ask for it.
             let id_in_meta = entry.meta.remove("_id");

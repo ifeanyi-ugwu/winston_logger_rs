@@ -1,3 +1,4 @@
+use crate::insert::driver_error;
 use mongodb::{
     bson::doc, bson::Document, options::ClientOptions, options::IndexOptions, Client, Collection,
     IndexModel,
@@ -42,13 +43,11 @@ impl Connection {
             Source::Uri { uri, opened } => {
                 opened
                     .get_or_try_init(|| async {
-                        let mut options = ClientOptions::parse(uri)
-                            .await
-                            .map_err(TransportError::other)?;
+                        let mut options = ClientOptions::parse(uri).await.map_err(driver_error)?;
                         options
                             .server_selection_timeout
                             .get_or_insert(SERVER_SELECTION_TIMEOUT);
-                        Client::with_options(options).map_err(TransportError::other)
+                        Client::with_options(options).map_err(driver_error)
                     })
                     .await?
             }
@@ -106,7 +105,7 @@ impl Connection {
             let mut result = Ok(());
             for index in self.indexes() {
                 let created = collection.create_index(index).await;
-                result = result.and(created.map(drop).map_err(TransportError::other));
+                result = result.and(created.map(drop).map_err(driver_error));
             }
             result
         })
