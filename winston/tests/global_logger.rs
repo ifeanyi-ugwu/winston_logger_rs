@@ -148,9 +148,9 @@ fn test_global_query() {
         );
     } else {
         // Reconfigure to ensure timestamp format is present
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new().format(logform::timestamp().into_pipeline()),
-        ));
+        );
     }
 
     let transport = MockTransport::new();
@@ -180,11 +180,9 @@ fn test_global_configure() {
 
      let transport = MockTransport::new();
 
-    winston::configure(Some(
-        winston::LoggerOptions::new()
+    winston::configure(winston::LoggerOptions::new()
             .level("error")
-            .add_transport(transport.clone()),
-    ));
+            .add_transport(transport.clone()));
 
     winston::log(LogInfo::new("info", "Filtered"));
     winston::log(LogInfo::new("error", "Passes"));

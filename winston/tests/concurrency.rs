@@ -104,7 +104,7 @@ fn test_concurrent_configure() {
 
             thread::spawn(move || {
                 // Reconfigure
-                logger.configure(Some(winston::LoggerOptions::new().level("debug")));
+                logger.configure(winston::LoggerOptions::new().level("debug"));
 
                 // Log message
                 logger.log(LogInfo::new("debug", format!("Thread {}", thread_id)));

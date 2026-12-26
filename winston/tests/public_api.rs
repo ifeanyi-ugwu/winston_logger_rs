@@ -134,11 +134,11 @@ fn test_configure_updates_logger() {
     wait_for_logs(&logger);
 
     // Reconfigure
-    logger.configure(Some(
+    logger.configure(
         LoggerOptions::new()
             .level("debug")
             .transport(transport.clone()),
-    ));
+    );
 
     log!(logger, warn, "Should pass now");
     wait_for_logs(&logger);

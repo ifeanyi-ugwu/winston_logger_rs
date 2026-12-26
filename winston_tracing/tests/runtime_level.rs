@@ -25,12 +25,7 @@ fn a_level_raised_at_runtime_reaches_a_callsite_already_seen() {
 
     for round in 0..2 {
         tracing::debug!(round, "detail");
-        logger.configure(Some(LoggerOptions {
-            level: Some("debug".to_string()),
-            transports: None,
-            levels: None,
-            format: None,
-        }));
+        logger.configure(LoggerOptions::new().level("debug"));
     }
     logger.flush().unwrap();
 

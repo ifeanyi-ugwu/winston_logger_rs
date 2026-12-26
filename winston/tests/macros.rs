@@ -184,9 +184,9 @@ fn test_log_macro_with_global_and_metadata() {
         );
     } else {
         // Reconfigure to ensure passthrough format is present
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
-        ));
+        );
     }
     winston::add_transport(transport.clone());
 
@@ -214,9 +214,9 @@ fn test_log_macro_with_global_and_meta_macro() {
         );
     } else {
         // Reconfigure to ensure passthrough format is present
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
-        ));
+        );
     }
     winston::add_transport(transport.clone());
 

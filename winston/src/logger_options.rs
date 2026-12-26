@@ -3,19 +3,25 @@ use crate::{
     logger_levels::LoggerLevels,
     logger_transport::{IntoLoggerTransport, LoggerTransport},
 };
-use logform::{json, FormatPipeline, IntoFormatPipeline};
+use logform::{FormatPipeline, IntoFormatPipeline};
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Clone)]
+/// Settings for a new logger, or changes to a running one.
+///
+/// Every setting starts unset. A new logger gives an unset level `info`, an
+/// unset format JSON, unset levels the standard table, and no transports.
+/// [`Logger::configure`](crate::Logger::configure) leaves whatever is unset as it
+/// is.
+#[derive(Default)]
 pub struct LoggerOptions {
-    pub levels: Option<LoggerLevels>,
-    pub format: Option<Arc<FormatPipeline>>,
-    pub level: Option<String>,
-    pub transports: Option<Vec<(TransportHandle, LoggerTransport)>>,
+    pub(crate) levels: Option<LoggerLevels>,
+    pub(crate) format: Option<Arc<FormatPipeline>>,
+    pub(crate) level: Option<String>,
+    pub(crate) transports: Option<Vec<(TransportHandle, LoggerTransport)>>,
 }
 
 impl LoggerOptions {
-    /// Creates a new `LoggerOptions` instance with default settings.
+    /// Options with every setting unset.
     pub fn new() -> Self {
         Self::default()
     }
@@ -43,11 +49,12 @@ impl LoggerOptions {
         self
     }
 
-    /// Adds a single transport to the existing list of transports.
+    /// Append a transport to the list in these options.
     ///
-    /// This method is **additive** — it appends the provided transport to any
-    /// previously added transports. Each transport is automatically wrapped in
-    /// an [`Arc`] and assigned a unique [`TransportHandle`].
+    /// Given to [`Logger::configure`](crate::Logger::configure), the list
+    /// replaces the logger's transports. To add one to a running logger, use
+    /// [`Logger::add_transport`](crate::Logger::add_transport). Each transport is
+    /// assigned a unique [`TransportHandle`].
     ///
     /// This method accepts either a raw transport or a pre-configured
     /// [`LoggerTransport`].
@@ -88,27 +95,17 @@ impl LoggerOptions {
         self.transport(LoggerTransport::queryable(transport))
     }
 
-    /// Replaces all transports with the provided collection.
+    /// Set the list of transports, replacing any added to these options so far.
     ///
-    /// This method is **not additive** — it replaces any previously configured
-    /// transports. Each transport must already be wrapped in an [`Arc`] and will
-    /// be assigned a unique [`TransportHandle`].
+    /// Given to [`Logger::configure`](crate::Logger::configure), the list
+    /// replaces the logger's transports. Each is assigned a unique
+    /// [`TransportHandle`].
     ///
-    /// # Example
     /// ```ignore
-    /// use winston_rs::LoggerOptions;
-    /// use std::sync::Arc;
+    /// use winston::LoggerOptions;
     ///
-    /// let transports = vec![
-    ///     Arc::new(stdout()),
-    ///     Arc::new(FileTransport::new("app.log")),
-    /// ];
-    /// let options = LoggerOptions::new().transports(transports);
+    /// let options = LoggerOptions::new().transports(vec![file_a, file_b]);
     /// ```
-    ///
-    /// Use this method when you want to **replace** all existing transports
-    /// instead of appending new ones. Multiple calls to `.transports()` will
-    /// override the previous collection.
     pub fn transports<I>(mut self, transports: I) -> Self
     where
         I: IntoIterator,
@@ -131,22 +128,6 @@ impl LoggerOptions {
     pub fn levels(mut self, levels: HashMap<String, u8>) -> Self {
         self.levels = Some(LoggerLevels::new(levels));
         self
-    }
-}
-
-impl Default for LoggerOptions {
-    /// Default: info-level filter, empty transport list, JSON format,
-    /// standard level table. There is no caller-side backpressure knob:
-    /// pressure is configured per transport via [`OverflowPolicy`] and
-    /// [`LoggerTransport::with_queue_capacity`]
-    /// (see `docs/adr/0002-direct-dispatch-backpressure.md`).
-    fn default() -> Self {
-        LoggerOptions {
-            levels: Some(LoggerLevels::default()),
-            level: Some("info".to_string()),
-            transports: Some(Vec::new()),
-            format: Some(Arc::new(json().into_format_pipeline())),
-        }
     }
 }
 

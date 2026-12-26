@@ -21,8 +21,8 @@ pub use global::log_async;
 #[cfg(feature = "log-backend")]
 pub use global::register_with_log;
 pub use global::{
-    add_transport, close, close_async, configure, flush, flush_async, init, init_guarded,
-    is_initialized, is_level_enabled, log, query, remove_transport, try_log, Guard,
+    add_transport, clear_transports, close, close_async, configure, flush, flush_async, init,
+    init_guarded, is_initialized, is_level_enabled, log, query, remove_transport, try_log, Guard,
 };
 // Re-exported so `create_async_level_macros!` can name-concat via `$crate::paste`
 // in downstream crates.
