@@ -16,7 +16,7 @@ impl Default for CliFormat {
 
 impl CliFormat {
     pub fn new() -> Self {
-        let levels: HashSet<String> = config::cli::levels().into_keys().collect();
+        let levels: HashSet<String> = config::common_levels().into_keys().collect();
         let padder = Padder::new().with_levels(levels);
         let colorizer = Colorizer::new();
 
@@ -28,7 +28,7 @@ impl CliFormat {
         self
     }
 
-    pub fn with_filler(mut self, filler: String) -> Self {
+    pub fn with_filler(mut self, filler: impl Into<String>) -> Self {
         self.padder = self.padder.with_filler(filler);
         self
     }
@@ -84,7 +84,6 @@ mod tests {
 
     #[test]
     fn test_cli_format() {
-
         let levels = HashMap::from([
             ("info".to_string(), "info".to_string()),
             ("error".to_string(), "error".to_string()),
@@ -103,7 +102,6 @@ mod tests {
 
     #[test]
     fn test_cli_format_with_options() {
-
         let levels = HashMap::from([
             ("info".to_string(), "info".to_string()),
             ("error".to_string(), "error".to_string()),
@@ -119,7 +117,7 @@ mod tests {
 
         let cli_format = CliFormat::new()
             .with_levels(levels.keys())
-            .with_filler("*".to_string())
+            .with_filler("*")
             .with_all(true)
             .with_colors(colors);
 

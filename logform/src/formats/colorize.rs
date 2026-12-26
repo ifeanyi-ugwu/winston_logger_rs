@@ -175,6 +175,15 @@ mod tests {
     }
 
     #[test]
+    fn every_built_in_level_has_a_colour() {
+        let c = Colorizer::new();
+        for level in config::common_levels().keys() {
+            let out = c.transform(LogInfo::new(level.as_str(), "")).unwrap();
+            assert!(out.level.contains("\x1b["), "{level} is uncoloured");
+        }
+    }
+
+    #[test]
     fn a_second_colorize_still_finds_the_level() {
         let first = Colorizer::new().with_color("info", json!("green"));
         let second = Colorizer::new()

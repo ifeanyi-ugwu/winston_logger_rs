@@ -1,3 +1,4 @@
+use crate::utils::ansi;
 use crate::LogInfo;
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +19,7 @@ impl Default for Padder {
 
 impl Padder {
     pub fn new() -> Self {
-        let levels: HashSet<String> = crate::config::rust::levels().into_keys().collect();
+        let levels: HashSet<String> = crate::config::common_levels().into_keys().collect();
         let filler = " ".to_string();
         let paddings = Self::padding_for_levels(&levels, &filler);
 
@@ -35,8 +36,8 @@ impl Padder {
         self
     }
 
-    pub fn with_filler(mut self, filler: String) -> Self {
-        self.filler = filler;
+    pub fn with_filler(mut self, filler: impl Into<String>) -> Self {
+        self.filler = filler.into();
         self.paddings = Self::padding_for_levels(&self.levels, &self.filler);
         self
     }
@@ -60,20 +61,16 @@ impl Padder {
         let target_len = max_length + 1 - level.len();
         filler.repeat(target_len).chars().take(target_len).collect()
     }
-
-    pub fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
-        if let Some(padding) = self.paddings.get(&info.level) {
-            info.message = format!("{}{}", padding, info.message);
-        }
-        Some(info)
-    }
 }
 
 impl Format<LogInfo> for Padder {
     type Out = LogInfo;
 
-    fn transform(&self, info: LogInfo) -> Option<LogInfo> {
-        self.transform(info)
+    fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
+        if let Some(padding) = self.paddings.get(ansi::strip(&info.level).as_ref()) {
+            info.message = format!("{}{}", padding, info.message);
+        }
+        Some(info)
     }
 }
 
@@ -86,6 +83,28 @@ mod tests {
     use super::*;
     use crate::LogInfo;
     use std::collections::HashMap;
+
+    #[test]
+    fn padding_finds_a_level_that_colorize_already_coloured() {
+        let padder = Padder::new().with_levels(["info", "error"]);
+        let info = crate::colorize()
+            .transform(LogInfo::new("error", "m"))
+            .unwrap();
+        assert_eq!(padder.transform(info).unwrap().message, " m");
+        let info = crate::colorize()
+            .transform(LogInfo::new("info", "m"))
+            .unwrap();
+        assert_eq!(padder.transform(info).unwrap().message, "  m");
+    }
+
+    #[test]
+    fn default_levels_cover_trace_and_the_cli_set() {
+        let padder = Padder::new();
+        for level in ["trace", "verbose", "silly", "info"] {
+            let out = padder.transform(LogInfo::new(level, "m")).unwrap();
+            assert_eq!(out.message.len(), 1 + 7 - level.len() + 1, "{level}");
+        }
+    }
 
     #[test]
     fn test_padder_with_padding() {
