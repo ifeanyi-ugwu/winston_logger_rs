@@ -13,7 +13,8 @@ use crate::daily_rotate_file::DailyRotateFileOptions;
 /// `<base>.<date>` for the first file of a date, `<base>_<n>.<date>` for the
 /// ones after it, and either with `.gz` once compressed. Retention and shipping
 /// delete files, so a name counts as generated only if it could have come out of
-/// this grammar character for character.
+/// this grammar character for character. Two forms that only earlier releases
+/// generated are recognised as well, see [`GeneratedName::legacy_index`].
 pub(crate) struct FileNames {
     dir: PathBuf,
     base: String,
@@ -26,6 +27,9 @@ pub(crate) struct FileNames {
 pub(crate) struct GeneratedName {
     pub date: NaiveDateTime,
     pub index: u64,
+    /// The number earlier releases put after the date of an archive whose name
+    /// was taken, or before the last part of a date with dots in it.
+    pub legacy_index: u64,
     pub compressed: bool,
 }
 
@@ -95,17 +99,32 @@ impl FileNames {
             Some(date) => (0, date),
             None => {
                 let (index, date) = rest.strip_prefix('_')?.split_once('.')?;
-                if index.starts_with('0') || !index.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (index.parse().ok()?, date)
+                (parse_index(index)?, date)
             }
         };
+        // The whole text first: a pattern can itself end in `_<number>`.
+        let (date, legacy_index) = match self.parse_date(date) {
+            Some(date) => (date, 0),
+            None => self.parse_legacy_date(date, compressed)?,
+        };
         Some(GeneratedName {
-            date: self.parse_date(date)?,
+            date,
             index,
+            legacy_index,
             compressed,
         })
+    }
+
+    fn parse_legacy_date(&self, text: &str, compressed: bool) -> Option<(NaiveDateTime, u64)> {
+        let (date, index) = text.rsplit_once('_')?;
+        if let Some((index, last_part)) = index.split_once('.') {
+            let date = self.parse_date(&format!("{date}.{last_part}"))?;
+            return Some((date, parse_index(index)?));
+        }
+        if !compressed {
+            return None;
+        }
+        Some((self.parse_date(date)?, parse_index(index)?))
     }
 
     /// The start of the period `text` names, if the date pattern renders it as
@@ -142,6 +161,11 @@ impl FileNames {
         }
         Ok(found)
     }
+}
+
+fn parse_index(text: &str) -> Option<u64> {
+    let generated = !text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit());
+    generated.then(|| text.parse().ok())?
 }
 
 /// The dates `parsed` can stand for. A pattern coarser than a day leaves fields

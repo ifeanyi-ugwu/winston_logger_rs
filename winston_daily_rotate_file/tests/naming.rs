@@ -1,6 +1,6 @@
 mod common;
 
-use common::{entry, line, messages, names, Capture};
+use common::{entry, gzip, line, messages, names, Capture};
 use futures::executor::block_on;
 use tempfile::TempDir;
 use winston_daily_rotate_file::{archive::ship_rotated_files, DailyRotateFile};
@@ -70,6 +70,102 @@ fn retention_deletes_only_files_the_transport_generated() {
         assert!(left.iter().any(|n| n == name), "{name} deleted: {left:?}");
     }
     assert_eq!(left.len(), FOREIGN.len() + 1, "{left:?}");
+}
+
+/// Names earlier releases gave an archive or a file whose first choice was taken.
+const LEGACY: [&str; 3] = [
+    "app.log.2000-01-01_1.gz",
+    "app.log.2000-01-01_2.gz",
+    "app.log_1.2000-01-01_1.gz",
+];
+
+#[test]
+fn archives_with_a_legacy_suffix_are_pruned() {
+    let temp = TempDir::new().unwrap();
+    for name in LEGACY {
+        gzip(&temp.path().join(name), &line("old"));
+    }
+    // Not a suffix that was ever generated.
+    let foreign = ["app.log.2000-01-01_0.gz", "app.log.2000-01-01_1"];
+    for name in foreign {
+        std::fs::write(temp.path().join(name), "x").unwrap();
+    }
+
+    let _transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_files(1)
+        .build()
+        .unwrap();
+
+    let left = names(temp.path());
+    assert_eq!(left.len(), foreign.len() + 1, "{left:?}");
+    assert!(
+        foreign.iter().all(|f| left.iter().any(|n| n == f)),
+        "{left:?}"
+    );
+}
+
+#[test]
+fn archives_with_a_legacy_suffix_are_shipped_oldest_first() {
+    let temp = TempDir::new().unwrap();
+    gzip(&temp.path().join("app.log.2000-01-01.gz"), &line("0"));
+    for (i, name) in LEGACY.iter().enumerate() {
+        gzip(&temp.path().join(name), &line(&(i + 1).to_string()));
+    }
+    let transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .build()
+        .unwrap();
+    let target = Capture::default();
+
+    block_on(ship_rotated_files(
+        &transport.rotation_handle(),
+        &target,
+        10,
+    ))
+    .unwrap();
+
+    assert_eq!(*target.0.lock().unwrap(), ["0", "1", "2", "3"]);
+}
+
+#[test]
+fn a_date_pattern_ending_in_a_number_is_not_taken_for_a_legacy_suffix() {
+    let temp = TempDir::new().unwrap();
+    // Hour 1 of the 2nd, hour 10 of the 1st, and a legacy archive of the latter.
+    for name in ["2000-01-02_01.gz", "2000-01-01_10.gz", "2000-01-01_10_1.gz"] {
+        gzip(&temp.path().join(format!("app.log.{name}")), &line(name));
+    }
+    let transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .date_pattern("%Y-%m-%d_%H")
+        .build()
+        .unwrap();
+    let rotated = transport.rotation_handle().list_rotated_files().unwrap();
+    let rotated: Vec<_> = rotated
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(
+        rotated,
+        [
+            "app.log.2000-01-01_10.gz",
+            "app.log.2000-01-01_10_1.gz",
+            "app.log.2000-01-02_01.gz"
+        ]
+    );
+}
+
+#[test]
+fn files_with_a_legacy_suffix_inside_a_dotted_date_are_recognised() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("app.log.2000.01_1.05"), line("x")).unwrap();
+    let transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .date_pattern("%Y.%m.%d")
+        .build()
+        .unwrap();
+    let rotated = transport.rotation_handle().list_rotated_files().unwrap();
+    assert_eq!(rotated.len(), 1);
 }
 
 #[test]
