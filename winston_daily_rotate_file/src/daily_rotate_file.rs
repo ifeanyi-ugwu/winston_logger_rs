@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use winston_file::{is_at, is_deleted, report, LineWriter};
+use winston_file::{is_at, is_deleted, is_in_place, report, LineWriter};
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
@@ -107,7 +107,7 @@ impl ActiveFile {
         let date = self.files.names().date(&now);
         // The retention of another process can delete the file, and a later one
         // can take its name. Writes to it would still succeed.
-        let in_place = is_at(self.writer.get_ref(), &self.files.active()).unwrap_or(true);
+        let in_place = is_in_place(self.writer.get_ref(), &self.files.active())?;
         if !in_place && !self.rotate(&now) && is_deleted(self.writer.get_ref())? {
             return Err(std::io::Error::other(
                 "the log file was deleted and a new one could not be created",

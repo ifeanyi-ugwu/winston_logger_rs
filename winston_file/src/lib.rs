@@ -77,6 +77,15 @@ pub fn is_deleted(_file: &File) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Whether writes to `file` can still be found through `path`.
+///
+/// If `path` cannot be read, for example because its directory became
+/// unreadable, that depends on whether the file itself still exists.
+#[doc(hidden)]
+pub fn is_in_place(file: &File, path: &Path) -> io::Result<bool> {
+    is_at(file, path).or_else(|_| is_deleted(file).map(|deleted| !deleted))
+}
+
 pub struct FileTransportOptions {
     pub filename: PathBuf,
 }
@@ -209,7 +218,7 @@ fn open_log(path: &Path) -> io::Result<LineWriter> {
 /// cannot be opened again.
 fn append_at(writer: &mut LineWriter, path: &Path, lines: &[u8]) -> io::Result<()> {
     let regular = writer.get_ref().metadata()?.is_file();
-    if regular && !is_at(writer.get_ref(), path).unwrap_or(true) {
+    if regular && !is_in_place(writer.get_ref(), path)? {
         writer.drain()?;
         match open_log(path) {
             Ok(reopened) => {
@@ -1341,6 +1350,39 @@ mod tests {
 
         assert_eq!(messages(content, LogQuery::all()), ["ingested"]);
         assert_eq!(messages(replaced, LogQuery::all()), ["batch"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn no_write_to_a_deleted_file_succeeds_when_its_path_cannot_be_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = unique_path("unreadable_dir");
+        let path = dir.join("app.log");
+        let write_after = |change: &dyn Fn()| {
+            std::fs::create_dir(&dir).unwrap();
+            let mut transport = FileTransport::builder().filename(&path).build();
+            std::fs::remove_file(&path).unwrap();
+            change();
+            let unreadable =
+                std::fs::metadata(&path).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+            let result = futures::executor::block_on(transport.log(json_log("info", "x")));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            (unreadable, result)
+        };
+
+        let (unreadable, result) = write_after(&|| symlink("app.log", &path).unwrap());
+        assert!(unreadable);
+        assert!(result.is_err());
+
+        let (unreadable, result) = write_after(&|| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        // Permissions do not stop root.
+        if unreadable {
+            assert!(result.is_err());
+        }
     }
 
     #[test]

@@ -358,6 +358,35 @@ mod unix {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn no_entry_goes_to_a_deleted_file_when_its_path_cannot_be_read() {
+        let start = |logs: &std::path::Path| {
+            let transport = DailyRotateFile::builder()
+                .filename(logs.join("app.log"))
+                .build()
+                .unwrap();
+            let current = logs.join(today("app.log"));
+            std::fs::remove_file(&current).unwrap();
+            (transport, current)
+        };
+
+        let temp = TempDir::new().unwrap();
+        let (mut transport, current) = start(temp.path());
+        symlink(today("app.log"), &current).unwrap();
+        block_on(transport.log(entry("a"))).unwrap();
+        assert_eq!(messages(&temp.path().join(today("app.log_1"))), ["a"]);
+
+        let logs = temp.path().join("logs");
+        let (mut transport, current) = start(&logs);
+        set_mode(&logs, 0);
+        // Permissions do not stop root.
+        let unreadable =
+            std::fs::metadata(&current).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        let result = block_on(transport.log(entry("b")));
+        set_mode(&logs, 0o755);
+        assert!(!unreadable || result.is_err());
+    }
+
+    #[test]
     fn logging_goes_on_when_another_file_took_the_name_of_the_current_one() {
         let temp = TempDir::new().unwrap();
         let mut transport = DailyRotateFile::builder()
