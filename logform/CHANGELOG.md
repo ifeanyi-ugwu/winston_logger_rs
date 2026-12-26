@@ -51,6 +51,7 @@ Releases before this file are recorded in the git tags and history.
 - A `colorize` colour made only of unknown names no longer strips the colour from the level.
 - `colorize` reports non-string items in a colour array on stderr, and an array with nothing but such items no longer strips the colour from the level.
 - `pad_levels` and `cli` align level names with non-ASCII characters; the width was measured in bytes.
+- `logstash` keeps the fraction of a fractional epoch `timestamp`, to the nearest millisecond.
 
 ### Security
 
