@@ -259,7 +259,7 @@ pub async fn pipe_to_ingest(
 /// A source that fails ends the fan-out with a [`FanOutError`], which carries
 /// the accounting of the batches already sent. Entries read since the last full
 /// batch are not sent. `?` converts it to a
-/// [`TransportError`](crate::TransportError) and drops the accounting.
+/// [`TransportError`] and drops the accounting.
 ///
 /// Empty target list short-circuits with `Ok(FanOutStats::default())` —
 /// nothing to do.

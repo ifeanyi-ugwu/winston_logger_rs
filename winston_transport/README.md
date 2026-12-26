@@ -78,10 +78,12 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
 ## Copying between transports
 
 `proxy::pipe_to_ingest` drains a query source into an ingest handle in batches and
-returns a `DrainReceipt` on full success, the only way to obtain one.
-`proxy::fan_out_to_ingests` broadcasts one source to several targets and reports what
-each received, with its last error. `content_id` derives a stable key so an idempotent target
-can absorb a re-ship. The delivery model is at-least-once; see the
+returns a `DrainReceipt` on full success. `proxy::fan_out_to_ingests` broadcasts one
+source to several targets and reports what each received, with its last error;
+`FanOutStats::into_drain_receipt` yields a receipt when every target took everything.
+Those two are the only sources of a receipt, which an operation that deletes the
+source data requires. `content_id` derives a stable key so an idempotent target can
+absorb a re-ship. The delivery model is at-least-once; see the
 [`proxy`](src/proxy.rs) module docs.
 
 ## Streams
