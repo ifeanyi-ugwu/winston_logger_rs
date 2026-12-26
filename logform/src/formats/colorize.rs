@@ -158,10 +158,11 @@ impl Format<LogInfo> for Colorizer {
 /// [`pad_levels`](crate::pad_levels()) still finds the name.
 ///
 /// No process-wide state is touched. Escape sequences are always emitted,
-/// whether or not the output is a terminal and regardless of `NO_COLOR`; follow the format with
-/// [`uncolorize`](crate::uncolorize()) to drop them. The entry's own level and
-/// message are rewritten, so a later [`json`](crate::json()) writes the escapes
-/// into its output. [`cli`](crate::cli()) colours its rendered line only.
+/// whether or not the output is a terminal and regardless of `NO_COLOR`; follow
+/// the format with [`uncolorize`](crate::uncolorize()) to drop them. The entry's
+/// own level and message are rewritten, so a later [`json`](crate::json())
+/// writes the escapes into its output. [`cli`](crate::cli()) colours its
+/// rendered line only.
 pub fn colorize() -> Colorizer {
     Colorizer::new()
 }

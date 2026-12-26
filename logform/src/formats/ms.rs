@@ -51,8 +51,9 @@ impl Format<LogInfo> for MsFormat {
 /// string such as `+250ms`. The first entry reads `+0ms`.
 ///
 /// The value is in whole milliseconds, truncated, and is never converted to a
-/// larger unit, where JS `logform` writes `+2s`. An existing `ms` entry is overwritten. The time is measured on a
-/// monotonic clock when the entry is formatted, not from its `timestamp`.
+/// larger unit, where JS `logform` writes `+2s`. An existing `ms` entry is
+/// overwritten. The time is measured on a monotonic clock when the entry is
+/// formatted, not from its `timestamp`.
 ///
 /// Each call to `ms()` has its own state, so an instance shared between loggers
 /// or threads measures across all of them. End the pipeline with
