@@ -2,11 +2,15 @@
 //!
 //! # Runtime requirement
 //!
-//! The `mongodb` crate uses tokio internally. The Logger that owns this
-//! transport therefore needs a tokio-aware spawner — see [`tokio_spawner`]
-//! for a ready-made one. Construct the Logger with
-//! `Logger::new_with_spawner(opts, tokio_spawner())` so the per-transport
-//! `WritableStream` task runs inside a tokio runtime.
+//! The `mongodb` driver runs on tokio. Build the transport inside a tokio
+//! runtime with its I/O and time drivers enabled. The transport remembers that
+//! runtime, so the Logger needs no particular spawner. A transport built outside
+//! one uses the runtime it is called in, and where there is none, every call
+//! returns a permanent error.
+//!
+//! The runtime has to keep running while the Logger does. On a current-thread
+//! runtime, use `flush_async` and `close_async`: the blocking `flush` and `close`
+//! hold the one thread the driver needs.
 
 mod backend;
 mod connection;
@@ -29,7 +33,7 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex};
-use tokio::sync::OnceCell;
+use tokio::{runtime::Handle, sync::OnceCell};
 use winston_transport::{
     content_id, record_filter::Filter, DrainReceipt, DynIngestHandle, DynQueryHandle,
     DynQuerySource, EntryView, Ingestible, LogQuery, Medium, Order, QuerySource, Queryable,
@@ -166,11 +170,15 @@ impl MongoDBTransportBuilder {
                 source,
                 database,
                 collection,
+                runtime: None,
             },
         }
     }
 
-    pub fn build(self) -> MongoDBTransport {
+    /// Call this inside the tokio runtime that is to run the driver. The
+    /// transport and its handles then work from any executor.
+    pub fn build(mut self) -> MongoDBTransport {
+        self.connection.runtime = Handle::try_current().ok();
         MongoDBTransport {
             connection: Arc::new(self.connection),
             indexed: false,
@@ -195,16 +203,21 @@ impl Transport for MongoDBTransport {
             .map(|entry| LogDocument::from_entry(entry.info))
             .collect();
         let connection = Arc::clone(&self.connection);
-        let collection = connection.collection().await?;
-        if !self.indexed {
-            create_indexes(&collection)
-                .await
-                .map_err(TransportError::other)?;
-        }
-        collection
-            .insert_many(docs)
-            .await
-            .map_err(TransportError::other)?;
+        connection
+            .run(async {
+                let collection = connection.collection().await?;
+                if !self.indexed {
+                    create_indexes(&collection)
+                        .await
+                        .map_err(TransportError::other)?;
+                }
+                collection
+                    .insert_many(docs)
+                    .await
+                    .map_err(TransportError::other)?;
+                Ok(())
+            })
+            .await?;
 
         self.indexed = true;
         Ok(())
@@ -245,57 +258,62 @@ impl DynIngestHandle for MongoDBIngestHandle {
             if logs.is_empty() {
                 return Ok(());
             }
-            if self.idempotent {
-                let collection: Collection<LogDocumentWithId> =
-                    self.connection.collection().await?;
-                let docs: Vec<LogDocumentWithId> = logs
-                    .into_iter()
-                    .map(|info| {
-                        let id = content_id(&info);
-                        let LogDocument {
-                            timestamp,
-                            level,
-                            message,
-                            meta,
-                        } = LogDocument::from_entry(info);
-                        LogDocumentWithId {
-                            id,
-                            timestamp,
-                            level,
-                            message,
-                            meta,
+            self.connection
+                .run(async {
+                    if self.idempotent {
+                        let collection: Collection<LogDocumentWithId> =
+                            self.connection.collection().await?;
+                        let docs: Vec<LogDocumentWithId> = logs
+                            .into_iter()
+                            .map(|info| {
+                                let id = content_id(&info);
+                                let LogDocument {
+                                    timestamp,
+                                    level,
+                                    message,
+                                    meta,
+                                } = LogDocument::from_entry(info);
+                                LogDocumentWithId {
+                                    id,
+                                    timestamp,
+                                    level,
+                                    message,
+                                    meta,
+                                }
+                            })
+                            .collect();
+                        match collection
+                            .insert_many(docs)
+                            .with_options(
+                                mongodb::options::InsertManyOptions::builder()
+                                    .ordered(false)
+                                    .build(),
+                            )
+                            .await
+                        {
+                            Ok(_) => Ok(()),
+                            // With `ordered: false`, a batch that's entirely (or
+                            // partly) already-present comes back as a write error
+                            // whose entries are all duplicate-key (code 11000); the
+                            // new docs still got inserted. Treat that as success —
+                            // that's the whole point of idempotent ingest. Any
+                            // other write error (or a write-concern error) is real.
+                            Err(e) if is_all_duplicate_key(&e) => Ok(()),
+                            Err(e) => Err(TransportError::other(e)),
                         }
-                    })
-                    .collect();
-                match collection
-                    .insert_many(docs)
-                    .with_options(
-                        mongodb::options::InsertManyOptions::builder()
-                            .ordered(false)
-                            .build(),
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    // With `ordered: false`, a batch that's entirely (or
-                    // partly) already-present comes back as a write error
-                    // whose entries are all duplicate-key (code 11000); the
-                    // new docs still got inserted. Treat that as success —
-                    // that's the whole point of idempotent ingest. Any
-                    // other write error (or a write-concern error) is real.
-                    Err(e) if is_all_duplicate_key(&e) => Ok(()),
-                    Err(e) => Err(TransportError::other(e)),
-                }
-            } else {
-                let collection: Collection<LogDocument> = self.connection.collection().await?;
-                let docs: Vec<LogDocument> =
-                    logs.into_iter().map(LogDocument::from_entry).collect();
-                collection
-                    .insert_many(docs)
-                    .await
-                    .map_err(TransportError::other)?;
-                Ok(())
-            }
+                    } else {
+                        let collection: Collection<LogDocument> =
+                            self.connection.collection().await?;
+                        let docs: Vec<LogDocument> =
+                            logs.into_iter().map(LogDocument::from_entry).collect();
+                        collection
+                            .insert_many(docs)
+                            .await
+                            .map_err(TransportError::other)?;
+                        Ok(())
+                    }
+                })
+                .await
         })
     }
 }
@@ -411,10 +429,14 @@ impl MongoDBConsumeToken {
         if ids.is_empty() {
             return Ok(0);
         }
-        let collection = self.connection.collection::<Document>().await?;
-        let filter = doc! { "_id": { "$in": ids } };
-        let result = collection.delete_many(filter).await;
-        Ok(result.map_err(TransportError::other)?.deleted_count)
+        self.connection
+            .run(async {
+                let collection = self.connection.collection::<Document>().await?;
+                let filter = doc! { "_id": { "$in": ids } };
+                let result = collection.delete_many(filter).await;
+                Ok(result.map_err(TransportError::other)?.deleted_count)
+            })
+            .await
     }
 }
 
@@ -510,10 +532,14 @@ impl MongoDBSource {
             query,
             selection,
         } = self;
-        if selection.is_none() {
-            *selection = Some(Selection::open(connection, query).await?);
-        }
-        selection.as_mut().expect("set above").next().await
+        connection
+            .run(async {
+                if selection.is_none() {
+                    *selection = Some(Selection::open(connection, query).await?);
+                }
+                selection.as_mut().expect("set above").next().await
+            })
+            .await
     }
 }
 
@@ -628,16 +654,14 @@ async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mong
 pub type TokioSpawner =
     Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
 
-/// Returns a `SpawnFn` that schedules tasks onto the *current* tokio runtime.
+/// Returns a spawner for `Logger::new_with_spawner` that runs the Logger's
+/// workers as tasks on the *current* tokio runtime.
 ///
-/// Construct your `Logger` with this when registering a `MongoDBTransport`:
+/// A `MongoDBTransport` works with any spawner. This one saves the thread per
+/// transport that the Logger starts by default. A transport that blocks, such
+/// as a file, then blocks a thread of the runtime.
 ///
-/// ```ignore
-/// let logger = Logger::new_with_spawner(None, winston_mongodb::tokio_spawner());
-/// logger.add_transport(MongoDBTransport::builder(uri, "logs", "events").build());
-/// ```
-///
-/// Must be called from inside a tokio runtime — panics otherwise.
+/// Must be called from inside a tokio runtime, and panics otherwise.
 pub fn tokio_spawner() -> TokioSpawner {
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |fut| {
