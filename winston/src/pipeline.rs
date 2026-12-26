@@ -128,7 +128,7 @@ pub(crate) type TransportStatsMap = Arc<RwLock<HashMap<TransportHandle, Arc<Tran
 #[non_exhaustive]
 pub enum BackpressureEvent {
     /// The slot's mailbox transitioned from has-room to full. Subsequent
-    /// dispatches will trigger the slot's [`OverflowPolicy`].
+    /// dispatches will trigger the slot's [`OverflowPolicy`](crate::OverflowPolicy).
     Saturated { handle: TransportHandle },
     /// The slot's mailbox transitioned from full back to has-room.
     Recovered { handle: TransportHandle },

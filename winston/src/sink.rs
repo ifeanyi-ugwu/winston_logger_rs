@@ -53,7 +53,7 @@ pub enum Offer {
     /// The sink is closed.
     Closed,
     /// The sink is full and its policy is to wait. Resolve with
-    /// [`Offer::block`] or, under the `async-log` feature, [`Offer::wait`].
+    /// [`Offer::block`] or, under the `async-log` feature, `Offer::wait`.
     Pending(Box<dyn Pending>),
 }
 

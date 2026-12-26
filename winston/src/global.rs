@@ -94,7 +94,7 @@ pub fn log(entry: logform::LogInfo) {
     global_logger().log(entry);
 }
 
-/// Async dispatch against the global logger — the cooperative twin of [`log`].
+/// Async dispatch against the global logger — the cooperative twin of [`log()`].
 /// Yields the task under a saturated `Block` slot instead of parking the
 /// thread. See [`Logger::log_async`](crate::Logger::log_async) for the
 /// semantics and the cancellation contract.
