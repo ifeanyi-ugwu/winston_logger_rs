@@ -10,11 +10,12 @@ use std::{
 
 use futures::channel::mpsc as fmpsc;
 use futures::future::BoxFuture;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
 use winston_transport::{DynQueryHandle, TransportError};
 
 use crate::{
+    delivery::is_delivering,
     logger::TransportHandle,
     logger_levels::LoggerLevels,
     logger_transport::Backend,
@@ -648,13 +649,25 @@ pub(crate) async fn close_routes(routes: Vec<Arc<Route>>, stats_map: &TransportS
         return;
     }
     futures::future::join_all(routes.iter().map(|r| r.sink.close())).await;
+    forget_stats(&routes, stats_map);
+}
+
+fn forget_stats(routes: &[Arc<Route>], stats_map: &TransportStatsMap) {
     let mut map = stats_map.write().unwrap();
-    for route in &routes {
+    for route in routes {
         map.remove(&route.handle);
     }
 }
 
-/// Blocking [`close_routes`].
+/// Blocking [`close_routes`]. On a thread that is delivering an entry it does
+/// not wait, because that thread can be the one that drains a queue.
 pub(crate) fn close_routes_sync(routes: Vec<Arc<Route>>, stats_map: &TransportStatsMap) {
+    if is_delivering() {
+        // One poll is all a `WriteSink` needs. A queue is closed by the drop of
+        // its route below: its worker drains it, then closes the transport.
+        let _ = futures::future::join_all(routes.iter().map(|r| r.sink.close())).now_or_never();
+        forget_stats(&routes, stats_map);
+        return;
+    }
     futures::executor::block_on(close_routes(routes, stats_map));
 }

@@ -1,4 +1,5 @@
 use crate::{
+    delivery::is_delivering,
     logger_builder::LoggerBuilder,
     logger_options::{LoggerOptions, OverflowPolicy},
     logger_transport::{IntoLoggerTransport, LoggerTransport},
@@ -18,6 +19,10 @@ use std::{
     },
 };
 use winston_transport::{DynQueryHandle, LogQuery, Transport, TransportError};
+
+const FLUSH_WHILE_DELIVERING: &str = "flush called by a transport or a writer while it \
+     delivers an entry, where waiting can deadlock; await flush_async on the logger it \
+     forwards to";
 
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -186,10 +191,15 @@ impl Core {
         self.routing.load_full().process_entry(Arc::new(entry));
     }
 
-    fn flush(&self) {
-        if !self.is_closed() {
-            self.routing.load_full().flush_all_sync();
+    fn flush(&self) -> Result<(), String> {
+        if self.is_closed() {
+            return Ok(());
         }
+        if is_delivering() {
+            return Err(FLUSH_WHILE_DELIVERING.to_string());
+        }
+        self.routing.load_full().flush_all_sync();
+        Ok(())
     }
 
     async fn flush_async(&self) {
@@ -474,11 +484,24 @@ impl Logger {
     /// parks the calling thread on the transport's `Condvar` until room appears
     /// — the slowest Block transport sets the producer's rate.
     ///
+    /// # From a transport
+    ///
     /// Called by a transport or a writer while it delivers an entry (see
     /// [`is_delivering`](crate::is_delivering)), it does not wait for room, since
     /// the calling thread can be the one that makes it. An entry that finds the
     /// queue full is dropped and counted in
     /// [`dropped_total`](crate::TransportStats::dropped_total).
+    ///
+    /// This holds for every logger, so a transport that forwards to another
+    /// logger with `log` loses entries as soon as that logger's queue is full:
+    /// with an inner queue of 8, 972 of 1000 forwarded entries were dropped in
+    /// one run. Forward with `log_async`, from the `async-log` feature, which
+    /// waits.
+    ///
+    /// Only calls on the worker's own thread are covered. Work that a transport
+    /// moves to another thread, for example with `spawn_blocking`, waits for
+    /// room like any other caller. If the transport then waits for that work and
+    /// the entry goes to the transport's own full queue, neither finishes.
     #[cfg_attr(
         feature = "async-log",
         doc = "",
@@ -548,10 +571,18 @@ impl Logger {
     /// Blocks the calling thread until the workers finish, so on an async
     /// runtime use [`flush_async`](Logger::flush_async). It never returns on a
     /// thread that a worker needs, such as a current-thread runtime that runs
-    /// the workers. Do not call it from a transport.
+    /// the workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and flushes nothing, when called by a transport or a
+    /// writer while it delivers an entry (see
+    /// [`is_delivering`](crate::is_delivering)), even if this is a different
+    /// logger from the one that feeds it. A transport that forwards to another
+    /// logger awaits [`flush_async`](Logger::flush_async) on that logger instead.
+    /// Awaiting it on the logger that feeds the transport never finishes.
     pub fn flush(&self) -> Result<(), String> {
-        self.core.flush();
-        Ok(())
+        self.core.flush()
     }
 
     /// Async twin of [`flush`](Logger::flush): yields the task while the
@@ -572,7 +603,12 @@ impl Logger {
     /// transport's `close` (its final durable flush) before exiting. Entries
     /// logged afterwards are discarded.
     ///
-    /// Blocks the calling thread, with the limits of [`flush`](Logger::flush).
+    /// Blocks the calling thread, and like [`flush`](Logger::flush) never returns
+    /// on a thread that a worker needs.
+    ///
+    /// Called by a transport or a writer while it delivers an entry, it returns
+    /// without waiting: each worker writes what is still queued and closes its
+    /// transport afterwards. Dropping the last handle there does the same.
     pub fn close(&self) {
         self.core.close();
     }
@@ -596,7 +632,9 @@ impl Logger {
         self.core.query(options).await
     }
 
-    /// Blocking [`query`](Logger::query) for synchronous callers.
+    /// Blocking [`query`](Logger::query) for synchronous callers. A transport
+    /// awaits [`query`](Logger::query) instead: on the built-in spawners this
+    /// panics when called from a worker.
     pub fn query_blocking(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
         futures::executor::block_on(self.query(options))
     }

@@ -173,6 +173,9 @@ A thread that is delivering an entry never waits to log another. Workers and `Wr
 writers are marked with a thread-local flag (`is_delivering`), and while it is set `block`
 drops an entry that finds a full queue. Comparing the target with the transport's own queue
 is not enough: workers can share a thread, and two transports can log into each other.
+There, `Logger::flush` returns an error, and `close`, `remove_transport`, `configure` and the
+drop of the last handle return at once: each worker drains its queue and closes its
+transport when its route is dropped.
 
 Combinators:
 
