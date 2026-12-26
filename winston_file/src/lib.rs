@@ -1387,6 +1387,27 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_write_goes_to_the_path_when_the_file_was_renamed() {
+        let (path, moved) = (unique_path("renamed"), unique_path("renamed_to"));
+        let mut transport = FileTransport::builder().filename(&path).build();
+        let mut log = |message| {
+            futures::executor::block_on(transport.log(json_log("info", message))).unwrap();
+        };
+        log("before");
+        std::fs::rename(&path, &moved).unwrap();
+        log("after");
+
+        let contents = [&moved, &path].map(|path| std::fs::read(path).unwrap_or_default());
+        let _ = std::fs::remove_file(&moved);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            contents.map(|content| messages(content, LogQuery::all())),
+            [["before"], ["after"]]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_write_fails_only_if_the_file_is_deleted_and_cannot_be_created() {
         use std::os::unix::fs::PermissionsExt;
 

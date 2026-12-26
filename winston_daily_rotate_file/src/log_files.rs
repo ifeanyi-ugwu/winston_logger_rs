@@ -274,24 +274,34 @@ fn compress(path: &Path) -> io::Result<()> {
     if archive.exists() {
         return remove_file(&partial);
     }
-    let result = write_archive(&log, &output).and_then(|size| {
-        // A process that starts takes the partial archives it finds for the
-        // remains of a crash.
-        if !is_at(&output, &partial)? {
+    let written = write_archive(&log, &output);
+    let size = name_archive(written, &output, &partial, &archive)?;
+    remove_original(path, &log, size, &archive)
+}
+
+/// Rename `partial`, which `output` was opened as, to `archive` if it was
+/// `written`, and delete it otherwise.
+///
+/// A process that starts takes the partial archives it finds for the remains of a
+/// crash. `partial` can be gone, or be that of yet another process.
+fn name_archive(
+    written: io::Result<u64>,
+    output: &File,
+    partial: &Path,
+    archive: &Path,
+) -> io::Result<u64> {
+    let own = is_at(output, partial)?;
+    let named = written.and_then(|size| {
+        if !own {
             return Err(io::Error::other("the partial archive was deleted"));
         }
-        rename(&partial, &archive)?;
+        rename(partial, archive)?;
         Ok(size)
     });
-    match result {
-        Ok(size) => remove_original(path, &log, size, &archive),
-        Err(e) => {
-            if is_at(&output, &partial).unwrap_or(false) {
-                let _ = remove_file(&partial);
-            }
-            Err(e)
-        }
+    if named.is_err() && own {
+        let _ = remove_file(partial);
     }
+    named
 }
 
 /// Write `log` to `output` and return how much of `log` that was.
@@ -387,6 +397,35 @@ mod tests {
         assert!(remove_original(&path, &log, 4, &archive).is_err());
         assert!(!archive.exists());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_archive_of_another_process_is_neither_named_nor_deleted() {
+        let (_temp, path, _, archive) = archived();
+        remove_file(&archive).unwrap();
+        let partial = append_suffix(&archive, PARTIAL_SUFFIX);
+        let output = create_beside(&partial, &path.metadata().unwrap()).unwrap();
+        // Kept open, so that its inode is not reused.
+        remove_file(&partial).unwrap();
+        std::fs::write(&partial, "of another process").unwrap();
+
+        for written in [Ok(4), Err(ErrorKind::StorageFull.into())] {
+            assert!(name_archive(written, &output, &partial, &archive).is_err());
+            assert!(!archive.exists());
+            assert!(partial.exists());
+        }
+    }
+
+    #[test]
+    fn a_partial_archive_is_deleted_when_it_could_not_be_written() {
+        let (_temp, path, _, archive) = archived();
+        let partial = append_suffix(&archive, PARTIAL_SUFFIX);
+        let output = create_beside(&partial, &path.metadata().unwrap()).unwrap();
+        let failed = Err(ErrorKind::StorageFull.into());
+        assert!(name_archive(failed, &output, &partial, &archive).is_err());
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "archive");
     }
 
     #[test]

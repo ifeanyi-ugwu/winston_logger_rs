@@ -164,6 +164,31 @@ fn a_directory_named_like_a_partial_archive_does_not_stop_the_cleanup() {
 }
 
 #[test]
+fn a_plain_file_of_an_earlier_run_is_compressed_once_its_date_has_passed() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("app.log.2000-01-01"), line("old")).unwrap();
+    std::fs::write(temp.path().join(today("app.log")), line("today")).unwrap();
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    for message in ["a", "b"] {
+        block_on(transport.log(entry(message))).unwrap();
+    }
+
+    let mut expected = [
+        "app.log.2000-01-01.gz".to_owned(),
+        today("app.log"),
+        today("app.log_1") + ".gz",
+        today("app.log_2"),
+    ];
+    expected.sort();
+    assert_eq!(names(temp.path()), expected);
+}
+
+#[test]
 fn compression_does_not_replace_an_archive_with_other_content() {
     let temp = TempDir::new().unwrap();
     let log = temp.path().join("app.log.2000-01-01");

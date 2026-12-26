@@ -198,4 +198,16 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_the_same_content_does_not_count_as_saved() {
+        let dir = Dir::new("symlink_same");
+        let (log, elsewhere) = (dir.0.join("log"), dir.0.join("elsewhere"));
+        fs::write(&log, "abcd").unwrap();
+        fs::write(&elsewhere, "bc").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.0.join("log.torn")).unwrap();
+
+        assert_eq!(save(&log, 1, 2).unwrap(), dir.0.join("log.torn.1"));
+    }
 }
