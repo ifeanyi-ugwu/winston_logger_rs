@@ -12,5 +12,6 @@ pub use formats::{
     pretty_print::pretty_print, printf::printf, simple::simple, timestamp::timestamp,
     uncolorize::uncolorize, Format,
 };
+pub use formats::timestamp::{InvalidTimestampFormat, TimeZone, Timestamp};
 pub use log_info::LogInfo;
 pub use meta::{Meta, MetaKey};
