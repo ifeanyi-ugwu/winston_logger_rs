@@ -2,6 +2,7 @@
 name = "winston_http"
 version = "0.5.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "winston-http for rust"
 license = "MIT"
 documentation = "https://docs.rs/winston_http"
