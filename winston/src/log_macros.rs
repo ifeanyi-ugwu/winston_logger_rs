@@ -322,6 +322,8 @@ macro_rules! create_async_log_methods {
 /// - `info!(logger, message)`
 /// - `info!(logger, message, metadata)`
 ///
+/// A trailing comma is accepted.
+///
 /// `metadata` is an expression such as [`meta!`]`(..)`. The inline `key = value`
 /// form of [`log!`] is not accepted. A variable message followed by metadata is
 /// read as a logger and a message, so write `info!(@global, message, metadata)`.
@@ -356,52 +358,63 @@ macro_rules! create_async_log_methods {
 macro_rules! create_level_macros {
     ($($level:ident),* $(,)?) => {
         $(
-            macro_rules! $level {
-                // using the @global is unclean, this would still allow them pass in string literals naturally whilst keeping the @global arm for flexibility of passing the message via an expression
-                ($message:literal, $meta:expr) => {{
-                    if $crate::is_level_enabled($crate::__name!($level)) {
-                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
-                        for (key, value) in $meta {
-                            entry = entry.with_meta(key, value);
-                        }
-                        $crate::log(entry);
-                    }
-                }};
-
-                // First arm: Log without metadata
-                ($logger:expr, $message:expr) => {
-                    $crate::log!($logger, $level, $message)
-                };
-
-                // Second arm: Log with metadata
-                ($logger:expr, $message:expr, $meta:expr) => {{
-                    if $logger.is_level_enabled($crate::__name!($level)) {
-                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
-                        for (key, value) in $meta {
-                            entry = entry.with_meta(key, value);
-                        }
-                        $logger.log(entry);
-                    }
-                }};
-
-                // Third arm: Log without metadata using the global logger
-                ($message:expr) => {
-                    $crate::log!($level, $message)
-                };
-
-                // Fourth arm: Log with metadata using the global logger
-                // Modified to use a special marker to distinguish from the first arm
-               (@global, $message:expr, $meta:expr) => {{
-                    if $crate::is_level_enabled($crate::__name!($level)) {
-                        let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
-                        for (key, value) in $meta {
-                            entry = entry.with_meta(key, value);
-                        }
-                        $crate::log(entry);
-                    }
-                }};
-            }
+            $crate::__level_macro!(($) $level);
         )*
+    };
+}
+
+// The generator of one macro for `create_level_macros!`. `$d` is a `$` passed in,
+// because a `$(..)` written in the generator itself would be read as its own
+// repetition.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __level_macro {
+    (($d:tt) $level:ident) => {
+        macro_rules! $level {
+            // using the @global is unclean, this would still allow them pass in string literals naturally whilst keeping the @global arm for flexibility of passing the message via an expression
+            ($message:literal, $meta:expr $d(,)?) => {{
+                if $crate::is_level_enabled($crate::__name!($level)) {
+                    let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
+                    for (key, value) in $meta {
+                        entry = entry.with_meta(key, value);
+                    }
+                    $crate::log(entry);
+                }
+            }};
+
+            // First arm: Log without metadata
+            ($logger:expr, $message:expr $d(,)?) => {
+                $crate::log!($logger, $level, $message)
+            };
+
+            // Second arm: Log with metadata
+            ($logger:expr, $message:expr, $meta:expr $d(,)?) => {{
+                if $logger.is_level_enabled($crate::__name!($level)) {
+                    let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
+                    for (key, value) in $meta {
+                        entry = entry.with_meta(key, value);
+                    }
+                    $logger.log(entry);
+                }
+            }};
+
+            // Third arm: Log without metadata using the global logger
+            ($message:expr $d(,)?) => {
+                $crate::log!($level, $message)
+            };
+
+            // Fourth arm: Log with metadata using the global logger
+            // Modified to use a special marker to distinguish from the first arm
+            (@global, $message:expr, $meta:expr $d(,)?) => {{
+                if $crate::is_level_enabled($crate::__name!($level)) {
+                    let mut entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
+                    for (key, value) in $meta {
+                        entry = entry.with_meta(key, value);
+                    }
+                    $crate::log(entry);
+                }
+            }};
+        }
     };
 }
 
@@ -411,7 +424,8 @@ macro_rules! create_level_macros {
 /// call it with `.await`. Opt-in behind the `async-log` feature.
 ///
 /// The global logger takes metadata directly when the message is a literal, and
-/// needs `@global` when the message is any other expression.
+/// needs `@global` when the message is any other expression. A trailing comma
+/// is accepted.
 ///
 /// ```no_run
 /// winston::create_async_level_macros!(error, warn, info, debug, trace);
@@ -429,32 +443,42 @@ macro_rules! create_level_macros {
 macro_rules! create_async_level_macros {
     ($($level:ident),* $(,)?) => {
         $(
-            $crate::paste::paste! {
-                #[macro_export]
-                macro_rules! [<$level _async>] {
-                    // Global logger, literal message and metadata. Precedes the
-                    // explicit logger arms, which match the same two tokens.
-                    ($message:literal, $meta:expr) => {
-                        $crate::log_async!($level, $message, $meta)
-                    };
-                    // Explicit logger, no metadata.
-                    ($logger:expr, $message:expr) => {
-                        $crate::log_async!($logger, $level, $message)
-                    };
-                    // Explicit logger, metadata expression.
-                    ($logger:expr, $message:expr, $meta:expr) => {
-                        $crate::log_async!($logger, $level, $message, $meta)
-                    };
-                    // Global logger, no metadata.
-                    ($message:expr) => {
-                        $crate::log_async!($level, $message)
-                    };
-                    // Global logger, metadata expression.
-                    (@global, $message:expr, $meta:expr) => {
-                        $crate::log_async!($level, $message, $meta)
-                    };
-                }
-            }
+            $crate::__async_level_macro!(($) $level);
         )*
+    };
+}
+
+// Twin of `__level_macro!` for `create_async_level_macros!`.
+#[cfg(feature = "async-log")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __async_level_macro {
+    (($d:tt) $level:ident) => {
+        $crate::paste::paste! {
+            #[macro_export]
+            macro_rules! [<$level _async>] {
+                // Global logger, literal message and metadata. Precedes the
+                // explicit logger arms, which match the same two tokens.
+                ($message:literal, $meta:expr $d(,)?) => {
+                    $crate::log_async!($level, $message, $meta)
+                };
+                // Explicit logger, no metadata.
+                ($logger:expr, $message:expr $d(,)?) => {
+                    $crate::log_async!($logger, $level, $message)
+                };
+                // Explicit logger, metadata expression.
+                ($logger:expr, $message:expr, $meta:expr $d(,)?) => {
+                    $crate::log_async!($logger, $level, $message, $meta)
+                };
+                // Global logger, no metadata.
+                ($message:expr $d(,)?) => {
+                    $crate::log_async!($level, $message)
+                };
+                // Global logger, metadata expression.
+                (@global, $message:expr, $meta:expr $d(,)?) => {
+                    $crate::log_async!($level, $message, $meta)
+                };
+            }
+        }
     };
 }

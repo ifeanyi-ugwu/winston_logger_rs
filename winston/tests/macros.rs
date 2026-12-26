@@ -509,3 +509,62 @@ mod raw_identifiers {
         assert_entries(&global, 3, &["type"]);
     }
 }
+
+mod calls_with_a_trailing_comma {
+    use super::common::MockTransport;
+    use logform::FinalizeExt;
+    use serial_test::serial;
+    use winston::{meta, Logger};
+
+    #[cfg(feature = "async-log")]
+    winston::create_async_level_macros!(warn);
+
+    #[test]
+    #[serial]
+    fn level_macros_accept_it() {
+        let global = super::global_transport();
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        let message = "variable";
+
+        info!(logger, "m",);
+        info!(logger, "m", meta!(id = 1),);
+        info!("global",);
+        info!("literal", meta!(id = 1),);
+        info!(@global, message, meta!(id = 1),);
+        logger.flush().unwrap();
+        winston::flush().unwrap();
+
+        assert_eq!(transport.log_count(), 2);
+        assert_eq!(global.log_count(), 3);
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    #[serial]
+    fn async_level_macros_accept_it() {
+        let global = super::global_transport();
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        let message = "variable";
+
+        futures::executor::block_on(async {
+            warn_async!(logger, "m",).await;
+            warn_async!(logger, "m", meta!(id = 1),).await;
+            warn_async!("global",).await;
+            warn_async!("literal", meta!(id = 1),).await;
+            warn_async!(@global, message, meta!(id = 1),).await;
+        });
+        logger.flush().unwrap();
+        winston::flush().unwrap();
+
+        assert_eq!(transport.log_count(), 2);
+        assert_eq!(global.log_count(), 3);
+    }
+}
