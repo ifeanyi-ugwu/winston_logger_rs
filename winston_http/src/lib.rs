@@ -345,8 +345,9 @@ impl Sender {
 ///
 /// It sends the structured entry, not the line a format rendered. It is
 /// [`Medium::Remote`], so by default a full queue drops the newest entry. Entries
-/// that wait in the queue go out in one request. A failed request is not retried
-/// here; wrap the transport in [`Retry`](winston_transport::Retry) for that.
+/// that wait in the queue go out together, up to 64 in one request. A failed request
+/// is not retried here; wrap the transport in [`Retry`](winston_transport::Retry) for
+/// that.
 ///
 /// It is [`Ingestible`] but has no query handle. An ingest handle shares the
 /// client, headers and runtime, sends each batch as one request and sends nothing
