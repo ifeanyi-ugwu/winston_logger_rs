@@ -230,6 +230,8 @@ test through a `WritableStream` use it as a dev-dependency. `winston_streams` pr
 `fan_out_to_ingests`, `ship_rotated_files`) are plain async loops that read one entry,
 batch and ingest, so they take no spawner. They no longer read ahead of the target. The
 receipt types (`DrainReceipt`, `FanOutStats`) and `content_id` stay in `winston_transport`.
+Only a completed drain yields a `DrainReceipt`. `FanOutStats` keeps each target's last
+error, and a source that fails part-way returns a `FanOutError` holding the stats so far.
 `FileRotateHandle::rotate_and_drain` returns a `FileDrain` holding a query source, and
 `winston_streams::readable` turns it into a stream.
 
