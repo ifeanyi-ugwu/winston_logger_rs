@@ -845,7 +845,9 @@ async fn close_route(route: Arc<Route>, done: Option<Reporter>) {
     match done {
         None => route.sink.close().await,
         Some(done) => {
-            mark_close(route.sink.close()).await;
+            // The other routes still have to be closed.
+            let close = async move { mark_close(route.sink.close()).await };
+            let _ = AssertUnwindSafe(close).catch_unwind().await;
             drop(done);
         }
     }

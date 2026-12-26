@@ -56,6 +56,7 @@ Releases before this file are recorded in the git tags and history.
 - Entries held while there is no transport are delivered when one is added, without waiting for another `log` or `flush` call.
 - `configure` no longer loses entries held while there is no transport.
 - Logging after `close` no longer blocks the caller for good once the queue fills.
+- A direct sink that panics in `close` no longer unwinds into the call closing it, or leaves the other transports open.
 - `flush` called from several threads no longer returns before the caller's own entries are written.
 - Macros from `create_level_macros!` called without metadata compile in expression position, such as a `match` arm.
 - `create_log_methods!` and `create_level_macros!` accept a trailing comma after the last level.

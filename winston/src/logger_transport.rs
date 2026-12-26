@@ -94,7 +94,8 @@ impl LoggerTransport {
     /// The entry is written before `log` returns, so it survives a crash that
     /// follows, and a slow sink slows the caller. Use it for a terminal. The
     /// overflow policy and queue capacity do not apply, and `on_error` is not
-    /// called: a failed write is counted in `failed_total`.
+    /// called: a failed write is counted in `failed_total`. A panic in `close` is
+    /// caught when a [`Logger`](crate::Logger) closes the sink.
     pub fn from_sink(sink: impl Sink<FormattedEntry> + 'static) -> Self {
         let mut this = Self::new::<FormattedEntry, _>(NoTransport);
         this.backend = Arc::new(Mutex::new(Some(Backend::Direct(Arc::new(sink)))));
