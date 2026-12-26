@@ -41,5 +41,6 @@ Releases before this file are recorded in the git tags and history.
 - Integers above `i64` range can be stored.
 - `flush` and `close` wait for writes to finish.
 - A `limit` of 0 returns nothing instead of everything.
+- A `limit` above `i64::MAX` no longer cuts the results short or panics, and a `start` above it returns nothing instead of an error.
 
 [Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_mongodb-v0.5.1...HEAD

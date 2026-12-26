@@ -678,3 +678,25 @@ async fn a_full_chunk_of_long_ids_is_deleted_in_time() {
         assert!(server.messages().await.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_limit_or_start_beyond_i64_is_applied() {
+    // More than the server's first batch of 101, which is all a negative limit returns.
+    const STORED: usize = 150;
+    for version in VERSIONS {
+        let server = Server::start(version).await;
+        let mut transport = server.transport();
+        transport.log_batch(entries(&["a"; STORED])).await.unwrap();
+
+        for limit in [usize::MAX, 1 << 63, (1 << 63) + 10] {
+            let query = LogQuery::all().limit(limit);
+            let found = read(&transport, &query).await.len();
+            assert_eq!(found, STORED, "{version}: limit {limit}");
+        }
+        let past_one = LogQuery::all().start(1).limit(usize::MAX);
+        let found = read(&transport, &past_one).await.len();
+        assert_eq!(found, STORED - 1, "{version}");
+        let past_all = LogQuery::all().start(1 << 63).limit(5);
+        assert!(read(&transport, &past_all).await.is_empty(), "{version}");
+    }
+}
