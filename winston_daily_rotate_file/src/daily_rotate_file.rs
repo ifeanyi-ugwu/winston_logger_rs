@@ -452,9 +452,9 @@ impl DailyRotateFileBuilder {
     ///
     /// When local clocks go back, files started in the repeated time keep the last
     /// date before the change and are numbered on, so that names stay in order. A new
-    /// file still starts whenever the pattern's output changes. With `%z` in a pattern
-    /// finer than an hour, such a name also shows the offset from before the change.
-    /// UTC dates avoid this.
+    /// file still starts whenever the pattern's output changes. With `%z` in the
+    /// pattern, such a name can also show the offset from before the change. UTC dates
+    /// avoid this.
     pub fn utc(mut self, utc: bool) -> Self {
         self.utc = utc;
         self
