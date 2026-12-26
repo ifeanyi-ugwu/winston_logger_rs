@@ -58,7 +58,14 @@ Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
 
 `Retry::new(transport, limit)` re-runs a failed `log`, `flush` or `log_batch` with
 doubling delays until it succeeds or `limit` passes, then returns the last error.
-Retries sleep the transport's worker thread, so pair it with a `Remote` transport.
+
+- `limit` covers a whole outage, not one call. Once it is spent, each call makes one
+  attempt until a write succeeds.
+- A `TransportError::permanent` error is returned without a retry.
+- The wait works on any executor and does not block it. It does hold the transport's
+  worker, so pair `Retry` with a `Remote` transport.
+- `limit` does not cut an attempt short. A transport that can hang needs its own timeout.
+- `initial_delay` (50 ms) and `max_delay` (5 s) tune the backoff.
 
 ## Copying between transports
 

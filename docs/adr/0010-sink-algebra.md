@@ -185,8 +185,12 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
   line, and an "N entries dropped" record on recovery.
 - **Errors go to an `on_error` hook**, defaulting to rate-limited stderr, and never
   through the logger. A failing console counts its own failure and does not report it.
-- **`Retry` is an opt-in wrapper** with a time limit. The builder warns on `Retry` plus
-  `Block`.
+- **`Retry` is an opt-in wrapper** with a time limit per outage. The window opens at the
+  first failure and every call shares it. Once it is spent, each call makes one attempt
+  until a write succeeds, so a full queue behind a dead endpoint does not hold `close` for
+  the limit once per entry. It does not retry a permanent error. The wait does not block
+  the executor and needs no particular runtime. The worker is held during the wait, so
+  under `Block` a producer waits for the rest of the window. Nothing checks for that pairing.
 - **`init_guarded` returns a `#[must_use]` guard** that flushes and closes on drop. A
   static is never dropped, so without the guard queued lines and buffered writer
   contents are lost at exit. `init` keeps returning `()`: a guard returned from it would
