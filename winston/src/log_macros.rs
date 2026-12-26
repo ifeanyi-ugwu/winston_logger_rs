@@ -10,6 +10,9 @@
 /// `metadata` is an expression such as `meta!(...)`. With the global logger and
 /// a metadata expression, a message that is a bare variable is read as the level
 /// of an explicit logger, so write `log!(@global, info, msg, fields)`.
+///
+/// # Panics
+/// The global logger forms panic if the global logger is not initialized.
 #[macro_export]
 macro_rules! log {
     // `@` starts no expression, so this arm cannot capture an explicit logger.
