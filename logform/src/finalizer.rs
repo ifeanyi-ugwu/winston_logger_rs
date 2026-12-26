@@ -12,9 +12,9 @@ pub struct FormattedEntry {
     /// The entry after the transforms ran. A [`Finalizer`] only borrows it, so
     /// rendering leaves it unchanged. Structured transports read this.
     pub info: LogInfo,
-    /// The terminal format's string, without a line ending: file and writer
-    /// transports add it. `None` when the pipeline has no terminal format or its
-    /// [`Finalizer`] returned `None`.
+    /// The terminal format's string. It should not end in a newline, because file
+    /// and writer transports add one. `None` when the pipeline has no terminal
+    /// format or that format produced no string.
     pub rendered: Option<String>,
 }
 
@@ -54,9 +54,9 @@ impl fmt::Display for FormattedEntry {
 /// [`printf`](crate::printf), [`logstash`](crate::logstash),
 /// [`pretty_print`](crate::pretty_print), and [`cli`](crate::cli).
 pub trait Finalizer: Send + Sync {
-    /// The text of one entry, without a line ending, which the transport adds.
-    /// `None` means the entry has no string form; it is still delivered. Changes to
-    /// the entry itself belong in a transform.
+    /// Renders one entry. Leave off the trailing newline, because file and writer
+    /// transports add one. `None` means the entry has no string form; it is still
+    /// delivered. Changes to the entry itself belong in a transform.
     fn finalize(&self, info: &LogInfo) -> Option<String>;
 }
 

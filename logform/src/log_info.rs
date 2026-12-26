@@ -66,9 +66,9 @@ impl LogInfo {
     /// Sets a metadata field and returns the entry. An existing key keeps its
     /// position and takes the new value.
     ///
-    /// A `None` value or a NaN float is stored as JSON null, so the key is still
-    /// present. For a type that only implements `Serialize`, convert it with
-    /// `serde_json::to_value` first. On a borrowed entry, use
+    /// A `None` value, a NaN or an infinite float is stored as JSON null, and the
+    /// key is still present. For a type that only implements `Serialize`, convert
+    /// it with `serde_json::to_value` first. With only a `&mut LogInfo`, use
     /// [`meta.insert`](Meta::insert).
     pub fn with_meta<K, V>(mut self, key: K, value: V) -> Self
     where
