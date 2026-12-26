@@ -37,6 +37,7 @@ Releases before this file are recorded in the git tags and history.
 - The minimum supported Rust version is 1.88.
 - **Breaking:** `config::*::levels` returns `u8` ranks, the type the level options of `winston` take.
 - **Breaking:** `with_color` and `with_colors` of `colorize` and `cli` accept anything that converts into a `serde_json::Value`, such as a plain string or a `config::*::colors` table. A colour converted with `.into()` in the call no longer compiles, since its target type is ambiguous; pass the value itself. Neither does a call that names the type parameter of `with_colors`.
+- **Breaking:** `log_info!` drops the `r#` of a raw identifier in the level and in keys: `r#type = 1` sets the key `type`, not `r#type`.
 
 ### Fixed
 
