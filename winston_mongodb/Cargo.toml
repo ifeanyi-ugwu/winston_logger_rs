@@ -31,9 +31,11 @@ testcontainers-modules = { version = "0.15.0", features = ["mongo"], optional = 
 container-tests = ["dep:testcontainers-modules"]
 
 [dev-dependencies]
+# Workspace crates are path only, so that publishing this crate does not wait
+# on its tests' dependencies.
 whatwg_streams.workspace = true
-winston_streams.workspace = true
+winston_streams = { path = "../winston_streams" }
 tokio = { version = "1.43.0", features = ["rt", "rt-multi-thread", "macros", "time"] }
-winston.workspace = true
+winston = { path = "../winston" }
 winston_file = { path = "../winston_file" }
 proptest = "1"

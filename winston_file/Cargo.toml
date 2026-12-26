@@ -20,6 +20,8 @@ serde_json = "1.0.145"
 winston_transport.workspace = true
 
 [dev-dependencies]
+# Path only: winston -> winston_file -> winston_streams -> winston is a cycle,
+# and a version here would block publishing.
 futures.workspace = true
 whatwg_streams.workspace = true
-winston_streams.workspace = true
+winston_streams = { path = "../winston_streams" }
