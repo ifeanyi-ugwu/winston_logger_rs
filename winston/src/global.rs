@@ -52,6 +52,10 @@ pub fn init_guarded(logger: Logger) -> Guard {
 
 /// Flushes and closes the global logger on drop, and waits for a close that a
 /// transport started. Returned by [`init_guarded`].
+///
+/// The drop waits as [`Logger::close`] does. If a transport hangs, it hangs too,
+/// also after a `close_async` on the logger that timed out. Dropping it inside a
+/// `futures` executor can panic.
 #[must_use = "dropping the guard closes the global logger; bind it to a variable that lives until exit"]
 pub struct Guard(());
 

@@ -177,8 +177,9 @@ There, `Logger::flush` and `query_blocking` return an error, and `close`,
 `remove_transport`, `configure` and the drop of the last handle return at once: each worker
 drains its queue and closes its transport when its route is dropped, and a direct sink's
 unfinished `close` moves to the spawner. The logger tracks these closes, and the next
-`flush` or `close` that can wait does. Dropping the last handle does not, so a caller that
-gave up on a hung transport is not held.
+`flush` or `close` that can wait does. That `close` seals the queue, so a
+suspended `log_async` cannot keep the worker alive. Dropping the last handle does not wait,
+so a caller that gave up on a hung transport is not held.
 
 Combinators:
 

@@ -618,7 +618,9 @@ impl Logger {
     /// Only calls on the worker's own thread are covered. Work that a transport
     /// moves to another thread, for example with `spawn_blocking`, waits for
     /// room like any other caller. If the transport then waits for that work and
-    /// the entry goes to the transport's own full queue, neither finishes.
+    /// the entry goes to the transport's own full queue, neither finishes. The
+    /// same holds for a transport that waits for a thread calling `flush`,
+    /// `close` or their async twins on the logger that feeds it.
     #[cfg_attr(
         feature = "async-log",
         doc = "",
@@ -657,6 +659,9 @@ impl Logger {
     ///   still awaiting room; partial delivery across transports is possible.
     /// - **No retry handle** — a cancelled `log_async` does not return the entry.
     ///
+    /// Closing the logger does not wait for a future still awaiting room. A
+    /// queue that closes meanwhile refuses its entry, which is not counted.
+    ///
     /// # From a transport
     ///
     /// A transport must not await this on a logger whose entries reach that
@@ -684,13 +689,19 @@ impl Logger {
     /// Synchronous flush: block until every transport has written the entries
     /// accepted so far and flushed. On a closed logger it waits for a close that
     /// is still in progress, whoever started it, and then returns `Ok`. If another
-    /// call can still send to a closing transport, such as a suspended
-    /// `log_async`, it returns once the accepted entries are written.
+    /// call still holds a closing transport's queue, such as a suspended
+    /// `log_async` or a second `flush`, it can return once the accepted entries
+    /// are written and flushed, before the transport is closed.
     ///
     /// Blocks the calling thread until the workers finish, so on an async
     /// runtime use [`flush_async`](Logger::flush_async). It never returns on a
     /// thread that a worker needs, such as a current-thread runtime that runs
     /// the workers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it has to wait inside a `futures` executor, such as
+    /// `futures::executor::block_on`, which cannot be nested.
     ///
     /// # Errors
     ///
@@ -728,11 +739,24 @@ impl Logger {
     /// Blocks the calling thread, and like [`flush`](Logger::flush) never returns
     /// on a thread that a worker needs.
     ///
-    /// If another call is closing the logger, this waits until every transport is
-    /// closed. That includes a close that a transport started and a
-    /// [`close_async`](Logger::close_async) whose future was dropped, so it waits
-    /// as long as a hung transport hangs. Dropping the last handle does not wait
-    /// for a close already in progress.
+    /// If another call is closing the logger, this waits for that close too,
+    /// including one that a transport started. After a
+    /// [`close_async`](Logger::close_async) whose future was dropped, for example
+    /// by a timeout, it waits for every transport that has a queue, for as long
+    /// as a hung transport hangs. A sink added with
+    /// [`from_sink`](LoggerTransport::from_sink) whose `close` was pending in that
+    /// future stays unclosed, and this does not wait for it.
+    ///
+    /// It does not wait for a [`remove_transport`](Logger::remove_transport) or
+    /// [`configure`](Logger::configure) that another thread is running. Dropping
+    /// the last handle does not wait for a close already in progress.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it has to wait inside a `futures` executor, such as
+    /// `futures::executor::block_on`, which cannot be nested. So do
+    /// `remove_transport`, `configure` and dropping the last handle. Await
+    /// `close_async` there.
     ///
     /// # From a transport
     ///
@@ -758,6 +782,10 @@ impl Logger {
 
     /// Async twin of [`close`](Logger::close). Like
     /// [`flush_async`](Logger::flush_async) it does not park the calling thread.
+    ///
+    /// Dropping the future stops the wait. Transports with a queue still close,
+    /// and a sink added with [`from_sink`](LoggerTransport::from_sink) whose
+    /// `close` is pending stays unclosed.
     ///
     /// Await it to the end before the last handle drops when the workers run on
     /// the current thread: dropping the last handle of an open logger closes it
@@ -826,13 +854,19 @@ impl Logger {
     /// is not registered. Blocks like [`close`](Logger::close). Called from a
     /// transport it does not wait, and the next `flush` or `close` that can wait
     /// does.
+    ///
+    /// A `log` running on another thread at the same moment can find the
+    /// transport's queue closed. That entry does not reach the transport and is
+    /// not counted.
     pub fn remove_transport(&self, handle: TransportHandle) -> bool {
         self.core.remove_transport(handle)
     }
 
     /// Replace the options that `new_options` sets and keep the rest. `None`
     /// removes every transport and keeps the format and levels. Closing the
-    /// replaced transports blocks like [`remove_transport`](Logger::remove_transport).
+    /// replaced transports blocks like [`remove_transport`](Logger::remove_transport),
+    /// and an entry logged on another thread at the same moment can miss both the
+    /// old transports and the new ones.
     ///
     /// Entries logged while there was no transport go to the new ones. Called
     /// from a transport, that does not wait for room either: what a full queue

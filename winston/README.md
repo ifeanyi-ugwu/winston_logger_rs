@@ -77,7 +77,8 @@ returns a guard that closes the global logger when it drops.
 handle of an open logger. `flush_async` and `close_async` yield instead, also while a
 queue is full, so they finish on a current-thread runtime that runs the workers. Await
 `close_async` before the last handle drops. The default spawner gives each worker its
-own thread; `Logger::builder().spawner(..)` puts workers on a runtime.
+own thread; `Logger::builder().spawner(..)` puts workers on a runtime. Inside a
+`futures` executor, such as `futures::executor::block_on`, the blocking calls panic.
 
 **Console is direct.** `stdout()` and `stderr()` write on the calling thread, so the
 line is out before `log` returns.
@@ -99,7 +100,8 @@ finish on their own. The next `flush` or `close` that can wait, or the guard fro
 
 Work that a transport moves to another thread, such as `spawn_blocking`, is not covered.
 It blocks on a full queue, and a transport that waits for work logging into its own full
-queue hangs.
+queue hangs. A transport also hangs if it waits for a thread that flushes or closes the
+logger that feeds it, for example a helper thread that its `close` joins.
 
 A transport that forwards entries to another logger should await `log_async` (feature
 `async-log`) and `flush_async`. Forwarding with `log` drops whatever the other queue has
