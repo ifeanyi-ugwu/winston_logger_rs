@@ -2,6 +2,7 @@ use super::Format;
 use crate::utils::ansi::strip;
 use crate::LogInfo;
 
+/// The colour-stripping transform, created by [`uncolorize`](crate::uncolorize()).
 #[derive(Clone)]
 pub struct Uncolorize {
     level: bool,
@@ -15,6 +16,7 @@ impl Default for Uncolorize {
 }
 
 impl Uncolorize {
+    /// Same as [`uncolorize`](crate::uncolorize()).
     pub fn new() -> Self {
         Self {
             level: true,
@@ -22,11 +24,13 @@ impl Uncolorize {
         }
     }
 
+    /// `false` leaves colour on the level. It is stripped by default.
     pub fn with_level(mut self, strip_level: bool) -> Self {
         self.level = strip_level;
         self
     }
 
+    /// `false` leaves colour on the message. It is stripped by default.
     pub fn with_message(mut self, strip_message: bool) -> Self {
         self.message = strip_message;
         self
@@ -49,13 +53,13 @@ impl Format<LogInfo> for Uncolorize {
 
 /// Strips ANSI colour from the level and the message.
 ///
-/// Both are stripped by default, and `with_level(false)` or `with_message(false)`
-/// leaves one alone. Metadata is not touched.
+/// Both are stripped by default, and the methods of [`Uncolorize`] leave one
+/// alone. Metadata is not touched.
 ///
 /// Only `ESC [`, digits and semicolons, `m` sequences are removed. Cursor
 /// movement, line erase and colon-separated parameters stay, so this does not
 /// sanitize untrusted text. It edits the entry, so it cannot remove colour that
-/// [`cli`](crate::cli) or a colourizing [`pretty_print`](crate::pretty_print)
+/// [`cli`](crate::cli()) or a colourizing [`pretty_print`](crate::pretty_print())
 /// adds while rendering.
 pub fn uncolorize() -> Uncolorize {
     Uncolorize::new()

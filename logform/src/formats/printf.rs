@@ -1,12 +1,14 @@
 use crate::{Finalizer, LogInfo};
 use std::sync::Arc;
 
+/// The closure-based terminal format, created by [`printf`](crate::printf()).
 #[derive(Clone)]
 pub struct Printf {
     template: Arc<dyn Fn(&LogInfo) -> String + Send + Sync>,
 }
 
 impl Printf {
+    /// Same as [`printf`](crate::printf()).
     pub fn new<T>(template_fn: T) -> Self
     where
         T: Fn(&LogInfo) -> String + Send + Sync + 'static,

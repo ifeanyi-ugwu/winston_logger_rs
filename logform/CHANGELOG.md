@@ -15,6 +15,7 @@ Releases before this file are recorded in the git tags and history.
 - `Option<F>` and `Arc<F>` can be used as formats.
 - `TimeZone` and `Timestamp::with_timezone`, for timestamps in local time.
 - `LogInfo::from_parts` and `LogInfo::extra_meta`.
+- The types behind the format functions, such as `Colorizer`, `Padder` and `CliFormat`, and `ChainedFormat` are exported, so they can be named and their methods are documented.
 
 ### Changed
 
@@ -34,9 +35,13 @@ Releases before this file are recorded in the git tags and history.
 - The `hidden` colour name is no longer accepted. `grey`, `gray`, `inverse` and space-separated lists are.
 - `logstash` writes `@timestamp` with millisecond precision and a `Z` suffix when it generates or converts one.
 - The minimum supported Rust version is 1.88.
+- **Breaking:** `config::*::levels` returns `u8` ranks, the type the level options of `winston` take.
+- **Breaking:** `with_color` and `with_colors` of `colorize` and `cli` accept anything that converts into a `serde_json::Value`, such as a plain string or a `config::*::colors` table. A colour converted with `.into()` in the call no longer compiles, since its target type is ambiguous; pass the value itself. Neither does a call that names the type parameter of `with_colors`.
+- **Breaking:** `log_info!` drops the `r#` of a raw identifier in the level and in keys: `r#type = 1` sets the key `type`, not `r#type`.
 
 ### Fixed
 
+- `log_info!` accepts a trailing comma after the last `key = value` pair.
 - Metadata named `level` or `message` no longer replaces the entry's own level or message in output.
 - `LogInfo::from_value` and parsing from a string keep the custom fields of `json` output.
 - Parsing the `[level] message {..}` form no longer cuts the message at the first brace or splits values on commas inside quotes.
@@ -45,6 +50,11 @@ Releases before this file are recorded in the git tags and history.
 - `simple` writes metadata in a fixed order.
 - `pad_levels` pads a level that `colorize` has already coloured.
 - `pad_levels` and `cli` pad a level outside their set, such as `notice` or `critical`, to the same column with at least one filler character. `cli` no longer writes `notice:message` without a space, and `pad_levels` no longer leaves the message of such a level untouched.
+- `metadata` no longer loses an entry already under its target key when that entry is excluded or not listed; it moves into the new object.
+- A `colorize` colour made only of unknown names no longer strips the colour from the level.
+- `colorize` reports non-string items in a colour array on stderr, and an array with nothing but such items no longer strips the colour from the level.
+- `pad_levels` and `cli` align level names with non-ASCII characters; the width was measured in bytes.
+- `logstash` keeps the fraction of a fractional epoch `timestamp`, to the nearest millisecond.
 
 ### Security
 

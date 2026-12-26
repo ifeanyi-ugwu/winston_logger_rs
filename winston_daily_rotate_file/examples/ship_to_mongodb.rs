@@ -59,7 +59,7 @@ async fn main() {
         Some(LoggerOptions::new().level("trace").format(json())),
         winston_mongodb::tokio_spawner(),
     );
-    logger.add_transport(drf);
+    logger.add_transport(drf).unwrap();
 
     // The Logger's global `json()` format serializes each entry to a JSON
     // line — that's what makes the rotated files round-trip through

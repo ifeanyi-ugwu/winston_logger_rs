@@ -1,3 +1,4 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! A logger that sends each entry to several independent transports. Each can have
 //! its own level, format and queue.
 //!
@@ -84,7 +85,10 @@ pub use global::{
 };
 /// Formats, from the `logform` crate.
 pub use logform as format;
-pub use logger::{FlushError, Logger, TransportHandle, TransportQueryResult};
+pub use logger::{
+    AddTransportError, FlushError, Logger, TransportBuilder, TransportHandle, TransportQueryResult,
+};
+pub use logger_builder::LoggerBuilder;
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
 pub use pipeline::{

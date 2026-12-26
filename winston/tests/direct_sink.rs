@@ -1,11 +1,14 @@
 mod common;
 
 use common::MockTransport;
+use futures::future::BoxFuture;
 use logform::{FormattedEntry, LogInfo};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use winston::{
-    default_spawner, Fanout, Logger, LoggerTransport, OverflowPolicy, Queued, Sink, WriteSink,
+    default_spawner, Fanout, Logger, LoggerTransport, Offer, OverflowPolicy, Queued, Sink,
+    WriteSink,
 };
 
 #[derive(Clone, Default)]
@@ -44,7 +47,7 @@ fn direct_route_honours_level_and_counts_dispatches() {
     let out = Shared::default();
     let transport = LoggerTransport::from_sink(WriteSink::new(out.clone())).with_level("warn");
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(transport);
+    let handle = logger.add_transport(transport).unwrap();
 
     logger.log(LogInfo::new("info", "skipped"));
     logger.log(LogInfo::new("error", "kept"));
@@ -65,7 +68,9 @@ fn direct_route_counts_failed_writes() {
         }
     }
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Broken)));
+    let handle = logger
+        .add_transport(LoggerTransport::from_sink(WriteSink::new(Broken)))
+        .unwrap();
 
     logger.log(LogInfo::new("info", "lost"));
 
@@ -91,9 +96,78 @@ fn a_fanout_of_closed_sinks_does_not_count_a_dispatch() {
     futures::executor::block_on(queue.close());
     let fanout = Fanout::new(vec![Arc::new(queue) as Arc<dyn Sink<FormattedEntry>>]);
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(LoggerTransport::from_sink(fanout));
+    let handle = logger
+        .add_transport(LoggerTransport::from_sink(fanout))
+        .unwrap();
 
     logger.log(LogInfo::new("info", "taken by no child"));
 
     assert_eq!(logger.transport_stats(handle).unwrap().dispatched_total, 0);
+}
+
+struct PanicsInClose {
+    /// Panic in `close` itself, not in the future it returns.
+    at_once: bool,
+}
+
+impl Sink<FormattedEntry> for PanicsInClose {
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        Offer::Accepted
+    }
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        if self.at_once {
+            panic!("sink close");
+        }
+        Box::pin(async { panic!("sink close") })
+    }
+}
+
+struct Closes(Arc<AtomicBool>);
+
+impl Sink<FormattedEntry> for Closes {
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        Offer::Accepted
+    }
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.0.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn a_direct_sink_that_panics_in_close_is_still_removed() {
+    common::finishes(|| {
+        for at_once in [false, true] {
+            let logger = Logger::builder().build();
+            let handle = logger
+                .add_transport(LoggerTransport::from_sink(PanicsInClose { at_once }))
+                .unwrap();
+
+            assert!(logger.remove_transport(handle));
+            assert!(logger.transport_stats(handle).is_none());
+        }
+    });
+}
+
+#[test]
+fn a_direct_sink_that_panics_in_close_leaves_the_others_closed() {
+    common::finishes(|| {
+        for at_once in [false, true] {
+            let closed = Arc::new(AtomicBool::new(false));
+            let logger = Logger::builder()
+                .transport(LoggerTransport::from_sink(PanicsInClose { at_once }))
+                .transport(LoggerTransport::from_sink(Closes(Arc::clone(&closed))))
+                .build();
+
+            logger.close();
+
+            assert!(closed.load(Ordering::SeqCst));
+        }
+    });
 }

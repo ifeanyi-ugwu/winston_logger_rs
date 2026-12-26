@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 /// Severity ranks: `error` 0 (most severe), `warn` 1, `info` 2, `debug` 3,
 /// `trace` 4.
-pub fn levels() -> HashMap<String, usize> {
+pub fn levels() -> HashMap<String, u8> {
     HashMap::from([
         ("error".to_string(), 0),
         ("warn".to_string(), 1),

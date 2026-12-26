@@ -572,7 +572,8 @@ impl Selection {
         let (filter, residual) = build_filter(query);
         let mut find = build_find_options(query);
         let mut skip = 0;
-        // Enforced here too: a limit of 0 is no limit to MongoDB.
+        // Enforced here too: a limit of 0 is no limit to MongoDB, and one beyond
+        // `i64` is not sent.
         let remaining = query.limit.unwrap_or(usize::MAX);
         if residual.is_some() {
             find.skip = None;
@@ -709,10 +710,11 @@ fn build_find_options(query: &LogQuery) -> FindOptions {
     let mut options = FindOptions::default();
 
     if let Some(start) = query.start {
-        options.skip = Some(start as u64);
+        // The driver sends it as an `i64`.
+        options.skip = Some((start as u64).min(i64::MAX as u64));
     }
     if let Some(limit) = query.limit {
-        options.limit = Some(limit as i64);
+        options.limit = i64::try_from(limit).ok();
     }
 
     let sort_direction = match query.order {
@@ -776,6 +778,17 @@ mod default_tests {
         let builder = MongoDBTransport::builder("mongodb://localhost", "db", "logs");
         let retry_limit = Duration::from_secs(30);
         assert!(builder.retry_window >= retry_limit + builder.connection.write_timeout);
+    }
+
+    #[test]
+    fn a_limit_or_start_beyond_i64_is_not_sent_as_written() {
+        let options = |query| build_find_options(&query);
+        assert_eq!(options(LogQuery::all().limit(usize::MAX)).limit, None);
+        assert_eq!(options(LogQuery::all().limit(20)).limit, Some(20));
+        assert_eq!(
+            options(LogQuery::all().start(usize::MAX)).skip,
+            Some(i64::MAX as u64)
+        );
     }
 }
 

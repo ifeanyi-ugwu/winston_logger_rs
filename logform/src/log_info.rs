@@ -215,7 +215,8 @@ impl LogInfo {
 /// format arguments, so use `format!` for those. Each value is any
 /// `Into<serde_json::Value>`. Keys are plain identifiers; use
 /// [`with_meta`](LogInfo::with_meta) for a key such as `"user.id"` or
-/// `"request-id"`. A repeated key keeps the last value.
+/// `"request-id"`. A raw identifier drops its `r#` in the level and in a key, so
+/// `r#type = 1` sets the key `type`. A repeated key keeps the last value.
 ///
 /// ```
 /// use logform::log_info;
@@ -227,16 +228,17 @@ impl LogInfo {
 #[macro_export]
 macro_rules! log_info {
     // Without metadata
-    ($level:ident, $msg:expr) => {{
-        $crate::LogInfo::new(stringify!($level), $msg)
+    ($level:ident, $msg:expr $(,)?) => {{
+        $crate::LogInfo::new(stringify!($level).trim_start_matches("r#"), $msg)
     }};
 
     // With metadata
-    ($level:ident, $msg:expr, $($key:ident = $value:expr),*) => {{
-        let mut log_entry = $crate::LogInfo::new(stringify!($level), $msg);
+    ($level:ident, $msg:expr, $($key:ident = $value:expr),+ $(,)?) => {{
+        let mut log_entry =
+            $crate::LogInfo::new(stringify!($level).trim_start_matches("r#"), $msg);
         $(
-            log_entry = log_entry.with_meta(stringify!($key), $value);
-        )*
+            log_entry = log_entry.with_meta(stringify!($key).trim_start_matches("r#"), $value);
+        )+
         log_entry
     }};
 }
@@ -392,6 +394,20 @@ mod tests {
         assert_eq!(log_info.meta["id"], json!(12345));
         assert_eq!(log_info.meta["status"], json!("pending"));
     }
+
+    #[test]
+    fn log_info_drops_the_raw_identifier_prefix() {
+        let entry = log_info!(r#try, "m", r#type = "x", plain = 1);
+        assert_eq!(entry.level, "try");
+        assert_eq!(entry.meta.keys().collect::<Vec<_>>(), ["type", "plain"]);
+    }
+
+    #[test]
+    fn log_info_accepts_a_trailing_comma() {
+        let entry = log_info!(info, "m", a = 1, b = 2,);
+        assert_eq!(entry.meta.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert!(log_info!(info, "m",).meta.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -413,7 +429,8 @@ mod display_tests {
             .with_meta("host", "example.com");
 
         let display = format!("{}", log);
-        // meta is a HashMap so key order isn't guaranteed — check parts separately
+        // serde_json sorts the keys unless the build enables its preserve_order
+        // feature, so compare parsed values.
         assert!(display.starts_with("ERROR Connection failed "));
         let json_part = &display["ERROR Connection failed ".len()..];
         let parsed: serde_json::Value = serde_json::from_str(json_part).unwrap();

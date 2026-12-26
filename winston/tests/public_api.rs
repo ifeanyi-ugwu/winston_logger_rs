@@ -2,7 +2,7 @@ mod common;
 
 use common::{wait_for_logs, MockTransport};
 use logform::{FinalizeExt, LogInfo};
-use winston::{log, Logger, LoggerOptions};
+use winston::{log, AddTransportError, Logger, LoggerOptions, LoggerTransport};
 
 #[test]
 fn test_logger_builder_api() {
@@ -93,7 +93,7 @@ fn test_add_transport_at_runtime() {
     let transport = MockTransport::new();
 
     // Add transport after creation
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
 
     log!(logger, info, "Runtime transport");
     wait_for_logs(&logger);
@@ -107,7 +107,7 @@ fn test_remove_transport_at_runtime() {
 
     let logger = Logger::builder() /*.add_transport(transport.clone())*/
         .build();
-    let transport_handle = logger.add_transport(transport.clone());
+    let transport_handle = logger.add_transport(transport.clone()).unwrap();
 
     log!(logger, info, "Before removal");
     wait_for_logs(&logger);
@@ -195,7 +195,7 @@ fn test_close_flushes_pending_logs() {
 fn test_default_logger_creation() {
     let logger = Logger::default();
     let transport = MockTransport::new();
-    logger.add_transport(transport.clone());
+    logger.add_transport(transport.clone()).unwrap();
 
     log!(logger, info, "Using default logger");
     wait_for_logs(&logger);
@@ -248,14 +248,28 @@ fn test_metadata_preservation() {
 }
 
 #[test]
-fn test_empty_message_filtered() {
+fn an_empty_message_is_delivered() {
     let transport = MockTransport::new();
     let logger = Logger::builder().transport(transport.clone()).build();
 
     log!(logger, info, "");
     wait_for_logs(&logger);
 
-    assert_eq!(transport.log_count(), 0);
+    let logs = transport.logs.lock().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].message, "");
+}
+
+#[cfg(feature = "async-log")]
+#[test]
+fn an_empty_message_is_delivered_by_log_async() {
+    let transport = MockTransport::new();
+    let logger = Logger::builder().transport(transport.clone()).build();
+
+    futures::executor::block_on(logger.log_async(LogInfo::new("info", "")));
+    wait_for_logs(&logger);
+
+    assert_eq!(transport.log_count(), 1);
 }
 
 /// A worker owns its transport, so a writer that cannot be shared between
@@ -281,4 +295,73 @@ fn a_writer_transport_accepts_a_writer_that_is_not_sync() {
     logger.log(LogInfo::new("info", "hello"));
     logger.flush().unwrap();
     assert!(total.recv().unwrap() > "hello".len());
+}
+
+#[test]
+fn the_builders_can_be_named() {
+    fn with_debug(builder: winston::LoggerBuilder) -> winston::LoggerBuilder {
+        builder.level("debug")
+    }
+    fn only_errors(builder: winston::TransportBuilder<'_>) -> winston::TransportBuilder<'_> {
+        builder.with_level("error")
+    }
+    let logger = with_debug(Logger::builder()).build();
+    let transport = MockTransport::new();
+    only_errors(logger.transport(transport.clone()))
+        .add()
+        .unwrap();
+
+    log!(logger, debug, "skipped");
+    log!(logger, error, "kept");
+    wait_for_logs(&logger);
+
+    assert_eq!(transport.log_count(), 1);
+}
+
+#[test]
+fn an_unfinished_builder_chain_is_a_warning() {
+    let logger = Logger::builder().build();
+    #[expect(unused_must_use)]
+    {
+        logger.transport(MockTransport::new()).with_level("info");
+    }
+    #[expect(unused_must_use)]
+    {
+        Logger::builder().level("info");
+    }
+}
+
+#[test]
+fn adding_to_a_closed_logger_is_an_error() {
+    let logger = Logger::builder().build();
+    logger.close();
+    let transport = LoggerTransport::new(MockTransport::new());
+
+    assert_eq!(
+        logger.add_transport(transport.clone()),
+        Err(AddTransportError::Closed)
+    );
+    assert_eq!(
+        logger.transport(MockTransport::new()).add(),
+        Err(AddTransportError::Closed)
+    );
+    // The refusal did not use the transport up.
+    assert!(Logger::builder().build().add_transport(transport).is_ok());
+}
+
+#[test]
+fn adding_an_attached_transport_again_is_an_error() {
+    let logger = Logger::builder().build();
+    let transport = LoggerTransport::new(MockTransport::new());
+    let handle = logger.add_transport(transport.clone()).unwrap();
+
+    assert_eq!(
+        logger.add_transport(transport.clone()),
+        Err(AddTransportError::AlreadyAttached)
+    );
+    assert!(logger.remove_transport(handle));
+    assert_eq!(
+        logger.add_transport(transport),
+        Err(AddTransportError::AlreadyAttached)
+    );
 }

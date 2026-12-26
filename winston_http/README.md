@@ -3,7 +3,7 @@
 ![Crates.io](https://img.shields.io/crates/v/winston_http)
 ![docs.rs](https://img.shields.io/docsrs/winston_http)
 
-A [winston](../winston) transport that POSTs log entries to an HTTP endpoint as JSON.
+A [winston](https://docs.rs/winston) transport that POSTs log entries to an HTTP endpoint as JSON.
 
 ```toml
 [dependencies]
@@ -72,7 +72,7 @@ In your own setup, point the URL at your collector.
 | Builder method | Meaning |
 |---|---|
 | `url` | Endpoint. Required. |
-| `headers` | Extra request headers, such as an API key. |
+| `headers` | Extra request headers, such as an API key. An `Authorization` entry replaces the credentials in the URL, which are otherwise sent as basic authentication. |
 | `timeout` | Per-request timeout. Defaults to 10 seconds. Keep it well below the `Retry` limit; see [Timeouts and Retry](#timeouts-and-retry). |
 | `configure_client` | A closure that adjusts the `reqwest::ClientBuilder`, for a private CA or a proxy. It is `reqwest` 0.12's type, so add that version to your dependencies. The transport applies it first, then turns redirects off and sets the timeout, so the closure cannot change either. |
 

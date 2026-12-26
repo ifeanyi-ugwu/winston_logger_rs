@@ -27,7 +27,7 @@
 //!
 //! ```ignore
 //! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-//! logger.add_transport(HttpTransport::builder().url("https://...").build()?);
+//! logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
 //! ```
 //!
 //! A current-thread runtime runs a request only while its thread is driving the
@@ -55,7 +55,7 @@
 
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{
-    header::{HeaderValue, RETRY_AFTER},
+    header::{HeaderMap, HeaderValue, RETRY_AFTER},
     redirect, Client, ClientBuilder,
 };
 use serde_json::Value;
@@ -195,12 +195,15 @@ type ConfigureClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>
 #[derive(Clone)]
 pub struct HttpTransportOptions {
     /// The endpoint every entry is POSTed to, as an absolute `http` or `https` URL.
-    /// Redirects are not followed, so give the final address.
+    /// Redirects are not followed, so give the final address. Credentials in the URL
+    /// (`https://user:password@host`) are sent as basic authentication, unless
+    /// [`headers`](HttpTransportOptions::headers) sets `Authorization`.
     pub url: String,
     /// Headers sent with every request, such as an API key. `Content-Type` is
     /// `application/json` unless this map sets its own, which is then the only one
     /// sent. Names and values are not checked at build: an invalid one makes every
-    /// write fail with a permanent error.
+    /// write fail with a permanent error. An `Authorization` entry replaces the
+    /// credentials in the URL.
     pub headers: Option<HashMap<String, String>>,
     /// Timeout for each request. Defaults to 10 seconds. It is applied after
     /// [`configure_client`](HttpTransportOptions::configure_client), so a timeout
@@ -238,9 +241,10 @@ impl Sender {
 
         let mut request = self.client.post(&self.url).body(body);
         if let Some(headers) = &self.headers {
-            for (key, value) in headers {
-                request = request.header(key, value);
-            }
+            let headers = HeaderMap::try_from(headers).map_err(TransportError::permanent)?;
+            // `headers` replaces the Authorization that reqwest derives from the URL;
+            // `header` would append a second one.
+            request = request.headers(headers);
         }
         let mut request = request
             .build()
@@ -578,7 +582,7 @@ pub type TokioSpawner =
 ///
 /// ```ignore
 /// let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-/// logger.add_transport(HttpTransport::builder().url("https://...").build()?);
+/// logger.add_transport(HttpTransport::builder().url("https://...").build()?)?;
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
@@ -1269,6 +1273,46 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(types, ["application/vnd.api+json"]);
+    }
+
+    #[tokio::test]
+    async fn an_authorization_header_replaces_the_credentials_in_the_url() {
+        for name in ["Authorization", "authorization"] {
+            let (port, seen) = scripted_server(vec![]);
+            let mut transport = HttpTransport::builder()
+                .url(&format!("http://u:p@127.0.0.1:{port}"))
+                .headers(HashMap::from([(name.to_string(), "Bearer x".to_string())]))
+                .build()
+                .unwrap();
+
+            transport.log(entry("a")).await.expect("log");
+
+            let seen = seen.lock().unwrap();
+            let sent: Vec<_> = seen[0]
+                .raw_headers
+                .iter()
+                .filter(|(k, _)| k == "authorization")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(sent, ["Bearer x"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_in_the_url_are_sent_as_basic_auth() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder()
+            .url(&format!("http://u:p@127.0.0.1:{port}"))
+            .headers(HashMap::from([("X-Other".to_string(), "1".to_string())]))
+            .build()
+            .unwrap();
+
+        transport.log(entry("a")).await.expect("log");
+
+        assert_eq!(
+            seen.lock().unwrap()[0].headers["authorization"],
+            "Basic dTpw"
+        );
     }
 
     #[test]

@@ -235,19 +235,24 @@ use serde_json::json;
 
 let colors = colorize()
     .with_all(true)
-    .with_color("error", json!("bold red"))
+    .with_color("error", "bold red")
     .with_color("audit", json!(["underline", "grey"]));
 
 let out = colors.transform(LogInfo::new("error", "boom")).unwrap();
 assert_eq!(out.level, "\x1b[1;31merror\x1b[0m");
 ```
 
+`with_color` and `with_colors` take plain strings, the colour tables in
+`logform::config` or `serde_json` values.
+
 A colour is a space-separated string or an array of names: `black`, `red`,
 `green`, `yellow`, `blue`, `magenta`, `cyan` and `white`, each also as
 `bright_red` and as a background, `on_red` and `on_bright_red`; `grey` and
 `gray` (bright black, foreground only); and the styles `bold`, `dim`,
 `italic`, `underline`, `blink`, `inverse` and `strikethrough`. An
-unknown name is reported on stderr and skipped. The default colours cover the `rust` and
+unknown name is reported on stderr and skipped, and a colour with no usable
+name leaves the level's colour as it was. An empty string or array removes the
+level's colour. The default colours cover the `rust` and
 `cli` level sets in `logform::config`.
 
 `colorize` always emits escape sequences. It sets no global state and ignores

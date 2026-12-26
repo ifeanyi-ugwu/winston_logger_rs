@@ -1,5 +1,7 @@
 use crate::{Finalizer, LogInfo};
 
+/// The `level: message` terminal format, created by [`simple`](crate::simple()).
+#[non_exhaustive]
 pub struct SimpleFormat;
 
 impl Finalizer for SimpleFormat {

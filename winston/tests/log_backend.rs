@@ -25,7 +25,7 @@ fn test_log_backend_basic_integration() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::info!("Info from log crate");
@@ -59,7 +59,7 @@ fn test_log_backend_level_filtering() {
                 .level("warn")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::trace!("Should be filtered");
@@ -94,7 +94,7 @@ fn test_log_backend_metadata_capture() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         ); // Use passthrough to preserve metadata
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::info!("Test message");
@@ -127,7 +127,7 @@ fn test_log_backend_with_format() {
                 .level("info")
                 .format(winston::format::json()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::info!("Formatted message");
@@ -156,7 +156,7 @@ fn test_log_backend_enabled_check() {
                 .level("error")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     // These should be filtered before reaching winston
@@ -192,7 +192,7 @@ fn test_log_backend_concurrent_logging() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     let handles: Vec<_> = (0..5)
@@ -232,7 +232,7 @@ fn test_log_backend_mixed_with_winston() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     // Use both log crate and winston
@@ -263,7 +263,7 @@ fn test_log_backend_with_key_values() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         ); // Use passthrough to preserve metadata
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::info!(target: "test", user_id = 123; "User logged in");
@@ -295,7 +295,7 @@ fn test_log_backend_flush() {
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
         );
-        winston::add_transport(transport.clone());
+        winston::add_transport(transport.clone()).unwrap();
     }
 
     log::info!("Test flush");

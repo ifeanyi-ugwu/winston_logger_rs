@@ -449,6 +449,12 @@ impl DailyRotateFileBuilder {
     /// This decides both the date in the name and when it changes, at UTC or local
     /// midnight for a daily pattern. It is needed for `%Z` in the date pattern. It does
     /// not affect timestamps inside entries, which come from the format.
+    ///
+    /// When local clocks go back, files started in the repeated time keep the last
+    /// date before the change and are numbered on, so that names stay in order. A new
+    /// file still starts whenever the pattern's output changes. With `%z` in the
+    /// pattern, such a name can also show the offset from before the change. UTC dates
+    /// avoid this.
     pub fn utc(mut self, utc: bool) -> Self {
         self.utc = utc;
         self

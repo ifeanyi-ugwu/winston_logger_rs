@@ -25,7 +25,18 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `LogQuery::order` takes an `Order`, which no longer converts from text or integers. Parse text with `str::parse`.
 - **Breaking:** `LogQuery::search_term` holds a `Pattern` instead of a `Regex`.
 - **Breaking:** A `limit` of 0 selects nothing. Leave the limit unset, or use `LogQuery::all`, for no limit.
+- **Breaking:** A time given alone with an offset (`12:30+02:00`), an offset alone (`UTC+07:00`, `Z+07`) and a compact time ending in `UTC+0200` or `Z+0200` are no longer accepted as query times. Give a full date and offset.
+- **Breaking:** `now`, `today`, `yesterday` and `tomorrow` no longer combine with other terms in a query time. Write `now -1 hour` as `-1 hour`, and `yesterday 2 hours` as `-1 day 2 hours`.
+- **Breaking:** In a query time, the count follows `last` and `next`: `last 2 weeks`, not `2 last weeks`.
+- Words in query times are accepted in any case.
+- **Breaking:** In query times, `today`, `yesterday` and `tomorrow` are the local midnight that starts that day, and a weekday name is the most recent such day. Use `now` or `1 day ago` for the old meaning of `today` and `yesterday`.
 - The minimum supported Rust version is 1.88.
+
+### Fixed
+
+- A query time without an offset uses the local offset of the date it names, not the one in force now.
+- Relative query times are no longer a day off when the local and UTC dates differ.
+- A count too large for a query time is an error instead of a panic.
 
 ### Removed
 

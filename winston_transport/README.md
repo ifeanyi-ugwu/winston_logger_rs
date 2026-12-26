@@ -3,7 +3,7 @@
 ![Crates.io](https://img.shields.io/crates/v/winston_transport)
 ![docs.rs](https://img.shields.io/docsrs/winston_transport)
 
-The traits a [winston](../winston) log destination implements, plus the pieces that
+The traits a [winston](https://docs.rs/winston) log destination implements, plus the pieces that
 build on them: query types, a retry wrapper and the helpers that copy entries from
 one transport to another. It has no dependency on the logger or on a streams library.
 
@@ -109,11 +109,11 @@ source to several targets and reports what each received, with its last error;
 Those two are the only sources of a receipt, which
 `MongoDBConsumeToken::delete_consumed` requires before it deletes. `content_id` derives
 a stable key so an idempotent target can absorb a re-ship. The delivery model is
-at-least-once; see the [`proxy`](src/proxy.rs) module docs.
+at-least-once; see the [`proxy`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston_transport/src/proxy.rs) module docs.
 
 ## Streams
 
-Adapters to WHATWG streams live in [`winston_streams`](../winston_streams).
+Adapters to WHATWG streams live in [`winston_streams`](https://github.com/ifeanyi-ugwu/winston_logger_rs/tree/main/winston_streams).
 
 ## License
 

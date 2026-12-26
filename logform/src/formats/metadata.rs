@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use super::Format;
 
+/// The metadata-gathering transform, created by [`metadata`](crate::metadata()).
 pub struct MetadataFormat {
     key: String,
     fill_except: HashSet<String>,
@@ -16,6 +17,7 @@ impl Default for MetadataFormat {
 }
 
 impl MetadataFormat {
+    /// Same as [`metadata`](crate::metadata()).
     pub fn new() -> Self {
         MetadataFormat {
             key: "metadata".to_string(),
@@ -24,16 +26,22 @@ impl MetadataFormat {
         }
     }
 
+    /// Renames the target key from `metadata`.
     pub fn with_key(mut self, key: &str) -> Self {
         self.key = key.to_string();
         self
     }
 
+    /// Leaves these entries at the top level. It wins over
+    /// [`with_fill_with`](Self::with_fill_with) for a key named in both, and each call
+    /// replaces the list.
     pub fn with_fill_except(mut self, keys: Vec<&str>) -> Self {
         self.fill_except = keys.into_iter().map(String::from).collect();
         self
     }
 
+    /// Moves only these entries. An empty list means all, and each call replaces the
+    /// list.
     pub fn with_fill_with(mut self, keys: Vec<&str>) -> Self {
         self.fill_with = keys.into_iter().map(String::from).collect();
         self
@@ -50,8 +58,11 @@ impl Format<LogInfo> for MetadataFormat {
         let mut metadata = serde_json::Map::new();
         let mut kept = crate::Meta::new();
         for (key, value) in std::mem::take(&mut info.meta) {
-            let moves = !self.fill_except.contains(key.as_ref())
-                && (self.fill_with.is_empty() || self.fill_with.contains(key.as_ref()));
+            // The object is stored under `self.key`, so an entry left there
+            // would be overwritten.
+            let moves = key.as_ref() == self.key
+                || (!self.fill_except.contains(key.as_ref())
+                    && (self.fill_with.is_empty() || self.fill_with.contains(key.as_ref())));
             if moves {
                 metadata.insert(key.into_owned(), value);
             } else {
@@ -68,17 +79,17 @@ impl Format<LogInfo> for MetadataFormat {
 /// Moves metadata entries into one JSON object stored under a single key,
 /// `metadata` by default. The entry's level and message stay where they are.
 ///
-/// - `with_key(key)` renames the target key.
-/// - `with_fill_with(keys)` moves only these entries. An empty list means all.
-/// - `with_fill_except(keys)` leaves these at the top level, and wins over
-///   `with_fill_with` for a key named in both.
+/// The methods of [`MetadataFormat`] rename the key and select the entries. Listed
+/// keys that are absent are ignored. The object is added even when it is empty.
 ///
-/// Each call to one of the list methods replaces that list, and listed keys that
-/// are absent are ignored. The object is added even when it is empty.
+/// An entry already under the target key moves into the object under its own
+/// name, even if it is excluded or not listed, because the object takes its
+/// place. Applying the format twice with one key therefore nests the first
+/// object inside the second.
 ///
 /// A `timestamp` added by an earlier step is moved too, and
-/// [`logstash`](crate::logstash) then does not find it. Run
-/// [`timestamp`](crate::timestamp) after this format, or exclude `timestamp`.
+/// [`logstash`](crate::logstash()) then does not find it. Run
+/// [`timestamp`](crate::timestamp()) after this format, or exclude `timestamp`.
 pub fn metadata() -> MetadataFormat {
     MetadataFormat::new()
 }
@@ -208,5 +219,22 @@ mod tests {
             result.meta.get("key3"),
             Some(&Value::String("value3".to_string()))
         );
+    }
+
+    #[test]
+    fn an_entry_already_under_the_target_key_is_not_lost() {
+        for (key, format) in [
+            ("metadata", metadata().with_fill_with(vec!["a"])),
+            ("metadata", metadata().with_fill_except(vec!["metadata"])),
+            ("metadata", metadata()),
+            ("ctx", metadata().with_key("ctx").with_fill_with(vec!["a"])),
+        ] {
+            let info = LogInfo::new("info", "m")
+                .with_meta("a", 1)
+                .with_meta(key, "keep");
+            let out = format.transform(info).unwrap();
+            assert_eq!(out.meta[key], serde_json::json!({"a": 1, key: "keep"}));
+            assert_eq!(out.meta.len(), 1);
+        }
     }
 }

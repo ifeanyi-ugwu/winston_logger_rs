@@ -31,11 +31,13 @@ fn with_a_full_queue<F: Future<Output = ()>>(
         });
         let logger = Logger::builder().spawner(spawner).build();
         for transport in [transport, MockTransport::new()] {
-            logger.add_transport(
-                LoggerTransport::new(transport)
-                    .with_queue_capacity(2)
-                    .with_overflow_policy(OverflowPolicy::Block),
-            );
+            logger
+                .add_transport(
+                    LoggerTransport::new(transport)
+                        .with_queue_capacity(2)
+                        .with_overflow_policy(OverflowPolicy::Block),
+                )
+                .unwrap();
         }
         logger.log(LogInfo::new("info", "a"));
         logger.log(LogInfo::new("info", "b"));

@@ -287,10 +287,16 @@ pub(crate) struct Route {
     pub(crate) renders: bool,
 }
 
+/// For a caller of [`build_route`] that cannot return the refusal.
+pub(crate) fn report_skipped() {
+    report(format_args!(
+        "[winston] a transport that is already attached was skipped"
+    ));
+}
+
 /// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
 /// wire its mailbox at the transport's `queue_capacity`. Returns `None` if the
-/// transport's worker builder was already consumed (e.g. a duplicate add), which
-/// is reported.
+/// transport's worker builder was already consumed (e.g. a duplicate add).
 pub(crate) fn build_route(
     spawn_fn: &SpawnFn,
     stats_map: &TransportStatsMap,
@@ -306,12 +312,7 @@ pub(crate) fn build_route(
     let capacity = transport.queue_capacity();
     let on_error = transport.error_hook().cloned();
     let renders = transport.renders();
-    let Some(backend) = transport.take_backend() else {
-        report(format_args!(
-            "[winston] a transport that is already attached was skipped"
-        ));
-        return None;
-    };
+    let backend = transport.take_backend()?;
 
     let stats = stats_map
         .write()
@@ -702,12 +703,9 @@ impl Routing {
         }
     }
 
-    /// Empty-message gate, holding with no transport, dispatch. `Err` returns
-    /// the entry when this routing has no transport and a newer one does.
+    /// Holds the entry while there is no transport, else dispatches it. `Err`
+    /// returns the entry when this routing has no transport and a newer one does.
     pub(crate) fn process_entry(&self, entry: Arc<LogInfo>) -> Result<(), Arc<LogInfo>> {
-        if entry.message.is_empty() && entry.meta.is_empty() {
-            return Ok(());
-        }
         if self.routes.is_empty() {
             return self.hold.push(entry);
         }
@@ -721,9 +719,6 @@ impl Routing {
         &self,
         entry: Arc<LogInfo>,
     ) -> Result<(), Arc<LogInfo>> {
-        if entry.message.is_empty() && entry.meta.is_empty() {
-            return Ok(());
-        }
         if self.routes.is_empty() {
             return self.hold.push(entry);
         }
@@ -850,7 +845,9 @@ async fn close_route(route: Arc<Route>, done: Option<Reporter>) {
     match done {
         None => route.sink.close().await,
         Some(done) => {
-            mark_close(route.sink.close()).await;
+            // The other routes still have to be closed.
+            let close = async move { mark_close(route.sink.close()).await };
+            let _ = AssertUnwindSafe(close).catch_unwind().await;
             drop(done);
         }
     }

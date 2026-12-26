@@ -115,7 +115,9 @@ fn a_logger_transport_that_emits_on_a_full_queue_does_not_wait_for_itself() {
         }),
     };
     let logger = Arc::new(Logger::builder().build());
-    let handle = logger.add_transport(LoggerTransport::new(transport).with_queue_capacity(1));
+    let handle = logger
+        .add_transport(LoggerTransport::new(transport).with_queue_capacity(1))
+        .unwrap();
     let subscriber = tracing_subscriber::registry().with(Arc::clone(&logger).layer());
     dispatch.set(Dispatch::new(subscriber)).unwrap();
 

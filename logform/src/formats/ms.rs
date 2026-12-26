@@ -4,10 +4,7 @@ use std::time::Instant;
 
 use super::Format;
 
-/// Adds the time since the previous entry through this instance as `ms`, in
-/// whole milliseconds with a `+` and `ms` suffix (`+250ms`). The first entry
-/// reads `+0ms`. JS logform humanizes the value (`+2s`); this crate keeps one
-/// unit so the value can be parsed back.
+/// The elapsed-time transform, created by [`ms`](crate::ms()).
 pub struct MsFormat {
     prev_time: Mutex<Option<Instant>>,
 }
@@ -19,6 +16,7 @@ impl Default for MsFormat {
 }
 
 impl MsFormat {
+    /// Same as [`ms`](crate::ms()).
     pub fn new() -> Self {
         MsFormat {
             prev_time: Mutex::new(None),
@@ -53,8 +51,9 @@ impl Format<LogInfo> for MsFormat {
 /// string such as `+250ms`. The first entry reads `+0ms`.
 ///
 /// The value is in whole milliseconds, truncated, and is never converted to a
-/// larger unit. An existing `ms` entry is overwritten. The time is measured on a
-/// monotonic clock when the entry is formatted, not from its `timestamp`.
+/// larger unit, where JS `logform` writes `+2s`. An existing `ms` entry is
+/// overwritten. The time is measured on a monotonic clock when the entry is
+/// formatted, not from its `timestamp`.
 ///
 /// Each call to `ms()` has its own state, so an instance shared between loggers
 /// or threads measures across all of them. End the pipeline with

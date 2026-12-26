@@ -71,16 +71,22 @@ fn setup(spawner: SpawnFn, action: Action) -> Setup {
     let logger = Logger::builder().spawner(spawner).build();
     let mut handles = Vec::new();
     for (action, seen) in [Some(action), None].into_iter().zip(&seen) {
-        handles.push(logger.add_transport(Acting {
-            action,
-            seen: Arc::clone(seen),
-            closed: closed_tx.clone(),
-        }));
+        handles.push(
+            logger
+                .add_transport(Acting {
+                    action,
+                    seen: Arc::clone(seen),
+                    closed: closed_tx.clone(),
+                })
+                .unwrap(),
+        );
     }
     handles.push(
-        logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Flushes(
-            Arc::clone(&direct_flushes),
-        )))),
+        logger
+            .add_transport(LoggerTransport::from_sink(WriteSink::new(Flushes(
+                Arc::clone(&direct_flushes),
+            ))))
+            .unwrap(),
     );
     Setup {
         logger,

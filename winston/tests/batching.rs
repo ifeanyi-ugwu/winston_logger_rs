@@ -123,16 +123,18 @@ fn a_failed_batch_counts_every_entry_and_reports_once() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let reports = Arc::new(Mutex::new(Vec::new()));
     let logger = Logger::builder().build();
-    let handle = logger.add_transport(
-        LoggerTransport::new(Rejecting {
-            gate: Mutex::new(gate),
-            calls: Arc::clone(&calls),
-        })
-        .on_error({
-            let reports = Arc::clone(&reports);
-            move |op, _| reports.lock().unwrap().push(op)
-        }),
-    );
+    let handle = logger
+        .add_transport(
+            LoggerTransport::new(Rejecting {
+                gate: Mutex::new(gate),
+                calls: Arc::clone(&calls),
+            })
+            .on_error({
+                let reports = Arc::clone(&reports);
+                move |op, _| reports.lock().unwrap().push(op)
+            }),
+        )
+        .unwrap();
 
     for i in 0..10 {
         logger.log(LogInfo::new("info", format!("e{i}")));

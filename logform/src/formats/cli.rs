@@ -2,6 +2,7 @@ use super::{colorize::Colorizer, pad_levels::Padder, Format};
 use crate::{config, Finalizer, LogInfo};
 use std::collections::HashSet;
 
+/// The terminal line format, created by [`cli`](crate::cli()).
 #[derive(Clone)]
 pub struct CliFormat {
     colorizer: Colorizer,
@@ -15,6 +16,7 @@ impl Default for CliFormat {
 }
 
 impl CliFormat {
+    /// Same as [`cli`](crate::cli()).
     pub fn new() -> Self {
         let levels: HashSet<String> = config::common_levels().into_keys().collect();
         let padder = Padder::new().with_levels(levels);
@@ -23,40 +25,56 @@ impl CliFormat {
         CliFormat { colorizer, padder }
     }
 
+    /// Replaces the levels that set the padding width, as
+    /// [`Padder::with_levels`](crate::Padder::with_levels) does. It affects padding
+    /// only, so a custom level also needs a colour.
     pub fn with_levels(mut self, levels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.padder = self.padder.with_levels(levels);
         self
     }
 
+    /// Replaces the padding filler, as
+    /// [`Padder::with_filler`](crate::Padder::with_filler) does.
     pub fn with_filler(mut self, filler: impl Into<String>) -> Self {
         self.padder = self.padder.with_filler(filler);
         self
     }
 
+    /// Colours the level and the message, as
+    /// [`Colorizer::with_all`](crate::Colorizer::with_all) does.
     pub fn with_all(mut self, all: bool) -> Self {
         self.colorizer = self.colorizer.with_all(all);
         self
     }
 
+    /// Whether the level is coloured, as
+    /// [`Colorizer::with_level`](crate::Colorizer::with_level) does.
     pub fn with_level(mut self, level: bool) -> Self {
         self.colorizer = self.colorizer.with_level(level);
         self
     }
 
+    /// Whether the message is coloured, as
+    /// [`Colorizer::with_message`](crate::Colorizer::with_message) does.
     pub fn with_message(mut self, message: bool) -> Self {
         self.colorizer = self.colorizer.with_message(message);
         self
     }
 
-    pub fn with_colors<T: IntoIterator<Item = (String, serde_json::Value)>>(
-        mut self,
-        colors: T,
-    ) -> Self {
+    /// Adds or replaces the colours of several levels, as
+    /// [`Colorizer::with_colors`](crate::Colorizer::with_colors) does.
+    pub fn with_colors<L, C>(mut self, colors: impl IntoIterator<Item = (L, C)>) -> Self
+    where
+        L: Into<String>,
+        C: Into<serde_json::Value>,
+    {
         self.colorizer = self.colorizer.with_colors(colors);
         self
     }
 
-    pub fn with_color(mut self, level: &str, color: serde_json::Value) -> Self {
+    /// Adds or replaces the colour of one level, as
+    /// [`Colorizer::with_color`](crate::Colorizer::with_color) does.
+    pub fn with_color(mut self, level: &str, color: impl Into<serde_json::Value>) -> Self {
         self.colorizer = self.colorizer.with_color(level, color);
         self
     }
@@ -77,14 +95,9 @@ impl Finalizer for CliFormat {
 /// `info:    ready`. The space after the colon is the padding. Metadata is not
 /// printed.
 ///
-/// It combines [`pad_levels`](crate::pad_levels) and
-/// [`colorize`](crate::colorize) with their defaults: the level is coloured and
-/// the message is not.
-///
-/// - `with_levels` and `with_filler` affect padding only, so a custom level also
-///   needs a colour.
-/// - `with_color`, `with_colors`, `with_level`, `with_message` and `with_all`
-///   affect colour.
+/// It combines [`pad_levels`](crate::pad_levels()) and
+/// [`colorize`](crate::colorize()) with their defaults: the level is coloured and
+/// the message is not. The methods of [`CliFormat`] configure both.
 ///
 /// Colour does not depend on `NO_COLOR` or on whether the output is a terminal.
 /// The entry's own level and message stay unmodified, so structured transports
@@ -159,5 +172,14 @@ mod tests {
             transformed,
             "\x1b[34minfo\x1b[0m:\x1b[34m**Another test message\x1b[0m".to_string()
         );
+    }
+
+    #[test]
+    fn built_in_colour_tables_are_accepted_as_they_are() {
+        let out = cli()
+            .with_colors(crate::config::syslog::colors())
+            .finalize(&LogInfo::new("alert", "m"))
+            .unwrap();
+        assert!(out.contains("\x1b[33malert\x1b[0m"), "{out:?}");
     }
 }

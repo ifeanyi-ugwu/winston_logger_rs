@@ -3,6 +3,8 @@ use serde_json::{json, Map, Value};
 
 use crate::{Finalizer, LogInfo};
 
+/// The Logstash terminal format, created by [`logstash`](crate::logstash()).
+#[non_exhaustive]
 pub struct LogstashFormat;
 
 /// Epoch values at or above this are milliseconds, below it seconds. As
@@ -23,6 +25,17 @@ fn epoch_to_rfc3339(value: i64) -> Option<String> {
     at.map(rfc3339)
 }
 
+fn epoch_float_to_rfc3339(value: f64) -> Option<String> {
+    let millis = if value.abs() >= EPOCH_MILLIS_THRESHOLD as f64 {
+        value
+    } else {
+        value * 1000.0
+    };
+    // Rounded because a decimal fraction times 1000 can fall just short of the
+    // whole millisecond.
+    DateTime::<Utc>::from_timestamp_millis(millis.round() as i64).map(rfc3339)
+}
+
 impl Finalizer for LogstashFormat {
     fn finalize(&self, info: &LogInfo) -> Option<String> {
         // `@timestamp` comes from the `timestamp` entry: a string as is, an
@@ -32,8 +45,10 @@ impl Finalizer for LogstashFormat {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Number(num)) => num
                 .as_i64()
-                .or_else(|| num.as_f64().map(|f| f as i64))
-                .and_then(epoch_to_rfc3339)
+                .map_or_else(
+                    || num.as_f64().and_then(epoch_float_to_rfc3339),
+                    epoch_to_rfc3339,
+                )
                 .unwrap_or_else(|| rfc3339(Utc::now())),
             _ => rfc3339(Utc::now()),
         };
@@ -72,7 +87,7 @@ impl Finalizer for LogstashFormat {
 ///   [`Timestamp`](crate::Timestamp) pattern may not be a date Logstash parses.
 /// - A number is a Unix epoch, read as seconds when its magnitude is below
 ///   100,000,000,000 and as milliseconds from there up, and written as RFC 3339 in
-///   UTC.
+///   UTC. A fractional number is kept to the nearest millisecond.
 /// - A missing entry, another type or an out-of-range number gives the current
 ///   time.
 ///
@@ -188,5 +203,17 @@ mod tests {
         assert!(DateTime::parse_from_rfc3339(ts).is_ok());
 
         assert_eq!(parsed["@fields"]["user_id"], "1234");
+    }
+
+    #[test]
+    fn a_fractional_epoch_keeps_its_milliseconds() {
+        for (value, expected) in [
+            (json!(1_714_564_800.123), "2024-05-01T12:00:00.123Z"),
+            (json!(1_714_564_800_123.7), "2024-05-01T12:00:00.124Z"),
+            (json!(-1.5), "1969-12-31T23:59:58.500Z"),
+            (json!(1_714_564_800.0), "2024-05-01T12:00:00.000Z"),
+        ] {
+            assert_eq!(stamp_of(value.clone()), expected, "{value}");
+        }
     }
 }

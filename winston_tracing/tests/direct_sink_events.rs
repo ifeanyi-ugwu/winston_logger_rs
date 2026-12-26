@@ -29,7 +29,9 @@ impl io::Write for NoisyWriter {
 fn a_writers_events_do_not_come_back_through_the_layer() {
     let neighbour = Recorder::default();
     let logger = Arc::new(Logger::builder().build());
-    let handle = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(NoisyWriter)));
+    let handle = logger
+        .add_transport(LoggerTransport::from_sink(WriteSink::new(NoisyWriter)))
+        .unwrap();
     tracing_subscriber::registry()
         .with(Arc::clone(&logger).layer())
         .with(neighbour.clone())

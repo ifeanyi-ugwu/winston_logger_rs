@@ -49,6 +49,7 @@ impl<I, F: Format<I> + ?Sized> Format<I> for std::sync::Arc<F> {
     }
 }
 
+/// Two formats run in sequence, created by [`Format::chain`].
 pub struct ChainedFormat<F1, F2> {
     first: F1,
     next: F2,

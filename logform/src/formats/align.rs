@@ -1,6 +1,8 @@
 use super::Format;
 use crate::LogInfo;
 
+/// The tab-prefixing transform, created by [`align`](crate::align()).
+#[non_exhaustive]
 pub struct AlignFormat;
 
 impl Format<LogInfo> for AlignFormat {

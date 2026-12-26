@@ -3,17 +3,7 @@ use crate::utils::ansi::{self, Style};
 use crate::{config, LogInfo};
 use std::collections::HashMap;
 
-/// Colours the level and, optionally, the message by level name.
-///
-/// Escape sequences are always emitted, whether or not stdout is a terminal and
-/// regardless of `NO_COLOR`; wrap the format in a condition of your own, or
-/// follow it with [`uncolorize`](crate::uncolorize), to drop them. Nothing
-/// process-wide is touched.
-///
-/// A colour is a whitespace-separated list of names, such as `"bold red"`, or a
-/// JSON array of such strings. The level is looked up with any colour already
-/// on it removed, so a second `colorize` or a following `pad_levels` still
-/// finds the original name.
+/// The colouring transform, created by [`colorize`](crate::colorize()).
 #[derive(Clone)]
 pub struct Colorizer {
     all_colors: HashMap<String, Style>,
@@ -29,6 +19,8 @@ impl Default for Colorizer {
 }
 
 impl Colorizer {
+    /// Colours the level only, with the default colours of
+    /// [`colorize`](crate::colorize()).
     pub fn new() -> Self {
         let mut colorizer = Self {
             all_colors: HashMap::new(),
@@ -37,60 +29,72 @@ impl Colorizer {
             message: false,
         };
         for (level, color) in config::common_colors() {
-            colorizer.set(level, &color);
+            colorizer.add(level, color.into());
         }
         colorizer
     }
 
+    /// `true` colours the level and the message, whatever [`with_level`](Self::with_level)
+    /// and [`with_message`](Self::with_message) say.
     pub fn with_all(mut self, all: bool) -> Self {
         self.all = all;
         self
     }
 
+    /// Whether the level is coloured. It is by default.
     pub fn with_level(mut self, level: bool) -> Self {
         self.level = level;
         self
     }
 
+    /// Whether the message is coloured, with the level's colour. It is not by default.
     pub fn with_message(mut self, message: bool) -> Self {
         self.message = message;
         self
     }
 
-    pub fn with_colors<T: IntoIterator<Item = (String, serde_json::Value)>>(
-        mut self,
-        colors: T,
-    ) -> Self {
+    /// Adds or replaces the colours of several levels, as
+    /// [`with_color`](Self::with_color) does for one, and keeps the other defaults.
+    /// The [`config`](crate::config) colour tables can be passed as they are.
+    pub fn with_colors<L, C>(mut self, colors: impl IntoIterator<Item = (L, C)>) -> Self
+    where
+        L: Into<String>,
+        C: Into<serde_json::Value>,
+    {
         for (level, color) in colors {
-            self.add(level, color);
+            self.add(level.into(), color.into());
         }
         self
     }
 
-    pub fn with_color(mut self, level: &str, color: serde_json::Value) -> Self {
-        self.add(level.to_string(), color);
+    /// Adds or replaces the colour of one level and keeps the other defaults.
+    ///
+    /// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
+    /// JSON array of such strings. Names are case-insensitive, and the
+    /// [crate root](crate) lists them. An unknown name is reported on stderr and
+    /// skipped, and a colour with no usable name leaves the level's colour as it was.
+    /// An empty string or array removes the level's colour.
+    pub fn with_color(mut self, level: &str, color: impl Into<serde_json::Value>) -> Self {
+        self.add(level.to_string(), color.into());
         self
     }
 
     fn add(&mut self, level: String, color: serde_json::Value) {
-        match color {
-            serde_json::Value::String(spec) => self.set(level, &spec),
-            serde_json::Value::Array(names) => {
-                let spec: Vec<&str> = names.iter().filter_map(|v| v.as_str()).collect();
-                self.set(level, &spec.join(" "));
+        let (style, rejected) = parse_color(&color);
+        for part in &rejected {
+            match part {
+                Rejected::Name(name) => eprintln!(
+                    "[logform::colorize] unknown color '{name}' for level '{level}'. Skipping."
+                ),
+                Rejected::Value(value) => eprintln!(
+                    "[logform::colorize] invalid color for level '{level}': {value}. Skipping."
+                ),
             }
-            other => eprintln!(
-                "[logform::colorize] invalid color for level '{level}': {other}. Skipping."
-            ),
         }
-    }
-
-    fn set(&mut self, level: String, spec: &str) {
-        let (style, unknown) = Style::parse(spec);
-        for name in unknown {
-            eprintln!("[logform::colorize] unknown color '{name}' for level '{level}'. Skipping.");
+        // An empty spec removes the colour; one with nothing usable does not.
+        if rejected.is_empty() || style != Style::default() {
+            self.all_colors.insert(level, style);
         }
-        self.all_colors.insert(level, style);
     }
 
     fn colorize(&self, level: &str, text: &str) -> String {
@@ -99,6 +103,31 @@ impl Colorizer {
             None => text.to_string(),
         }
     }
+}
+
+/// A part of a colour that cannot be applied.
+#[derive(Debug, PartialEq)]
+enum Rejected {
+    Name(String),
+    Value(String),
+}
+
+fn parse_color(color: &serde_json::Value) -> (Style, Vec<Rejected>) {
+    let items = match color {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut names = Vec::new();
+    let mut rejected = Vec::new();
+    for item in items {
+        match item.as_str() {
+            Some(name) => names.push(name),
+            None => rejected.push(Rejected::Value(item.to_string())),
+        }
+    }
+    let (style, unknown) = Style::parse(&names.join(" "));
+    rejected.extend(unknown.into_iter().map(Rejected::Name));
+    (style, rejected)
 }
 
 impl Format<LogInfo> for Colorizer {
@@ -120,27 +149,20 @@ impl Format<LogInfo> for Colorizer {
 /// the level name.
 ///
 /// By default the level is coloured and the message is not, using the colours of
-/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
-/// Configure it with these methods:
-///
-/// - `with_level(bool)` and `with_message(bool)` select what is coloured.
-/// - `with_all(true)` colours both, whatever the other two say.
-/// - `with_color(level, value)` and `with_colors(iter)` add or replace the
-///   colours of individual levels and keep the other defaults.
-///
-/// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
-/// JSON array of strings. Colour names are case-insensitive, and the
-/// [crate root](crate) lists them. An unknown name is reported on stderr when it
-/// is set.
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets. The
+/// methods of [`Colorizer`] select what is coloured and change the colours.
 ///
 /// The level lookup is case-sensitive: `ERROR` is not coloured by default. A
-/// level with no colour is left unchanged. The message takes the level's colour.
-/// Colour already on the level is ignored for the lookup.
+/// level with no colour is left unchanged. Colour already on the level is ignored
+/// for the lookup, so a second `colorize` or a following
+/// [`pad_levels`](crate::pad_levels()) still finds the name.
 ///
-/// Escape sequences are always emitted, whether or not the output is a terminal
-/// and regardless of `NO_COLOR`. The entry's own level and message are
-/// rewritten, so a later [`json`](crate::json) writes the escapes into its
-/// output. [`cli`](crate::cli) colours its rendered line only.
+/// No process-wide state is touched. Escape sequences are always emitted,
+/// whether or not the output is a terminal and regardless of `NO_COLOR`; follow
+/// the format with [`uncolorize`](crate::uncolorize()) to drop them. The entry's
+/// own level and message are rewritten, so a later [`json`](crate::json())
+/// writes the escapes into its output. [`cli`](crate::cli()) colours its
+/// rendered line only.
 pub fn colorize() -> Colorizer {
     Colorizer::new()
 }
@@ -218,5 +240,75 @@ mod tests {
         let out = second.transform(info).unwrap();
         assert_eq!(out.message, "\x1b[1mm\x1b[0m");
         assert!(out.level.contains("\x1b[1m"));
+    }
+
+    #[test]
+    fn built_in_colour_tables_are_accepted_as_they_are() {
+        let c = colorize()
+            .with_colors(crate::config::syslog::colors())
+            .with_color("audit", "bold");
+        assert_eq!(
+            c.transform(LogInfo::new("notice", "")).unwrap().level,
+            "\x1b[33mnotice\x1b[0m"
+        );
+        assert_eq!(
+            c.transform(LogInfo::new("audit", "")).unwrap().level,
+            "\x1b[1maudit\x1b[0m"
+        );
+    }
+
+    fn painted_info(colorizer: Colorizer) -> String {
+        colorizer.transform(LogInfo::new("info", "")).unwrap().level
+    }
+
+    #[test]
+    fn a_colour_with_no_usable_name_keeps_the_current_one() {
+        for bad in [
+            json!("mauve"),
+            json!("mauve puce"),
+            json!(["mauve"]),
+            json!(5),
+        ] {
+            let level = painted_info(colorize().with_color("info", bad.clone()));
+            assert_eq!(level, "\x1b[32minfo\x1b[0m", "{bad}");
+        }
+        let custom = colorize()
+            .with_color("info", "blue")
+            .with_color("info", "mauve");
+        assert_eq!(painted_info(custom), "\x1b[34minfo\x1b[0m");
+        let partly = colorize().with_color("info", "bold mauve");
+        assert_eq!(painted_info(partly), "\x1b[1minfo\x1b[0m");
+    }
+
+    #[test]
+    fn an_empty_colour_removes_the_level_colour() {
+        for empty in [json!([]), json!("")] {
+            let level = painted_info(colorize().with_color("info", empty.clone()));
+            assert_eq!(level, "info", "{empty}");
+        }
+    }
+
+    #[test]
+    fn non_string_items_in_a_colour_array_are_skipped() {
+        for (color, expected) in [
+            (json!([5]), "\x1b[32minfo\x1b[0m"),
+            (json!(["red", 5]), "\x1b[31minfo\x1b[0m"),
+        ] {
+            let level = painted_info(colorize().with_color("info", color.clone()));
+            assert_eq!(level, expected, "{color}");
+        }
+    }
+
+    #[test]
+    fn every_rejected_part_of_a_colour_is_reported() {
+        let (style, rejected) = parse_color(&json!(["red", 5, null]));
+        assert_eq!(style, Style::parse("red").0);
+        assert_eq!(
+            rejected,
+            [
+                Rejected::Value("5".to_string()),
+                Rejected::Value("null".to_string())
+            ]
+        );
     }
 }

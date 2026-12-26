@@ -33,8 +33,8 @@ jobs:
 
       # The workspace run never turns this dependency feature on, and another
       # crate in a user's build can.
-      - name: Test record_filter with arbitrary_precision
-        run: cargo test -p record_filter --features serde_json/arbitrary_precision
+      - name: Test with arbitrary_precision
+        run: cargo test -p record_filter -p winston_mongodb --features serde_json/arbitrary_precision
 
   semver:
     # Only run on PRs to warn about breaking changes
