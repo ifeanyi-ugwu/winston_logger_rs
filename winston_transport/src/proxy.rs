@@ -356,6 +356,18 @@ async fn send_batch_to_all(
 /// stats.per_target_failed.clear();
 /// # }
 /// ```
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_shipped.clear();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_last_error.clear();
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct FanOutStats {
     per_target_shipped: Vec<usize>,
