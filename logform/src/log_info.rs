@@ -192,6 +192,39 @@ impl fmt::Display for LogInfo {
     }
 }
 
+/// Parses the flat or nested JSON object that [`from_value`](LogInfo::from_value)
+/// reads, or the text form `[LEVEL] message {key: value, ...}`.
+///
+/// In the text form the metadata block is the last `{...}` on the line. Each
+/// `{`, from the left, is tried as the start of the block, and the first one
+/// that reads cleanly to the end of the line wins; the message is the trimmed
+/// text before it. If none does, the whole text is the message and the
+/// metadata is empty. A line has at most 32 candidates, the first 16 and the
+/// last 16 braces, so the cost stays linear in its length.
+///
+/// Reading a block:
+///
+/// - Keys are bare or quoted. Values are quoted strings (`'` or `"`, with
+///   backslash escapes), numbers, `true`, `false`, `null`, nested `{...}` and
+///   `[...]`, or bare text up to the next `,` or the closing `}`.
+/// - A quote starts a string only at the start of a value and only when its
+///   partner is on the line; `O'Brien` and a lone `'tis` are plain text.
+/// - A valid JSON object is read as JSON, keeping its key order.
+/// - A damaged pair never discards the block. A trailing comma is ignored, an
+///   empty value is the empty string, a pair without a colon is dropped, and a
+///   value that is not followed by `,` or `}` is read again as bare text, as
+///   is a `[` or `{` that is never closed (`a: [1, 5)` is the text `[1`).
+/// - A missing closing `}` is tolerated: the end of the line closes any open
+///   brace.
+/// - A block with no readable pair is not a block unless it is `{}`, so
+///   `fn {x}` keeps its braces in the message.
+/// - After the block only whitespace and the characters `. ; , }` may follow.
+///   They are discarded, so `m {a: 1}.` yields `a`. Any other trailing text
+///   means the candidate was not the block: `m {a: 1} and more` is all
+///   message.
+///
+/// A message that ends in `{...}` with readable pairs is read as metadata; the
+/// text form cannot tell them apart.
 impl FromStr for LogInfo {
     type Err = String;
 
@@ -214,7 +247,7 @@ impl FromStr for LogInfo {
         let level = s[1..end_bracket].to_string();
         let rest = s[end_bracket + 1..].trim();
 
-        match split_trailing_meta(rest) {
+        match crate::text_meta::split_trailing_meta(rest) {
             Some((message, meta)) => Ok(LogInfo {
                 level,
                 message: message.to_string(),
@@ -227,151 +260,6 @@ impl FromStr for LogInfo {
             }),
         }
     }
-}
-
-/// Split `message {key: value, ...}` where the braces close the string. The
-/// block is the `{` that matches the final `}`; an earlier brace that does not
-/// belong to it (as in `use {x} here`) stays part of the message.
-///
-/// The opener is found by counting braces alone, so a stray quote in the
-/// message cannot hide the block. Quotes matter only inside the block, and
-/// when a block with a brace inside a quoted value fails that first reading,
-/// the braces are matched again with quotes honoured. Both passes are linear.
-fn split_trailing_meta(rest: &str) -> Option<(&str, Meta)> {
-    if !rest.ends_with('}') {
-        return None;
-    }
-    let braces = rest
-        .bytes()
-        .enumerate()
-        .filter(|(_, b)| matches!(b, b'{' | b'}'))
-        .map(|(i, b)| (i, b as char));
-    let quoted = structural(rest)
-        .into_iter()
-        .filter(|(_, c)| matches!(c, '{' | '}'));
-    [match_final_brace(braces), match_final_brace(quoted)]
-        .into_iter()
-        .flatten()
-        .find_map(|start| Some((rest[..start].trim(), parse_meta_block(&rest[start..])?)))
-}
-
-/// Offset of the `{` that closes at the last `}` of the sequence.
-fn match_final_brace(braces: impl Iterator<Item = (usize, char)>) -> Option<usize> {
-    let mut open = Vec::new();
-    let mut matched = None;
-    for (i, c) in braces {
-        match c {
-            '{' => open.push(i),
-            _ => matched = open.pop(),
-        }
-    }
-    matched
-}
-
-fn parse_meta_block(block: &str) -> Option<Meta> {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(block) {
-        return Some(map.into_iter().collect());
-    }
-    let inner = block.strip_prefix('{')?.strip_suffix('}')?;
-    let mut meta = Meta::new();
-    if inner.trim().is_empty() {
-        return Some(meta);
-    }
-    for pair in split_top_level(inner, ',')? {
-        let key_end = *split_top_level(pair, ':')?.first()?;
-        let value = pair.get(key_end.len() + 1..)?.trim();
-        let key = key_end.trim().trim_matches('"');
-        if key.is_empty() || value.is_empty() {
-            return None;
-        }
-        let value =
-            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
-        meta.insert(key.to_string(), value);
-    }
-    Some(meta)
-}
-
-/// Offsets of `{ } [ ] , :` that sit outside string literals. A quote opens a
-/// string only at the start of a value, after `,`, `:`, `{` or `[`, and only
-/// when a matching quote follows, so an apostrophe inside a word (`O'Brien`)
-/// or an unclosed quote is plain text.
-fn structural(input: &str) -> Vec<(usize, char)> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    // A quote character with no closing partner after one position has none
-    // after any later position either, so each is searched for at most once.
-    let mut no_close = [false; 2];
-    let mut previous = None::<u8>;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let at_value_start = matches!(previous, None | Some(b',' | b':' | b'{' | b'['));
-        if (b == b'"' || b == b'\'') && at_value_start {
-            let slot = usize::from(b == b'\'');
-            if !no_close[slot] {
-                match closing_quote(bytes, i + 1, b) {
-                    Some(end) => {
-                        previous = Some(b);
-                        i = end + 1;
-                        continue;
-                    }
-                    None => no_close[slot] = true,
-                }
-            }
-        }
-        previous = Some(b);
-        if matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':') {
-            out.push((i, b as char));
-        }
-        i += 1;
-    }
-    out
-}
-
-/// Offset of the quote that closes a string opened just before `from`.
-fn closing_quote(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
-    let mut i = from;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b if b == quote => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Split on `sep` outside string literals and nested brackets. `None` when the
-/// brackets do not balance, which rejects blocks such as `{x} then {k` whose
-/// closing brace belongs to an earlier opener.
-fn split_top_level(input: &str, sep: char) -> Option<Vec<&str>> {
-    let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0i32);
-    for (i, c) in structural(input) {
-        match c {
-            '{' | '[' => depth += 1,
-            '}' | ']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            c if c == sep && depth == 0 => {
-                parts.push(&input[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-    parts.push(&input[start..]);
-    Some(parts)
 }
 
 #[cfg(test)]
@@ -477,6 +365,118 @@ mod display_tests {
         assert_eq!(log.meta["a"], json!("x, y: z"));
         assert_eq!(log.meta["b"], json!([1, 2]));
         assert_eq!(log.meta["c"], json!({"d": 1}));
+    }
+
+    fn meta_of(input: &str) -> (String, Vec<(String, Value)>) {
+        let log: LogInfo = input.parse().unwrap();
+        let meta = log
+            .meta
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        (log.message, meta)
+    }
+
+    fn pairs(items: &[(&str, Value)]) -> Vec<(String, Value)> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_template_in_a_quoted_value_does_not_start_a_block() {
+        let expected = pairs(&[("tpl", json!("hi {name: x")), ("id", json!(3))]);
+        assert_eq!(
+            meta_of(r#"[I] m {tpl: "hi {name: x", id: 3}"#),
+            ("m".into(), expected.clone())
+        );
+        assert_eq!(
+            meta_of(r#"[I] m {"tpl": "hi {name: x", "id": 3}"#),
+            ("m".into(), expected)
+        );
+    }
+
+    #[test]
+    fn escapes_and_braces_inside_quoted_values() {
+        assert_eq!(
+            meta_of(r#"[I] m {a: "{", b: "c:\\"}"#),
+            (
+                "m".into(),
+                pairs(&[("a", json!("{")), ("b", json!("c:\\"))])
+            )
+        );
+        assert_eq!(
+            meta_of("[I] 'tis {k: '{'}"),
+            ("'tis".into(), pairs(&[("k", json!("{"))]))
+        );
+    }
+
+    #[test]
+    fn a_damaged_pair_does_not_discard_the_block() {
+        let a1 = pairs(&[("a", json!(1))]);
+        let ab = |a: Value, b: Value| pairs(&[("a", a), ("b", b)]);
+        let cases: Vec<(&str, Vec<(String, Value)>)> = vec![
+            ("[I] m {a: 1, b: {c: 2}", ab(json!(1), json!({"c": 2}))),
+            ("[I] m {a: 1,}", a1.clone()),
+            ("[I] m {a: 1, b: }", ab(json!(1), json!(""))),
+            ("[I] m {a: 1, flag}", a1.clone()),
+            ("[I] m {a: [1, 5), b: 2}", ab(json!("[1"), json!(2))),
+            ("[I] m {a: x], b: 2}", ab(json!("x]"), json!(2))),
+            ("[I] m {a: x{, b: 2}", ab(json!("x{"), json!(2))),
+            ("[I] m {a: 1, b: 2}}", ab(json!(1), json!(2))),
+            (r#"[I] m {a: "open, b: ""}"#, ab(json!("\"open"), json!(""))),
+            (
+                "[I] m {user: Smith, John, id: 3}",
+                pairs(&[("user", json!("Smith")), ("id", json!(3))]),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(meta_of(input), ("m".into(), expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn sentence_punctuation_after_the_block_is_discarded() {
+        assert_eq!(
+            meta_of("[I] m {a: 1}."),
+            ("m".into(), pairs(&[("a", json!(1))]))
+        );
+        assert_eq!(
+            meta_of("[I] m {a: 1};"),
+            ("m".into(), pairs(&[("a", json!(1))]))
+        );
+    }
+
+    #[test]
+    fn text_after_the_block_means_it_was_not_the_block() {
+        let (message, meta) = meta_of("[I] m {a: 1} and more");
+        assert_eq!(message, "m {a: 1} and more");
+        assert!(meta.is_empty());
+    }
+
+    #[test]
+    fn a_block_without_a_single_pair_stays_in_the_message() {
+        assert_eq!(meta_of("[I] fn {x}"), ("fn {x}".into(), vec![]));
+        assert_eq!(meta_of("[I] hello {world"), ("hello {world".into(), vec![]));
+        assert_eq!(meta_of("[I] m {}"), ("m".into(), vec![]));
+    }
+
+    #[test]
+    fn single_quoted_values_are_unquoted() {
+        assert_eq!(
+            meta_of(r#"[I] m {a: 'x, y', b: "p\"q"}"#),
+            (
+                "m".into(),
+                pairs(&[("a", json!("x, y")), ("b", json!("p\"q"))])
+            )
+        );
+    }
+
+    #[test]
+    fn json_blocks_keep_their_key_order() {
+        let (_, meta) = meta_of(r#"[I] m {"b": 1, "a": 2}"#);
+        assert_eq!(meta, pairs(&[("b", json!(1)), ("a", json!(2))]));
     }
 
     #[test]

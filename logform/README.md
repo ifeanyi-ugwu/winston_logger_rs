@@ -67,6 +67,36 @@ let info: LogInfo = r#"{"level":"info","message":"hi","user":"alice"}"#.parse().
 assert_eq!(info.meta["user"], "alice");
 ```
 
+The text form reads the last `{key: value, ...}` block on the line as
+metadata. Values are quoted strings, numbers, `true`, `false`, `null`, nested
+`{...}` and `[...]`, or bare text up to the next `,`:
+
+```rust
+use logform::LogInfo;
+
+let info: LogInfo = "[INFO] use {x} then {k: 1, who: O'Brien, tags: [1, 2]}".parse().unwrap();
+assert_eq!(info.message, "use {x} then");
+assert_eq!(info.meta["k"], 1);
+assert_eq!(info.meta["tags"], serde_json::json!([1, 2]));
+```
+
+Each `{`, from the left, is tried as the start of the block, and the first one
+that reads cleanly to the end of the line is the block. Rules for a damaged
+line:
+
+- A trailing comma is ignored, an empty value is the empty string, and a pair
+  without a colon is dropped. Neither discards the rest of the block.
+- A `[` or `{` that is never closed makes its value bare text, and a missing
+  final `}` is tolerated.
+- Only whitespace and `. ; , }` may follow the block, and they are discarded:
+  `m {a: 1}.` has `a`. Other trailing text means the candidate was not the
+  block, and a line with no block is all message.
+- A block with no readable pair other than `{}` is not a block, so `fn {x}`
+  keeps its braces.
+- A message that ends in `{a: 1}` is read as metadata. The text form cannot
+  tell the two apart.
+- Only the first 16 and the last 16 braces on a line are tried.
+
 The `serde` feature derives `Serialize` and `Deserialize` for `LogInfo` and
 `Meta` and adds `to_bytes` and `from_bytes`.
 

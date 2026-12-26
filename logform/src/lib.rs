@@ -5,6 +5,7 @@ mod finalizer;
 mod formats;
 mod log_info;
 mod meta;
+mod text_meta;
 mod utils;
 
 pub use finalizer::{FinalizeExt, Finalizer, FormatPipeline, FormattedEntry, IntoFormatPipeline};
