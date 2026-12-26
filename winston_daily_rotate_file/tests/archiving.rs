@@ -2,12 +2,69 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{entry, gzip, line, messages, names, today, Capture};
 use futures::executor::block_on;
 use tempfile::TempDir;
 use winston_daily_rotate_file::{archive::ship_rotated_files, DailyRotateFile};
 use winston_transport::Transport;
+
+#[test]
+fn building_prunes_files_left_by_earlier_runs() {
+    let temp = TempDir::new().unwrap();
+    for day in 1..=5 {
+        let name = format!("app.log.2000-01-0{day}");
+        std::fs::write(temp.path().join(name), line("old")).unwrap();
+    }
+
+    let _transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_files(3)
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        names(temp.path()),
+        [
+            "app.log.2000-01-04".to_owned(),
+            "app.log.2000-01-05".to_owned(),
+            today("app.log")
+        ]
+    );
+}
+
+#[test]
+fn retention_orders_by_the_date_in_the_name_and_deletes_plain_files() {
+    let temp = TempDir::new().unwrap();
+    // Written newest date first, so modification order is the reverse.
+    for name in [
+        "app.log.2000-01-03",
+        "app.log.2000-01-02",
+        "app.log.2000-01-01",
+    ] {
+        std::fs::write(temp.path().join(name), line("old")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1)
+        .max_files(3)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    block_on(transport.log(entry("first"))).unwrap();
+
+    let left = names(temp.path());
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(
+        !left
+            .iter()
+            .any(|n| n.contains("2000-01-01") || n.contains("2000-01-02")),
+        "older dates outlived a newer one: {left:?}"
+    );
+}
 
 /// Rotates and compresses on one thread while another ships continuously.
 #[test]

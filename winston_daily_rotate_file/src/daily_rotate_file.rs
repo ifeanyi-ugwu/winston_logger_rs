@@ -36,7 +36,7 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// the file to `max_size`. If the new file cannot be created, entries keep going
 /// to the current one, the failure is reported on stderr, and the rotation is
 /// tried again a second later. Compression and `max_files` retention run as part
-/// of a rotation.
+/// of a rotation, and retention also when the transport is built.
 ///
 /// The open file is shared with the ingest handles taken from the transport, so
 /// their batches are subject to the same rotation and never split a line.
@@ -60,6 +60,9 @@ impl DailyRotateFile {
         let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
         if let Err(e) = files.recover() {
             eprintln!("Failed to clean up after an interrupted compression: {e}");
+        }
+        if let Some(max_files) = options.max_files {
+            files.prune(max_files);
         }
 
         Ok(DailyRotateFile {
@@ -237,9 +240,9 @@ pub struct DailyRotateRotationHandle {
 }
 
 impl DailyRotateRotationHandle {
-    /// Paths of the rotated files, plain or `.gz`, in no particular order. The
-    /// active file is left out, and so is one that is being compressed, pruned or
-    /// shipped at the moment.
+    /// Paths of the rotated files, plain or `.gz`, oldest first by the date and
+    /// index in their name. The active file is left out, and so is one that is
+    /// being compressed, pruned or shipped at the moment.
     ///
     /// A listed file can still be compressed or pruned before the caller opens
     /// it. `ship_rotated_files` reserves each file against that.

@@ -71,12 +71,13 @@ impl LogFiles {
         Ok(file)
     }
 
-    /// Every rotated file nobody has claimed, in no particular order.
+    /// Every rotated file nobody has claimed, oldest first.
     pub fn rotated(&self) -> io::Result<Vec<PathBuf>> {
         let state = self.state.lock();
         let mut files = self.names.scan()?;
         files.retain(|(path, _)| *path != state.active && !state.claimed.contains(&key(path)));
         drop(state);
+        files.sort_by(|(_, a), (_, b)| a.cmp(b));
         Ok(files.into_iter().map(|(path, _)| path).collect())
     }
 
@@ -97,11 +98,10 @@ impl LogFiles {
     /// Delete the oldest rotated files until `max_files` are left, counting the
     /// active one, which is always kept.
     pub fn prune(self: &Arc<Self>, max_files: u32) {
-        let mut rotated = match self.rotated() {
+        let rotated = match self.rotated() {
             Ok(rotated) => rotated,
             Err(e) => return eprintln!("Failed to list old log files: {e}"),
         };
-        rotated.sort_by_key(|path| path.metadata().and_then(|m| m.modified()).ok());
         let kept = (max_files as usize).saturating_sub(1);
         for path in rotated.iter().rev().skip(kept) {
             let Some(_claim) = self.claim(path) else {

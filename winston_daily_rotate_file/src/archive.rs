@@ -24,8 +24,8 @@ use crate::DailyRotateRotationHandle;
 ///
 /// `batch_size` controls the per-`ingest` call size.
 ///
-/// A file that is being compressed, or that another pass is shipping, is left for
-/// the next pass.
+/// Files go out oldest first. A file that is being compressed, or that another
+/// pass is shipping, is left for the next pass.
 ///
 /// On a per-file failure, the file is left in place — no delete. The function
 /// continues with the remaining files. Counts of successes and failures are
