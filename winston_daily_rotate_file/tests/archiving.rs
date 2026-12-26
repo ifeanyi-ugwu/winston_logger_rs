@@ -141,3 +141,42 @@ fn a_compression_interrupted_by_a_crash_ships_once() {
     assert_eq!(shipped, ["a", "b", "c", "d"]);
     assert_eq!(names(temp.path()), [today("app.log")]);
 }
+
+#[test]
+fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
+    let temp = TempDir::new().unwrap();
+    let torn = temp.path().join("app.log.2000-01-01");
+    std::fs::write(
+        &torn,
+        format!("{}{{\"level\":\"info\",\"mess", line("whole")),
+    )
+    .unwrap();
+    // Unterminated but complete, so it is an entry like any other.
+    std::fs::write(
+        temp.path().join("app.log.2000-01-02"),
+        line("complete").trim_end(),
+    )
+    .unwrap();
+    let transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .build()
+        .unwrap();
+    let target = Capture::default();
+
+    let stats = block_on(ship_rotated_files(
+        &transport.rotation_handle(),
+        &target,
+        10,
+    ))
+    .unwrap();
+
+    assert_eq!(stats.ship_failures, 0, "{:?}", stats.last_ship_error);
+    let mut shipped = target.0.lock().unwrap().clone();
+    shipped.sort();
+    assert_eq!(shipped, ["complete", "whole"]);
+    assert!(!torn.exists());
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app.log.2000-01-01.torn")).unwrap(),
+        "{\"level\":\"info\",\"mess"
+    );
+}

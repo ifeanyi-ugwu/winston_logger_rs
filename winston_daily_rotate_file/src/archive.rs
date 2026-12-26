@@ -10,7 +10,7 @@
 
 use std::{
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -18,7 +18,7 @@ use flate2::read::GzDecoder;
 use winston_file::FileSource;
 use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery};
 
-use crate::DailyRotateRotationHandle;
+use crate::{log_files::append_suffix, DailyRotateRotationHandle};
 
 /// One pass: list rotated files, drain each into `target`, delete on success.
 ///
@@ -33,7 +33,10 @@ use crate::DailyRotateRotationHandle;
 /// which is the right behavior for periodic shipping.
 ///
 /// A file holding a line that is not a log entry ships nothing and is reported
-/// as a ship failure on every pass until the line is removed.
+/// as a ship failure on every pass until the line is removed. The exception is a
+/// last line that was cut short, as a crash or a full disk leaves it: the entries
+/// before it ship, and the fragment is kept beside the log in `<file>.torn`,
+/// which `max_files` does not count.
 ///
 /// # Recommended periodic-shipping pattern
 ///
@@ -80,9 +83,14 @@ pub async fn ship_rotated_files(
             continue;
         };
         match ship_one(&path, target, batch_size).await {
-            Ok(n) => {
+            Ok((n, torn)) => {
                 stats.entries_shipped += n;
-                match std::fs::remove_file(&path) {
+                let kept = match &torn {
+                    Some(line) => std::fs::write(append_suffix(&path, ".torn"), line),
+                    None => Ok(()),
+                };
+                stats.torn_lines += usize::from(torn.is_some());
+                match kept.and_then(|()| std::fs::remove_file(&path)) {
                     Ok(()) => stats.files_shipped += 1,
                     Err(e) => {
                         // Entries are at the target but we couldn't delete the
@@ -107,10 +115,13 @@ async fn ship_one(
     path: &Path,
     target: &dyn DynIngestHandle,
     batch_size: usize,
-) -> Result<usize, ShipError> {
+) -> Result<(usize, Option<Vec<u8>>), ShipError> {
     // A failed pass is repeated, so a file that would fail partway must fail
     // before any of it reaches the target.
-    let mut check = open_rotated(path)?;
+    let (length, torn) = split_torn_line(path)
+        .await
+        .map_err(|e| ShipError::Read(e.to_string()))?;
+    let mut check = open_rotated(path, length)?;
     while check
         .next_dyn()
         .await
@@ -118,26 +129,53 @@ async fn ship_one(
         .is_some()
     {}
 
-    let receipt = pipe_to_ingest(open_rotated(path)?, target, batch_size)
+    let receipt = pipe_to_ingest(open_rotated(path, length)?, target, batch_size)
         .await
         .map_err(|e| ShipError::Pipe(e.to_string()))?;
-    Ok(receipt.entries_shipped())
+    Ok((receipt.entries_shipped(), torn))
 }
 
-fn open_rotated(path: &Path) -> Result<Box<dyn DynQuerySource>, ShipError> {
-    // `zipped_archive` rotated files arrive here as `.gz` — decompress on the
-    // fly so they ship (and then get deleted) just like plain files. Anything
-    // else is read as a plain JSON-lines file.
-    let file = File::open(path).map_err(ShipError::Open)?;
-    let reader: Box<dyn BufRead + Send> = if path.extension().and_then(|e| e.to_str()) == Some("gz")
-    {
+/// The length of the file's content up to an incomplete last line, and that
+/// line. Without one, the length is all of it.
+async fn split_torn_line(path: &Path) -> std::io::Result<(u64, Option<Vec<u8>>)> {
+    let mut reader = open_content(path)?;
+    let mut length = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)? as u64;
+        if read == 0 {
+            return Ok((length, None));
+        }
+        // The last line may lack only its newline.
+        if !line.ends_with(b"\n") && !is_entry_or_blank(&line).await {
+            return Ok((length, Some(line)));
+        }
+        length += read;
+    }
+}
+
+async fn is_entry_or_blank(line: &[u8]) -> bool {
+    let reader = Box::new(std::io::Cursor::new(line.to_vec()));
+    let mut source = FileSource::from_reader(reader, LogQuery::all()).reject_unparseable();
+    source.next_dyn().await.is_ok()
+}
+
+/// The first `length` bytes of the file's content as a source of entries.
+fn open_rotated(path: &Path, length: u64) -> Result<Box<dyn DynQuerySource>, ShipError> {
+    let reader = open_content(path).map_err(ShipError::Open)?.take(length);
+    Ok(Box::new(
+        FileSource::from_reader(Box::new(reader), LogQuery::all()).reject_unparseable(),
+    ))
+}
+
+fn open_content(path: &Path) -> std::io::Result<Box<dyn BufRead + Send>> {
+    let file = File::open(path)?;
+    Ok(if path.extension().is_some_and(|ext| ext == "gz") {
         Box::new(BufReader::new(GzDecoder::new(file)))
     } else {
         Box::new(BufReader::new(file))
-    };
-    Ok(Box::new(
-        FileSource::from_reader(reader, LogQuery::all()).reject_unparseable(),
-    ))
+    })
 }
 
 /// Outcome of one `ship_rotated_files` pass. Counters are independent — a
@@ -154,6 +192,8 @@ pub struct ShipStats {
     /// Files that ingested cleanly but couldn't be deleted afterward; the
     /// next pass will reship them.
     pub delete_failures: usize,
+    /// Incomplete last lines set aside in a `.torn` file.
+    pub torn_lines: usize,
     pub last_ship_error: Option<String>,
     pub last_delete_error: Option<String>,
 }
