@@ -162,11 +162,17 @@ impl Core {
                     .format
                     .unwrap_or_else(|| Arc::new(json().into_format_pipeline())),
             ),
-            Some(options.level.unwrap_or_else(|| "info".to_string())),
-            Some(options.levels.unwrap_or_default()),
+            options.level,
+            options.levels.unwrap_or_default(),
             Arc::clone(&hold),
             Arc::clone(&event_senders),
         ));
+
+        {
+            let routing = routing.load();
+            routing.report_unknown_level();
+            routing.report_unknown_route_levels(&routing.routes);
+        }
 
         Core {
             routing,
@@ -415,6 +421,9 @@ impl Core {
             self.publish(cur.with_routes(routes))
         };
         // Outside the admin lock so a slow Block sink doesn't stall it.
+        if let Some(added) = routing.routes.last() {
+            routing.report_unknown_route_levels(std::slice::from_ref(added));
+        }
         routing.drain(held);
 
         handle
@@ -491,6 +500,10 @@ impl Core {
     }
 
     fn configure(&self, options: LoggerOptions) {
+        let table_set = options.levels.is_some();
+        let level_set = table_set || options.level.is_some();
+        let transports_set = options.transports.is_some();
+
         // Merge, build and publish under one admin lock hold, so a concurrent
         // add/remove can't land between reading the current routing and
         // storing the new one.
@@ -523,13 +536,19 @@ impl Core {
                 routes,
                 options.format.or_else(|| cur.global_format.clone()),
                 options.level.or_else(|| cur.global_level.clone()),
-                options.levels.or_else(|| cur.levels.clone()),
+                options.levels.unwrap_or_else(|| cur.levels.clone()),
                 Arc::clone(&self.hold),
                 Arc::clone(&self.event_senders),
             ));
             (retired, routing, held)
         };
 
+        if level_set {
+            routing.report_unknown_level();
+        }
+        if table_set || transports_set {
+            routing.report_unknown_route_levels(&routing.routes);
+        }
         retired.close_sync(&self.spawn_fn, &self.stats_map);
         routing.drain(held);
     }
@@ -1126,7 +1145,7 @@ mod tests {
     #[test]
     fn test_logger_creation_with_default_options() {
         let logger = Logger::new(None);
-        assert!(logger.core.routing().levels.is_some());
+        assert!(logger.is_level_enabled("info"));
     }
 
     #[test]

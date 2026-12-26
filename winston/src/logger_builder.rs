@@ -87,9 +87,8 @@ mod tests {
         let builder = LoggerBuilder::new();
         let logger = builder.build();
 
-        let state = logger.core.routing();
-        assert!(state.levels.is_some());
-        assert_eq!(state.global_level.as_deref(), Some("info"));
+        assert!(logger.is_level_enabled("info"));
+        assert!(!logger.is_level_enabled("debug"));
     }
 
     #[test]
@@ -109,7 +108,7 @@ mod tests {
         let logger = LoggerBuilder::new().levels(custom_levels.clone()).build();
 
         let state = logger.core.routing();
-        let levels = state.levels.as_ref().unwrap();
+        let levels = &state.levels;
         assert_eq!(levels.get_severity("critical"), Some(0));
         assert_eq!(levels.get_severity("normal"), Some(5));
     }

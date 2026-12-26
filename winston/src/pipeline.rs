@@ -356,32 +356,22 @@ struct Staged {
     enriched: Arc<LogInfo>,
 }
 
-/// Admits a staged entry when its original level passes the route's effective
-/// level (the route's own level, else the global level).
-struct LevelGate {
-    levels: Option<Arc<LoggerLevels>>,
-    effective: Option<String>,
-    inner: Arc<dyn Sink<Staged>>,
+/// Whether an entry of `severity` passes `threshold`. Neither a level the table
+/// lacks nor an empty table admits anything.
+fn admits(threshold: Option<u8>, severity: Option<u8>) -> bool {
+    matches!((severity, threshold), (Some(severity), Some(threshold)) if severity <= threshold)
 }
 
-impl LevelGate {
-    fn passes(&self, severity: Option<u8>) -> bool {
-        let Some(levels) = &self.levels else {
-            return true;
-        };
-        let Some(effective) = &self.effective else {
-            return true;
-        };
-        match (severity, levels.get_severity(effective)) {
-            (Some(entry_sev), Some(req_sev)) => entry_sev <= req_sev,
-            _ => false,
-        }
-    }
+/// Admits a staged entry when its original level passes the route's threshold:
+/// the route's own level if the table has it, else the logger's.
+struct LevelGate {
+    threshold: Option<u8>,
+    inner: Arc<dyn Sink<Staged>>,
 }
 
 impl Sink<Staged> for LevelGate {
     fn offer(&self, staged: Staged) -> Offer {
-        if self.passes(staged.severity) {
+        if admits(self.threshold, staged.severity) {
             self.inner.offer(staged)
         } else {
             Offer::Filtered
@@ -453,9 +443,9 @@ pub(crate) struct Routing {
     fanout: Fanout<Staged>,
     pub(crate) global_format: Option<Arc<FormatPipeline>>,
     pub(crate) global_level: Option<String>,
-    pub(crate) levels: Option<LoggerLevels>,
-    /// Most permissive severity any route admits; `None` when nothing can be
-    /// pre-filtered. Derived from the fields above.
+    pub(crate) levels: LoggerLevels,
+    /// Most permissive severity any route admits; `None` when the level table is
+    /// empty and nothing is admitted. Derived from the fields above.
     min_severity: Option<u8>,
     /// Entries logged while there is no transport.
     pub(crate) hold: Arc<Hold>,
@@ -467,18 +457,32 @@ impl Routing {
         routes: Vec<Arc<Route>>,
         global_format: Option<Arc<FormatPipeline>>,
         global_level: Option<String>,
-        levels: Option<LoggerLevels>,
+        levels: LoggerLevels,
         hold: Arc<Hold>,
         event_senders: EventSenders,
     ) -> Self {
-        let route_levels: Vec<Option<&str>> = routes.iter().map(|r| r.level.as_deref()).collect();
-        let min_severity = levels
-            .as_ref()
-            .and_then(|l| min_severity(l, global_level.as_deref(), &route_levels));
-        let shared_levels = levels.clone().map(Arc::new);
-        let sinks = routes
+        let logger_threshold = levels
+            .threshold(global_level.as_deref())
+            .map(|(_, severity)| severity);
+        let thresholds: Vec<Option<u8>> = routes
             .iter()
             .map(|route| {
+                route
+                    .level
+                    .as_deref()
+                    .and_then(|level| levels.get_severity(level))
+                    .or(logger_threshold)
+            })
+            .collect();
+        let min_severity = if routes.is_empty() {
+            logger_threshold
+        } else {
+            thresholds.iter().copied().max().flatten()
+        };
+        let sinks = routes
+            .iter()
+            .zip(thresholds)
+            .map(|(route, threshold)| {
                 let queued = Arc::clone(&route.sink);
                 let format: Arc<dyn Sink<Staged>> = Arc::new(StagedFormat {
                     route_format: route.format.clone(),
@@ -487,8 +491,7 @@ impl Routing {
                     inner: queued,
                 });
                 Arc::new(LevelGate {
-                    levels: shared_levels.clone(),
-                    effective: route.level.clone().or_else(|| global_level.clone()),
+                    threshold,
                     inner: format,
                 }) as Arc<dyn Sink<Staged>>
             })
@@ -508,12 +511,39 @@ impl Routing {
     /// Cheap check for the caller's hot path: can any route admit `level`?
     /// A level no route admits is discarded before an entry is built.
     pub(crate) fn is_level_enabled(&self, level: &str) -> bool {
-        match self.min_severity {
-            None => true,
-            Some(min) => matches!(
-                self.levels.as_ref().and_then(|l| l.get_severity(level)),
-                Some(sev) if sev <= min
-            ),
+        admits(self.min_severity, self.levels.get_severity(level))
+    }
+
+    /// Report an empty table, or a logger level the table lacks. An unset level
+    /// falling back is not reported.
+    pub(crate) fn report_unknown_level(&self) {
+        let Some((used, _)) = self.levels.threshold(None) else {
+            report(format_args!(
+                "[winston] the level table is empty: nothing is logged"
+            ));
+            return;
+        };
+        if let Some(level) = self.global_level.as_deref() {
+            if self.levels.get_severity(level).is_none() {
+                report(format_args!(
+                    "[winston] level {level:?} is not in the level table; using {used:?}"
+                ));
+            }
+        }
+    }
+
+    /// Report each of `routes` whose own level the table lacks.
+    pub(crate) fn report_unknown_route_levels(&self, routes: &[Arc<Route>]) {
+        // With an empty table there is no logger level to follow.
+        if self.levels.threshold(None).is_none() {
+            return;
+        }
+        for level in routes.iter().filter_map(|route| route.level.as_deref()) {
+            if self.levels.get_severity(level).is_none() {
+                report(format_args!(
+                    "[winston] transport level {level:?} is not in the level table; using the logger's level"
+                ));
+            }
         }
     }
 
@@ -536,10 +566,7 @@ impl Routing {
     /// filter) is evaluated a single time and every route observes the same
     /// result. `None` when a global transform drops the entry.
     fn stage(&self, entry: Arc<LogInfo>) -> Option<Staged> {
-        let severity = self
-            .levels
-            .as_ref()
-            .and_then(|levels| levels.get_severity(&entry.level));
+        let severity = self.levels.get_severity(&entry.level);
         let enriched = match &self.global_format {
             Some(gf) => Arc::new(gf.transform(Arc::unwrap_or_clone(entry))?),
             None => entry,
@@ -608,30 +635,6 @@ impl Routing {
     pub(crate) fn flush_all(&self) -> BoxFuture<'_, ()> {
         self.fanout.flush()
     }
-}
-
-/// Most permissive severity any route admits, or `None` when some route
-/// accepts everything. A route's effective level is its own level, else the
-/// global level; with no routes, the global level alone decides. A route with
-/// no effective level is unrestricted, so no entry can be pre-filtered.
-fn min_severity(
-    levels: &LoggerLevels,
-    global: Option<&str>,
-    route_levels: &[Option<&str>],
-) -> Option<u8> {
-    let effective: Vec<Option<&str>> = if route_levels.is_empty() {
-        vec![global]
-    } else {
-        route_levels.iter().map(|tl| tl.or(global)).collect()
-    };
-    let mut max_severity: Option<u8> = None;
-    for level in effective {
-        let level = level?;
-        if let Some(sev) = levels.get_severity(level) {
-            max_severity = Some(max_severity.map_or(sev, |cur| cur.max(sev)));
-        }
-    }
-    max_severity
 }
 
 /// The close of one route, as seen by callers that did not start it.

@@ -106,6 +106,9 @@ impl LoggerTransport {
         this
     }
 
+    /// The least severe level this transport takes, in place of the logger's. A
+    /// name the logger's level table lacks is reported on stderr, and the
+    /// transport then follows the logger.
     pub fn with_level(mut self, level: impl Into<String>) -> Self {
         self.level = Some(level.into());
         self
