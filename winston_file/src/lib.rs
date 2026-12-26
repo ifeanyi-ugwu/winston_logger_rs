@@ -70,6 +70,9 @@ mod side_file;
 pub use line_reader::Span;
 #[doc(hidden)]
 pub use line_writer::LineWriter;
+#[cfg(any(test, feature = "test-sync-count"))]
+#[doc(hidden)]
+pub use line_writer::syncs_on_this_thread;
 #[doc(hidden)]
 pub use side_file::{create_beside, set_aside};
 
@@ -199,6 +202,9 @@ impl FileTransportBuilder {
 /// rest is held in memory and goes out with the next write or `flush` that
 /// succeeds. A crash before then loses it. An ingest handle instead returns an
 /// error and keeps none of the batch.
+///
+/// An ingest handle also waits for the disk before it returns `Ok`, once per
+/// batch, and returns an error if that fails.
 ///
 /// Queries read only JSON lines with string `level` and `message` fields, and
 /// skip anything else. A format such as `logform::json()` produces them.
@@ -653,6 +659,7 @@ impl DynIngestHandle for FileIngestHandle {
             let mut writer = self.writer.lock();
             follow_path(&mut writer, &self.path)?;
             writer.append_all(&lines)?;
+            writer.sync()?;
             Ok(())
         })
     }
@@ -1643,6 +1650,19 @@ mod tests {
         assert!(contents.contains("first"));
         assert!(contents.contains("second"));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ingest_syncs_before_returning() {
+        let path = unique_path("ingest_sync");
+        let transport = FileTransport::builder().filename(&path).build();
+        let handle = transport.ingest_handle();
+
+        let before = syncs_on_this_thread();
+        futures::executor::block_on(handle.ingest(vec![json_log("info", "one").info])).unwrap();
+
+        assert_eq!(syncs_on_this_thread() - before, 1);
         let _ = std::fs::remove_file(&path);
     }
 }

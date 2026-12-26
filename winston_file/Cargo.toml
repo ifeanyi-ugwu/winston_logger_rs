@@ -6,6 +6,10 @@ description = "file transport for winston"
 license = "MIT"
 repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
 
+[features]
+# For the tests of this workspace.
+test-sync-count = []
+
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 dateparser = "0.2.1"

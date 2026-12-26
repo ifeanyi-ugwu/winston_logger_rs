@@ -83,9 +83,23 @@ impl LineWriter<File> {
         // A pipe or terminal has nothing to sync and rejects the call.
         if self.out.metadata()?.is_file() {
             self.out.sync_data()?;
+            #[cfg(any(test, feature = "test-sync-count"))]
+            SYNCS.set(SYNCS.get() + 1);
         }
         Ok(())
     }
+}
+
+#[cfg(any(test, feature = "test-sync-count"))]
+thread_local! {
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Syncs completed by this thread. A test has no other way to see one.
+#[cfg(any(test, feature = "test-sync-count"))]
+#[doc(hidden)]
+pub fn syncs_on_this_thread() -> usize {
+    SYNCS.get()
 }
 
 impl<W: Write> Drop for LineWriter<W> {

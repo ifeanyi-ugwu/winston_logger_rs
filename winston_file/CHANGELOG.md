@@ -21,6 +21,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `FileTransport::new` returns an `io::Result`, and `FileTransportOptions::filename` is required.
 - **Breaking:** Query results follow the order of the file and are no longer sorted by `timestamp`.
 - Each write goes to the operating system before `log` returns, and `flush` and `close` wait for the disk.
+- An ingest handle waits for the disk before it returns `Ok`.
 - The minimum supported Rust version is 1.88.
 
 ### Removed
