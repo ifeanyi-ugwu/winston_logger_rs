@@ -17,8 +17,7 @@ Releases before this file are recorded in the git tags and history.
 ### Changed
 
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait.
-- **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
-- **Breaking:** `DailyRotateFile::new` returns an `io::Result`.
+- **Breaking:** `level` and `format` are removed from the builder. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** A date pattern must include the year, have no path separator and render a date that can be read back from the file name; `build` returns an error otherwise.
 - `max_files` does not count empty files, and empty files of past dates are deleted.
 - Old files are also pruned at startup, not only on rotation.
@@ -27,7 +26,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Fixed
 
-- The first file of a run is created in `dirname`, not the working directory.
+- The first file of each date is created in `dirname`, not the working directory.
 - `max_files` works when `filename` has no directory part.
 - `max_files` no longer deletes unrelated files whose names start with the log's name, and orders files by the date in their names instead of modification time.
 - A failed rotation no longer panics; entries keep going to the current file and rotation is retried.

@@ -22,14 +22,15 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `Transport<L>` is redesigned. `log` is `async`, takes `&mut self` and returns a `TransportResult`; a `MEDIUM` constant is required; the entry type defaults to `FormattedEntry`. `query` moves to `Queryable`. `log_batch` is called only when `BATCHED` is `true`.
 - **Breaking:** `LogQuery::filter` takes a `record_filter::Filter`.
 - **Breaking:** `LogQuery::from`, `until` and `search_term` return a `Result`.
-- **Breaking:** `LogQuery::order` takes an `Order`. Parse text with `str::parse`.
+- **Breaking:** `LogQuery::order` takes an `Order`, which no longer converts from text or integers. Parse text with `str::parse`.
+- **Breaking:** `LogQuery::search_term` holds a `Pattern` instead of a `Regex`.
 - **Breaking:** A `limit` of 0 selects nothing. Leave the limit unset, or use `LogQuery::all`, for no limit.
 - The minimum supported Rust version is 1.88.
 
 ### Removed
 
 - **Breaking:** `ThreadedTransport` and `BatchedTransport`. The logger runs each transport on its own worker; for bulk writes, set `BATCHED` and override `log_batch`.
-- **Breaking:** The `transport_adapters` module. `WriterTransport` is now `winston::transports::WriterTransport`.
+- **Breaking:** The `transport_adapters` module. `WriterTransport` is now `winston::transports::WriterTransport`. `TransportWriter`, `TransportWriterRef` and `WriterTransportRef` have no replacement.
 - **Breaking:** The `query_dsl` module and its macros. Build filters with `record_filter`.
 
 ### Fixed

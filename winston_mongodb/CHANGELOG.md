@@ -20,6 +20,7 @@ Releases before this file are recorded in the git tags and history.
 
 - **Breaking:** The transport implements the `winston_transport` 0.8 traits. Build it inside a tokio runtime. To query it, register it with `LoggerTransport::queryable`.
 - **Breaking:** `builder(..).build()` returns a `TransportResult<MongoDBTransport>` with no background task to spawn, and `new` returns the transport without a `Result`.
+- **Breaking:** `MongoDBTransportBuilder::new` is removed. Use `MongoDBTransport::builder`.
 - **Breaking:** The `text` index on `message` is no longer created by default. Call `text_index(true)` if your own `$text` searches need it. An existing index stays.
 - **Breaking:** Metadata named `timestamp`, `level`, `message` or `_id` is stored with a `meta_` prefix.
 - **Breaking:** A query returns `_id` only when `fields` names it.

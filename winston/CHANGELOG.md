@@ -14,6 +14,7 @@ Releases before this file are recorded in the git tags and history.
 - Per-transport `with_overflow_policy`, `with_queue_capacity` and `on_error`, and `LoggerTransport::structured` for transports that take the entry unrendered.
 - `Logger::transport_stats` and `Logger::subscribe_backpressure`.
 - `Logger::child`, which adds fixed metadata to every entry logged through it.
+- `Logger` is `Clone`. Its handles share the transports, which close when the last handle drops.
 - `flush_async`, `close_async` and `init_guarded`.
 - The `async-log` feature, with `log_async` and async logging macros.
 - `LoggerBuilder::spawner` and `Logger::new_with_spawner` to choose where workers run, with `default_spawner`, `single_threaded_spawner` and `pooled_spawner`.
@@ -28,16 +29,20 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `channel_capacity`, `backpressure_strategy` and `BackpressureStrategy` are removed. Set `with_queue_capacity` and `with_overflow_policy` on each transport.
 - **Breaking:** `is_level_enabled_fast` is renamed to `is_level_enabled`.
 - **Breaking:** `LoggerTransport` is no longer generic over the entry type, and formats are `logform` 0.8 formats.
-- **Breaking:** `stdout()` and `stderr()` return a `LoggerTransport` and write on the calling thread. `WriterTransport` is still there for other writers.
+- **Breaking:** `stdout()` and `stderr()` return a `LoggerTransport` and write on the calling thread. Attach one with `add_transport(stdout().with_level("info"))`; `transport(stdout())` and `LoggerTransport::new(stdout())` do not compile. `WriterTransport` is still there for other writers.
 - **Breaking:** When a transport has its own format, the logger format's transforms (such as `timestamp`) now run first instead of being skipped.
-- Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones.
-- `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.
+- **Breaking:** A format made only of transforms, such as `timestamp()` or `colorize()`, needs `.into_pipeline()` when passed to `format` or `with_format`. A chain ending in a renderer such as `json()` works as is.
+- **Breaking:** A `LoggerTransport` can be attached once, its clones included; attaching it again adds nothing. Build one for each logger.
+- **Breaking:** `LoggerTransport::get_transport` is removed.
+- **Breaking:** Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones. Set `with_overflow_policy` to block for a remote one.
+- **Breaking:** `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.
 - While there is no transport, only the first 1024 entries are held for the next one. Later ones are dropped, and the count is reported on stderr.
 - The minimum supported Rust version is 1.88.
 
 ### Fixed
 
-- Entries held while there is no transport are delivered when one is added, without waiting for another `log` call.
+- Entries held while there is no transport are delivered when one is added, without waiting for another `log` or `flush` call.
+- `configure` no longer loses entries held while there is no transport.
 - Logging after `close` no longer blocks the caller for good once the queue fills.
 - `flush` called from several threads no longer returns before the caller's own entries are written.
 

@@ -30,4 +30,4 @@ Releases are triggered via the [Publish workflow](.github/workflows/publish.yml)
 
 Each crate has a `CHANGELOG.md` in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. A change a user of the crate can notice adds a line under `## [Unreleased]` in the same pull request. Start a breaking change with `**Breaking:**` and say what to do instead.
 
-The publish workflow dates that section as the released version, so do not add version headings by hand.
+The publish workflow dates that section as the released version, so do not add version headings by hand. After a crate's first release, add its compare links by hand once.

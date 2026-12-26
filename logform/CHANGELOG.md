@@ -19,7 +19,7 @@ Releases before this file are recorded in the git tags and history.
 ### Changed
 
 - **Breaking:** `Format` is now `Format<In>` with an associated `Out`; `type Input` is gone. Write `impl Format<LogInfo> for T { type Out = LogInfo; .. }`. A format that renders text implements `Finalizer`.
-- **Breaking:** `json`, `simple`, `printf`, `logstash`, `pretty_print` and `cli` no longer write their output into `LogInfo::message`. Applied as a format they return a `FormattedEntry`, with the text in `rendered` and the entry unchanged in `info`.
+- **Breaking:** `json`, `simple`, `printf`, `logstash`, `pretty_print` and `cli` no longer write their output into `LogInfo::message`. Applied as a format they return a `FormattedEntry`, with the text in `rendered` and the entry unchanged in `info`. Such a format comes last in a chain.
 - **Breaking:** `LogInfo::meta` is a `Meta` instead of a `HashMap<String, Value>`. `Meta` converts from a `HashMap`.
 - **Breaking:** `LogInfo` is `#[non_exhaustive]`. Build it with `LogInfo::new` or `LogInfo::from_parts` instead of a struct literal.
 - **Breaking:** `Display` for `LogInfo` writes the level, message and metadata, not only the message. Read `info.message` for the message alone.
@@ -27,6 +27,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `colorize` no longer turns on colour output for the `colored` crate across the whole process. Call `colored::control::set_override(true)` if other output relied on it.
 - The default timestamp has millisecond precision and a `Z` suffix, for example `2024-05-01T12:00:00.123Z`.
 - `timestamp()` without a format keeps a `timestamp` the entry already has.
+- `simple` prints `padding` and `splat` metadata like any other key.
 - `colorize`, `pad_levels` and `cli` cover the levels of both the `cli` and `rust` sets by default, which can change padding widths.
 - The `hidden` colour name is no longer accepted. `grey`, `gray`, `inverse` and space-separated lists are.
 - `logstash` writes `@timestamp` with millisecond precision and a `Z` suffix when it generates or converts one.
@@ -37,7 +38,8 @@ Releases before this file are recorded in the git tags and history.
 - Metadata named `level` or `message` no longer replaces the entry's own level or message in output.
 - `LogInfo::from_value` and parsing from a string keep the custom fields of `json` output.
 - Parsing the `[level] message {..}` form no longer cuts the message at the first brace or splits values on commas inside quotes.
-- `logstash` reads a numeric timestamp in milliseconds as milliseconds, and writes fields in a fixed order.
+- `logstash` reads a numeric timestamp in milliseconds as milliseconds.
+- `simple` writes metadata in a fixed order.
 - `pad_levels` pads a level that `colorize` has already coloured.
 
 ### Security

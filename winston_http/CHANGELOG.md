@@ -21,6 +21,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait and needs a tokio runtime with time and IO enabled. Build it inside one, or use `tokio_spawner`. On a current-thread runtime, use `close_async` and `flush_async`.
 - **Breaking:** `build` and `new` return `Result<_, BuildError>` instead of panicking.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
+- **Breaking:** `HttpTransportOptions` has a public `configure_client` field, which a struct literal must set.
 - Each entry carries an `_id` derived from its content, so a receiver can drop repeats.
 - When the queue is full, the newest entry is dropped instead of stalling the caller.
 - The minimum supported Rust version is 1.88.

@@ -19,6 +19,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** The transport implements the `winston_transport` 0.8 traits. To query it, register it with `LoggerTransport::queryable`.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** `FileTransport::new` returns an `io::Result`, and `FileTransportOptions::filename` is required.
+- **Breaking:** Query results follow the order of the file and are no longer sorted by `timestamp`.
 - Each write goes to the operating system before `log` returns, and `flush` and `close` wait for the disk.
 - The minimum supported Rust version is 1.88.
 
