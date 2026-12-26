@@ -34,6 +34,7 @@ Releases before this file are recorded in the git tags and history.
 - `build` returns an error for a file that cannot be created or an invalid date pattern instead of panicking.
 - Entries are no longer written to a file that has been deleted or renamed by something else (Unix).
 - Cleanup no longer prints `Detected log file:` lines to standard output.
+- With local dates, files started while clocks repeat a time no longer sort before older ones, where `max_files` deleted them first and they were listed and shipped out of order. They keep the last date before the change and are numbered on.
 
 ### Security
 

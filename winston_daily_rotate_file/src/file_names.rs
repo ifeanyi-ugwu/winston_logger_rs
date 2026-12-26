@@ -5,7 +5,8 @@ use std::path::{is_separator, Path, PathBuf};
 
 use chrono::format::{parse, Parsed, StrftimeItems};
 use chrono::{
-    DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday,
+    DateTime, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+    TimeZone, Utc, Weekday,
 };
 
 use crate::daily_rotate_file::DailyRotateFileOptions;
@@ -18,6 +19,9 @@ mod legacy;
 /// ones after it, and either with `.gz` once compressed. Retention and shipping
 /// delete files, so a name counts as generated only if it could have come out of
 /// this grammar character for character, or is one of the [`legacy`] forms.
+///
+/// Files are ordered by name, so the date in a new name must not go back when
+/// local clocks do. [`file_date`](Self::file_date) sees to that.
 pub(crate) struct FileNames {
     dir: PathBuf,
     base: String,
@@ -25,7 +29,8 @@ pub(crate) struct FileNames {
     utc: bool,
 }
 
-/// A generated file name taken apart. The derived order is oldest first.
+/// A generated file name taken apart. The derived order is oldest first, which
+/// for local dates relies on [`FileNames::file_date`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GeneratedName {
     pub date: NaiveDateTime,
@@ -93,7 +98,8 @@ impl FileNames {
         &self.dir
     }
 
-    /// `now` rendered with the date pattern, which `new` has checked.
+    /// `now` rendered with the date pattern, which `new` has checked. A new file
+    /// starts when this changes.
     pub fn date(&self, now: &DateTime<Utc>) -> String {
         let date = if self.utc {
             format(now, &self.date_pattern)
@@ -103,10 +109,27 @@ impl FileNames {
         date.unwrap_or_default()
     }
 
-    /// The date that stands for the period `now` is in, as
-    /// [`parse`](Self::parse) gives it.
+    /// The date for the name of a file started at `now`.
+    ///
+    /// This is [`date`](Self::date), except while local clocks repeat a time and
+    /// that would be an earlier date than the last one before they went back.
+    /// The latter is used then, and the index tells the files apart. It depends
+    /// on `now` and the zone alone, so restarts and other processes agree.
+    pub fn file_date(&self, now: &DateTime<Utc>) -> String {
+        let date = self.date(now);
+        if self.utc {
+            return date;
+        }
+        match before_clocks_went_back(now, &Local).map(|before| self.date(&before)) {
+            Some(before) if self.parse_date(&date) < self.parse_date(&before) => before,
+            _ => date,
+        }
+    }
+
+    /// The [`file_date`](Self::file_date) of `now` as [`parse`](Self::parse)
+    /// gives it, which stands for the period `now` is in.
     pub fn period(&self, now: &DateTime<Utc>) -> Option<NaiveDateTime> {
-        self.parse_date(&self.date(now))
+        self.parse_date(&self.file_date(now))
     }
 
     pub fn name(&self, date: &str, index: u64) -> String {
@@ -179,6 +202,38 @@ impl FileNames {
         }
         Ok(found)
     }
+}
+
+/// The last instant before the clocks of `zone` went back, if the local time at
+/// `now` is one they have shown before.
+fn before_clocks_went_back(now: &DateTime<Utc>, zone: &impl TimeZone) -> Option<DateTime<Utc>> {
+    let local = now.with_timezone(zone).naive_local();
+    let LocalResult::Ambiguous(a, b) = zone.from_local_datetime(&local) else {
+        return None;
+    };
+    // Not `earliest()`: `Local` on Unix orders the pair by offset, which puts the
+    // later instant first.
+    let mut old = a.timestamp().min(b.timestamp());
+    let offset = |second| {
+        let utc = DateTime::from_timestamp(second, 0)?.naive_utc();
+        Some(zone.offset_from_utc_datetime(&utc).fix().local_minus_utc())
+    };
+    let mut new = now.timestamp();
+    let (old_offset, new_offset) = (offset(old)?, offset(new)?);
+    // chrono counts the end of a repeated time as ambiguous too, where `old` can
+    // be on this side of the change.
+    if old >= new || old_offset <= new_offset {
+        return None;
+    }
+    while new - old > 1 {
+        let middle = old + (new - old) / 2;
+        if offset(middle)? == old_offset {
+            old = middle;
+        } else {
+            new = middle;
+        }
+    }
+    DateTime::from_timestamp(old, 999_999_999)
 }
 
 /// Dates that cover every month, half of the day and digit count, in order.

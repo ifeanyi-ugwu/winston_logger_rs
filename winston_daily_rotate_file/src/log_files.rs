@@ -212,7 +212,7 @@ const PARTIAL_SUFFIX: &str = ".tmp";
 fn create_file(names: &FileNames, now: &DateTime<Utc>) -> io::Result<(File, PathBuf)> {
     // Past every index in use for this date, even if lower ones are free: the
     // index is what orders the files of one date.
-    let date = names.date(now);
+    let date = names.file_date(now);
     let period = names.period(now);
     let mut index = names
         .scan()?
@@ -456,5 +456,159 @@ mod tests {
         // The archive has more than the log.
         std::fs::write(&path, "on").unwrap();
         assert!(archived_in(&path, &archive).unwrap().is_none());
+    }
+
+    /// Run `body` in a copy of this test binary whose local zone is `zone`. `TZ`
+    /// cannot be changed safely in a process with other threads.
+    #[cfg(unix)]
+    fn in_zone(zone: &str, test: &str, body: fn()) {
+        const CHILD: &str = "WINSTON_TEST_ZONE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return body();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test])
+            .env("TZ", zone)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // A name that matches no test succeeds too.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn instant(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn local_names(dir: &Path, pattern: &str) -> FileNames {
+        FileNames::new(&crate::DailyRotateFileOptions {
+            filename: dir.join("app.log"),
+            date_pattern: pattern.to_owned(),
+            max_files: None,
+            max_size: None,
+            dirname: None,
+            zipped_archive: false,
+            utc: false,
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_of_a_repeated_hour_come_after_those_of_the_first_pass() {
+        in_zone(
+            "America/New_York",
+            "log_files::tests::files_of_a_repeated_hour_come_after_those_of_the_first_pass",
+            || {
+                use chrono::{Local, Offset, TimeZone};
+
+                let offset = |text| {
+                    let utc = instant(text).naive_utc();
+                    Local.offset_from_utc_datetime(&utc).fix()
+                };
+                // Without time zone data every zone is UTC.
+                assert_ne!(
+                    offset("2026-11-01T05:59:00Z"),
+                    offset("2026-11-01T06:00:00Z")
+                );
+                for pattern in [
+                    "%Y-%m-%d_%H-%M",
+                    "%Y-%m-%d_%H-%M%z",
+                    "%Y-%m-%d_%I-%M%p",
+                    "%s",
+                    "%Y-%m-%d_%H",
+                    "%Y-%m-%d%z",
+                    "%Y-%m-%d",
+                ] {
+                    assert_order_across_the_change(pattern, false, None);
+                    assert_order_across_the_change(pattern, true, None);
+                    assert_order_across_the_change(pattern, false, Some(3));
+                }
+                assert_names_around_the_change();
+            },
+        );
+    }
+
+    /// One file a minute from 01:58 EDT until after 02:00 EST, clocks going back
+    /// at 06:00Z.
+    #[cfg(unix)]
+    fn assert_order_across_the_change(pattern: &str, restart: bool, max_files: Option<u32>) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let open =
+            |now: DateTime<Utc>| LogFiles::open(local_names(temp.path(), pattern), &now).unwrap();
+        let start = instant("2026-11-01T05:58:00Z");
+        let (mut files, mut file) = open(start);
+        file.write_all(b"entry\n").unwrap();
+        let mut made = vec![files.active()];
+        for minute in 1..=63 {
+            let now = start + chrono::Duration::minutes(minute);
+            if restart {
+                (files, file) = open(now);
+            } else {
+                file = files.advance(&now).unwrap();
+            }
+            file.write_all(b"entry\n").unwrap();
+            made.push(files.active());
+            if let Some(max_files) = max_files {
+                files.prune(max_files, &now);
+            }
+
+            let rotated = &made[..made.len() - 1];
+            let kept = max_files.map_or(rotated.len(), |max| max as usize - 1);
+            assert_eq!(
+                files.rotated().unwrap(),
+                rotated[rotated.len().saturating_sub(kept)..],
+                "{pattern}, restart: {restart}, max_files: {max_files:?}, at {now}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_names_around_the_change() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let names = local_names(temp.path(), "%Y-%m-%d_%H-%M");
+        let (files, _) = LogFiles::open(names, &instant("2026-11-01T05:59:00Z")).unwrap();
+        let name = || files.active().file_name().unwrap().to_owned();
+        assert_eq!(name(), "app.log.2026-11-01_01-59");
+        files.advance(&instant("2026-11-01T06:00:00Z")).unwrap();
+        assert_eq!(name(), "app.log_1.2026-11-01_01-59");
+        files.advance(&instant("2026-11-01T07:00:00Z")).unwrap();
+        assert_eq!(name(), "app.log.2026-11-01_02-00");
+    }
+
+    /// Casey went back three hours in 2010, from 02:00 to 23:00 of the day
+    /// before.
+    #[cfg(unix)]
+    #[test]
+    fn a_period_never_goes_back_when_clocks_cross_midnight() {
+        in_zone(
+            "Antarctica/Casey",
+            "log_files::tests::a_period_never_goes_back_when_clocks_cross_midnight",
+            || {
+                let temp = tempfile::TempDir::new().unwrap();
+                for pattern in ["%Y-%m-%d_%H", "%Y-%m-%d"] {
+                    let names = local_names(temp.path(), pattern);
+                    let mut now = instant("2010-01-01T00:00:00Z");
+                    let mut latest = None;
+                    let mut held_back = false;
+                    while now < instant("2011-01-01T00:00:00Z") {
+                        let period = names.period(&now);
+                        assert!(period >= latest, "{pattern} at {now}");
+                        latest = period;
+                        held_back |= names.file_date(&now) != names.date(&now);
+                        now += chrono::Duration::minutes(5);
+                    }
+                    // The change was met.
+                    assert!(held_back, "{pattern}");
+                }
+            },
+        );
     }
 }

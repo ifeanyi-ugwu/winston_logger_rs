@@ -73,6 +73,8 @@ path separator.
 `app.log_1.2026-01-31` and so on, and a compressed one ends in `.gz`. Each start of the
 process begins a new file. Only names of exactly this form, or the form an earlier
 release gave them, are deleted or shipped, so other files can share the directory.
+When clocks go back, files started in the repeated time keep the last date before the
+change and are numbered on, so that names stay in order. `utc(true)` avoids this.
 
 **One filename per logger.** Two loggers with the same filename in one directory take
 each other's files for their own, even if their date patterns differ: an hourly
