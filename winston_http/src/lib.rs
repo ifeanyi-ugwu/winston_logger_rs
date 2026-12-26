@@ -11,43 +11,59 @@
 //!
 //! # Runtime requirement
 //!
-//! Requests run on a tokio runtime. The transport captures the current runtime
-//! when it is built, or at its first write if it was built outside one, and
-//! sends through it from whichever executor drives the Logger. If that runtime
-//! has shut down, a write uses the runtime running at that moment. Without a
-//! runtime at either point a write fails with a permanent error. Dropping a write
-//! aborts its request. Construct the Logger with [`tokio_spawner`] to run its
-//! per-transport task on tokio too:
+//! Requests run on a tokio runtime. The transport keeps the runtime that is
+//! current when it is built, or else the one current at the first write that has
+//! one, and sends through it from whichever executor drives the Logger. If that
+//! runtime has shut down, the next write moves to the runtime running at that
+//! moment, and fails with a permanent error when there is none. A request in
+//! flight at the shutdown is sent again on the new runtime, so without
+//! [`Retry`](winston_transport::Retry) the endpoint can receive it twice. The
+//! runtime needs its time and IO drivers (`enable_all`): without them the request
+//! task panics and the write fails with a permanent error that says so. Dropping
+//! a write aborts its request. Construct the Logger with [`tokio_spawner`] to run
+//! its per-transport task on tokio too:
 //!
 //! ```ignore
 //! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
 //! logger.add_transport(HttpTransport::builder().url("https://...").build());
 //! ```
 //!
-//! A transport built inside a current-thread runtime sends on that runtime's
-//! thread. Blocking the thread while a write is in flight, as the synchronous
-//! `Logger::close` and `Logger::flush` do, leaves the request unable to run, and
-//! its timeout cannot fire. Use `Logger::close_async` there.
+//! A current-thread runtime runs a request only while its thread is driving the
+//! runtime. A write awaited while that thread is blocked, as with the synchronous
+//! `Logger::close` and `Logger::flush`, or idle, never progresses, and the
+//! request timeout cannot fire. Use `Logger::close_async` there, or a
+//! multi-thread runtime.
 //!
 //! # Errors
 //!
 //! A non-2xx answer is an [`HttpError`] that carries the status and any
 //! `Retry-After` delay; reach it with `TransportError::downcast_ref`. Redirects
-//! are not followed: a client that follows them turns the POST into a GET and
-//! drops the body, so a 3xx is an error, and so is an answer from a URL other than
-//! the one requested, which a supplied client that follows redirects produces. A
-//! 3xx and a 4xx other than 408 and 429 are permanent. Other failures are
-//! transient, except a request that cannot be built, which is permanent. No error
-//! text contains the URL.
+//! are never followed, whatever the client configuration: a followed redirect
+//! turns the POST into a GET without its body. A 3xx is an error. A 3xx and a 4xx
+//! other than 408 and 429 are permanent. Other failures are transient, except a
+//! request that cannot be built, which is permanent. No error text contains the
+//! URL.
+//!
+//! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
+//! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
+//! gets one attempt, so closing against an endpoint that hangs takes up to the
+//! number of queued batches times the timeout. Keep the timeout well below the
+//! `Retry` limit.
 
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{
     header::{HeaderValue, RETRY_AFTER},
-    redirect, Client,
+    redirect, Client, ClientBuilder,
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap, error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration,
+    collections::HashMap,
+    error::Error,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::runtime::Handle;
 use winston_transport::{
@@ -128,15 +144,18 @@ impl fmt::Display for RuntimeGone {
 impl Error for RuntimeGone {}
 
 #[derive(Debug)]
-struct Redirected;
+struct RequestPanicked;
 
-impl fmt::Display for Redirected {
+impl fmt::Display for RequestPanicked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the endpoint redirected the request, which the transport does not follow")
+        f.write_str(
+            "the request task panicked; the tokio runtime needs its time and IO drivers, \
+             so build it with `enable_all`",
+        )
     }
 }
 
-impl Error for Redirected {}
+impl Error for RequestPanicked {}
 
 /// Aborts the request task when the write that spawned it is dropped.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -162,19 +181,22 @@ fn is_permanent_status(status: u16) -> bool {
     (300..500).contains(&status) && status != 408 && status != 429
 }
 
+/// Adjusts the `reqwest` client the transport builds.
+type ConfigureClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>;
+
 #[derive(Clone)]
 pub struct HttpTransportOptions {
     pub url: String,
     pub headers: Option<HashMap<String, String>>,
-    /// Per-request timeout. Defaults to 10 seconds. It is applied to each
-    /// request, so it also bounds a supplied [`client`](HttpTransportOptions::client).
+    /// Timeout for each request. Defaults to 10 seconds. It is applied after
+    /// [`configure_client`](HttpTransportOptions::configure_client), so a timeout
+    /// set there is replaced.
     pub timeout: Option<Duration>,
-    /// A client to send with, for a private CA, a proxy or a connection pool
-    /// shared with other code. The type is `reqwest` 0.12's, so the caller needs
-    /// that version. A client that follows redirects is safe to use: the
-    /// transport reports an answer from a different URL as a permanent error.
-    /// Without one the transport builds its own, which does not follow redirects.
-    pub client: Option<Client>,
+    /// Adjusts the client before it is built, for a private CA, a proxy or a
+    /// connection pool setting. The transport then turns redirects off and sets
+    /// the timeout, replacing whatever the closure chose for either. The type is
+    /// `reqwest` 0.12's, so the caller needs that version.
+    pub configure_client: Option<ConfigureClient>,
 }
 
 /// What a request needs, cheap to clone into a spawned task or an ingest handle.
@@ -183,8 +205,7 @@ struct Sender {
     client: Client,
     url: String,
     headers: Option<HashMap<String, String>>,
-    timeout: Option<Duration>,
-    runtime: Option<Handle>,
+    runtime: Arc<Mutex<Option<Handle>>>,
 }
 
 impl Sender {
@@ -201,11 +222,7 @@ impl Sender {
         }
         .map_err(TransportError::permanent)?;
 
-        let mut request = self
-            .client
-            .post(&self.url)
-            .body(body)
-            .timeout(self.timeout.unwrap_or(DEFAULT_TIMEOUT));
+        let mut request = self.client.post(&self.url).body(body);
         if let Some(headers) = &self.headers {
             for (key, value) in headers {
                 request = request.header(key, value);
@@ -219,13 +236,7 @@ impl Sender {
             .entry(reqwest::header::CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
 
-        let requested = request.url().clone();
         let response = self.execute(request).await?;
-        if response.url() != &requested {
-            // A client that follows redirects has already turned the POST into a
-            // GET without its body, so the answer says nothing about delivery.
-            return Err(TransportError::permanent(Redirected));
-        }
 
         let status = response.status();
         if status.is_success() {
@@ -253,16 +264,14 @@ impl Sender {
     /// deliver later.
     async fn execute(&self, request: reqwest::Request) -> TransportResult<reqwest::Response> {
         let first = self
-            .runtime
-            .clone()
-            .or_else(|| Handle::try_current().ok())
+            .runtime()
             .ok_or_else(|| TransportError::permanent(NoRuntime))?;
         let again = request.try_clone();
 
         let outcome = match self.spawn_on(&first, request).await {
             // The runtime the transport was built in has shut down. Another one
             // may be running the Logger now.
-            Err(e) if e.is_cancelled() => match (again, Handle::try_current().ok()) {
+            Err(e) if e.is_cancelled() => match (again, self.replace_runtime()) {
                 (Some(request), Some(current)) => self.spawn_on(&current, request).await,
                 _ => return Err(TransportError::permanent(RuntimeGone)),
             },
@@ -280,8 +289,27 @@ impl Sender {
                 })
             }
             Err(e) if e.is_cancelled() => Err(TransportError::permanent(RuntimeGone)),
+            Err(e) if e.is_panic() => Err(TransportError::permanent(RequestPanicked)),
             Err(_) => Err(TransportError::other(SendAborted)),
         }
+    }
+
+    /// The runtime requests go to: the one found by an earlier write, else the one
+    /// running now, which is then kept.
+    fn runtime(&self) -> Option<Handle> {
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Handle::try_current().ok();
+        }
+        slot.clone()
+    }
+
+    /// Moves to the runtime running now, after the kept one shut down.
+    fn replace_runtime(&self) -> Option<Handle> {
+        let current = Handle::try_current().ok()?;
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(current.clone());
+        Some(current)
     }
 
     async fn spawn_on(
@@ -301,21 +329,24 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new(options: HttpTransportOptions) -> Self {
-        let client = options.client.unwrap_or_else(|| {
-            Client::builder()
-                .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
-                .redirect(redirect::Policy::none())
-                .build()
-                .expect("Failed to build HTTP client")
-        });
+        let mut client = ClientBuilder::new();
+        if let Some(configure) = &options.configure_client {
+            client = configure(client);
+        }
+        // A followed redirect turns the POST into a GET without its body, so
+        // redirects stay off whatever the closure chose.
+        let client = client
+            .redirect(redirect::Policy::none())
+            .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
+            .build()
+            .expect("Failed to build HTTP client");
 
         Self {
             sender: Sender {
                 client,
                 url: options.url,
                 headers: options.headers,
-                timeout: options.timeout,
-                runtime: Handle::try_current().ok(),
+                runtime: Arc::new(Mutex::new(Handle::try_current().ok())),
             },
         }
     }
@@ -382,7 +413,7 @@ impl HttpTransportBuilder {
                 url: String::new(),
                 headers: None,
                 timeout: None,
-                client: None,
+                configure_client: None,
             },
         }
     }
@@ -402,9 +433,23 @@ impl HttpTransportBuilder {
         self
     }
 
-    /// Send with `client` instead of a transport-built one.
-    pub fn client(mut self, client: Client) -> Self {
-        self.options.client = Some(client);
+    /// Adjusts the client the transport builds, for example to trust a private CA:
+    ///
+    /// ```ignore
+    /// HttpTransport::builder()
+    ///     .url("https://logs.internal/ingest")
+    ///     .configure_client(|client| client.add_root_certificate(ca.clone()))
+    ///     .build();
+    /// ```
+    ///
+    /// Redirects stay off and the timeout is the transport's, whatever `configure`
+    /// sets for them. [`build`](HttpTransportBuilder::build) panics if the
+    /// configured client cannot be built.
+    pub fn configure_client(
+        mut self,
+        configure: impl Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static,
+    ) -> Self {
+        self.options.configure_client = Some(Arc::new(configure));
         self
     }
 
@@ -772,8 +817,8 @@ mod tests {
         assert!(!text.contains("pw"), "{text}");
     }
 
-    #[tokio::test]
-    async fn a_request_that_never_answers_times_out() {
+    /// Accepts connections and never answers. The returned streams keep them open.
+    fn hanging_server() -> (u16, Arc<Mutex<Vec<std::net::TcpStream>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let held = Arc::new(Mutex::new(Vec::new()));
@@ -783,6 +828,12 @@ mod tests {
                 keep.lock().unwrap().push(stream);
             }
         });
+        (port, held)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_answers_times_out() {
+        let (port, _held) = hanging_server();
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .timeout(Duration::from_millis(150))
@@ -797,19 +848,159 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_supplied_client_is_used() {
+    async fn a_configured_client_is_used() {
         let (port, seen) = scripted_server(vec![]);
-        let mut defaults = reqwest::header::HeaderMap::new();
-        defaults.insert("x-from-client", "yes".parse().unwrap());
-        let client = Client::builder().default_headers(defaults).build().unwrap();
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
-            .client(client)
+            .configure_client(|client| {
+                let mut defaults = reqwest::header::HeaderMap::new();
+                defaults.insert("x-from-client", "yes".parse().unwrap());
+                client.default_headers(defaults)
+            })
             .build();
 
         transport.log(entry("a")).await.expect("log");
 
         assert_eq!(seen.lock().unwrap()[0].headers["x-from-client"], "yes");
+    }
+
+    #[tokio::test]
+    async fn a_configured_timeout_gives_way_to_the_transports() {
+        let (port, _held) = hanging_server();
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .timeout(Duration::from_millis(150))
+            .configure_client(|client| client.timeout(Duration::from_secs(3600)))
+            .build();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
+            .await
+            .expect("the transport's timeout applied")
+            .expect_err("timeout");
+
+        assert!(!err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_url_with_a_fragment_is_delivered() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder()
+            .url(&format!("{}/a#frag", url_of(port)))
+            .build();
+
+        transport.log(entry("a")).await.expect("log");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_the_same_url_is_an_error_whatever_the_configured_policy() {
+        let (port, seen) = scripted_server(vec![(302, vec![("Location", "/".to_string())])]);
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
+            .build();
+
+        let err = transport.log(entry("a")).await.expect_err("302");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(302));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn a_307_never_reaches_the_second_host_whatever_the_configured_policy() {
+        let (target_port, target) = scripted_server(vec![]);
+        let location = format!("{}/moved", url_of(target_port));
+        let (port, _) = scripted_server(vec![(307, vec![("Location", location)])]);
+        let mut headers = HashMap::new();
+        headers.insert("X-Api-Key".to_string(), "secret".to_string());
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
+            .build();
+
+        let err = transport.log(entry("a")).await.expect_err("307");
+
+        assert!(err.is_permanent());
+        assert!(
+            target.lock().unwrap().is_empty(),
+            "the second host was reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_is_permanent_and_names_no_url() {
+        let mut headers = HashMap::new();
+        headers.insert("bad header".to_string(), "x".to_string());
+        let mut transport = HttpTransport::builder()
+            .url("http://127.0.0.1:1/?token=SECRET")
+            .headers(headers)
+            .build();
+
+        let err = transport
+            .log(entry("a"))
+            .await
+            .expect_err("bad header name");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_url_without_a_host_is_permanent_and_names_no_url() {
+        let mut transport = HttpTransport::builder()
+            .url("mailto:ops@example.com?token=SECRET")
+            .build();
+
+        let err = transport.log(entry("a")).await.expect_err("no host");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_scheme_is_permanent_and_names_no_url() {
+        let mut transport = HttpTransport::builder()
+            .url("ftp://127.0.0.1/?token=SECRET")
+            .build();
+
+        let err = transport.log(entry("a")).await.expect_err("scheme");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[test]
+    fn a_runtime_found_by_the_first_write_serves_later_writes_from_any_executor() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(transport.log(entry("first")))
+            .expect("first write inside a runtime");
+        futures::executor::block_on(transport.log(entry("second")))
+            .expect("second write from another executor");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_runtime_without_drivers_gives_a_permanent_error_naming_enable_all() {
+        let (port, _) = scripted_server(vec![]);
+        let bare = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let mut transport =
+            bare.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("panicked");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("enable_all"), "{err}");
     }
 
     #[test]
@@ -848,27 +1039,6 @@ mod tests {
         writer.close().await.expect("close");
 
         assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
-    }
-
-    #[tokio::test]
-    async fn a_client_that_follows_redirects_does_not_hide_a_lost_body() {
-        let (target_port, target) = scripted_server(vec![]);
-        let location = format!("{}/moved", url_of(target_port));
-        let (port, _) = scripted_server(vec![(302, vec![("Location", location)])]);
-        let mut transport = HttpTransport::builder()
-            .url(&url_of(port))
-            .client(Client::new())
-            .build();
-
-        let err = transport.log(entry("a")).await.expect_err("redirected");
-
-        assert!(err.is_permanent());
-        assert!(err.to_string().contains("redirected"), "{err}");
-        let target = target.lock().unwrap();
-        assert!(
-            target.iter().all(|s| s.body.is_empty()),
-            "the body moved on"
-        );
     }
 
     #[test]
