@@ -21,7 +21,8 @@ winston_streams = "0.1"
 | `transform_stream` | a `Format<LogInfo>` run as a `TransformStream` |
 
 A stream error is terminal. A `SinkTransport` whose sink fails therefore fails every
-later write, where a native transport reports the error and carries on.
+later write, where a native transport reports the error and carries on. Those errors are
+permanent, so `Retry` does not repeat them.
 `SinkTransport` is `Medium::Local`; override the overflow policy on its
 `LoggerTransport` for a remote sink.
 

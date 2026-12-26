@@ -96,7 +96,8 @@ impl ReadableSource<LogInfo> for BoxedQuerySource {
 /// stream can supply, so the adapter builds a `WritableStream` around the sink
 /// on `spawn` and writes through its writer. A stream error is terminal: once
 /// the sink fails, every later `log` fails too, where a native transport would
-/// recover on the next entry.
+/// recover on the next entry. Its errors are therefore
+/// [permanent](TransportError::permanent), and `Retry` does not repeat them.
 ///
 /// Each `log` waits for the sink to finish the write, so the stream never queues
 /// an entry. `flush` does nothing, because a `WritableSink` has no flush: a sink
@@ -137,11 +138,11 @@ where
         self.writer
             .write(entry)
             .await
-            .map_err(TransportError::other)
+            .map_err(TransportError::permanent)
     }
 
     async fn close(self) -> TransportResult<()> {
-        self.writer.close().await.map_err(TransportError::other)
+        self.writer.close().await.map_err(TransportError::permanent)
     }
 }
 
@@ -284,6 +285,47 @@ mod tests {
         logger.close();
 
         assert_eq!(seen.lock().unwrap().as_slice(), ["one"]);
+    }
+
+    struct BrokenSink;
+
+    impl WritableSink<FormattedEntry> for BrokenSink {
+        async fn write(
+            &mut self,
+            _: FormattedEntry,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Err("broken".into())
+        }
+    }
+
+    struct Counted<T>(T, Arc<Mutex<usize>>);
+
+    impl<T: Transport> Transport for Counted<T> {
+        const MEDIUM: Medium = T::MEDIUM;
+
+        async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+            *self.1.lock().unwrap() += 1;
+            self.0.log(entry).await
+        }
+    }
+
+    #[test]
+    fn a_dead_sink_is_a_permanent_failure_that_retry_does_not_repeat() {
+        let attempts = Arc::new(Mutex::new(0));
+        let sink = Counted(
+            SinkTransport::new(BrokenSink, thread_spawner),
+            Arc::clone(&attempts),
+        );
+        let mut transport =
+            winston_transport::Retry::new(sink, std::time::Duration::from_millis(200));
+
+        for calls in 1..=2 {
+            let entry = FormattedEntry::new(LogInfo::new("info", "x"), None);
+            let err = futures::executor::block_on(transport.log(entry)).unwrap_err();
+            assert!(err.is_permanent());
+            assert_eq!(*attempts.lock().unwrap(), calls);
+        }
     }
 
     /// Holds entries in a write buffer until it is flushed. Fails to write

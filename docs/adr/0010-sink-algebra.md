@@ -228,7 +228,7 @@ test through a `WritableStream` use it as a dev-dependency. `winston_streams` pr
 - `SinkTransport`: runs a `WritableSink` as a `Transport`. A `WritableSink` needs a
   controller that only a running stream can supply, so the adapter builds a
   `WritableStream` around the sink and writes through its writer. A stream error is
-  terminal, so a failed sink fails every later write.
+  terminal, so a failed sink fails every later write, with a permanent error.
 - `transform_stream`: runs a `Format<LogInfo>` as a `TransformStream`.
 
 `Logger::query` pulls each source directly. The proxy drains (`pipe_to_ingest`,
