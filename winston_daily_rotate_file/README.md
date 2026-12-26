@@ -101,6 +101,8 @@ protects against a power loss and can take milliseconds.
 If the disk fills up in the middle of a write, the rest of that write is held in memory
 and goes out first once there is room. A crash before that loses it, although `log`
 succeeded.
+An ingest through `ingest_handle` returns an error instead and
+holds none of the batch, though part of it may be in the files.
 
 **Failures.** If a new file cannot be created, entries keep going to the current one,
 which grows past `max_size` for as long as that lasts. The rotation is tried again once a

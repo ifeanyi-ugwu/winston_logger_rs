@@ -141,7 +141,8 @@ impl FileTransportBuilder {
 ///
 /// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
 /// rest is held in memory and goes out with the next write or `flush` that
-/// succeeds. A crash before then loses it.
+/// succeeds. A crash before then loses it. An ingest handle instead returns an
+/// error and keeps none of the batch.
 ///
 /// Queries read only JSON lines with string `level` and `message` fields, and
 /// skip anything else. A format such as `logform::json()` produces them.
@@ -223,12 +224,12 @@ fn open_log(path: &Path) -> io::Result<LineWriter> {
     Ok(writer)
 }
 
-/// Append `lines` to the log at `path`.
+/// Point `writer` back at `path` if the open file is no longer there.
 ///
 /// Another process can have drained and deleted the open file, and writes to it
-/// would still succeed. A file that was only renamed takes `lines` if `path`
+/// would still succeed. A file that was only renamed stays in use if `path`
 /// cannot be opened again.
-fn append_at(writer: &mut LineWriter, path: &Path, lines: &[u8]) -> io::Result<()> {
+fn follow_path(writer: &mut LineWriter, path: &Path) -> io::Result<()> {
     let regular = writer.get_ref().metadata()?.is_file();
     if regular && !is_in_place(writer.get_ref(), path)? {
         writer.drain()?;
@@ -242,7 +243,7 @@ fn append_at(writer: &mut LineWriter, path: &Path, lines: &[u8]) -> io::Result<(
             Err(_) => {}
         }
     }
-    writer.append(lines)
+    Ok(())
 }
 
 fn ends_mid_line(file: &File, path: &Path) -> io::Result<bool> {
@@ -280,7 +281,9 @@ impl Transport for FileTransport {
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         let line = format!("{entry}\n");
-        append_at(&mut self.writer.lock(), &self.path, line.as_bytes())?;
+        let mut writer = self.writer.lock();
+        follow_path(&mut writer, &self.path)?;
+        writer.append(line.as_bytes())?;
         Ok(())
     }
 
@@ -289,7 +292,9 @@ impl Transport for FileTransport {
         for entry in entries {
             writeln!(lines, "{entry}")?;
         }
-        append_at(&mut self.writer.lock(), &self.path, &lines)?;
+        let mut writer = self.writer.lock();
+        follow_path(&mut writer, &self.path)?;
+        writer.append(&lines)?;
         Ok(())
     }
 
@@ -588,7 +593,9 @@ impl DynIngestHandle for FileIngestHandle {
                 // round-trips through the queryable on-disk format.
                 writeln!(lines, "{}", entry.to_flat_value())?;
             }
-            append_at(&mut self.writer.lock(), &self.path, &lines)?;
+            let mut writer = self.writer.lock();
+            follow_path(&mut writer, &self.path)?;
+            writer.append_all(&lines)?;
             Ok(())
         })
     }

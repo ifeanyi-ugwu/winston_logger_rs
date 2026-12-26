@@ -67,6 +67,8 @@ for the disk, which protects against a power loss and can take milliseconds.
 If the disk fills up in the middle of a write, the rest of that write is held in memory
 and goes out first once there is room. A crash before that loses it, although `log`
 succeeded.
+An ingest through `ingest_handle` returns an error instead and
+holds none of the batch, though part of it may be in the file.
 
 **A line cut short.** A crash can leave the file without a final newline. Opening it again
 ends that line in place and changes nothing else. Queries skip lines that are not
