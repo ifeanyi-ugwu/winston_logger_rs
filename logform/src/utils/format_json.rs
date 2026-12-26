@@ -17,8 +17,8 @@ fn quote(s: &str, sgr: bool) -> String {
 /// Characters that move or reorder text without being control characters:
 /// the line and paragraph separators and the bidirectional controls.
 fn is_layout_control(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
 fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {

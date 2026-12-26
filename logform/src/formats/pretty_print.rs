@@ -194,6 +194,16 @@ mod tests {
     }
 
     #[test]
+    fn zero_width_and_byte_order_characters_are_escaped_in_every_field() {
+        for c in ['\u{200b}', '\u{feff}'] {
+            let info =
+                LogInfo::new("info", format!("a{c}b")).with_meta(format!("k{c}"), format!("v{c}"));
+            let out = pretty_print().finalize(&info).unwrap();
+            assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
+        }
+    }
+
+    #[test]
     fn the_real_level_wins_over_a_meta_entry() {
         let info = LogInfo::new("info", "m").with_meta("level", "x");
         let out = pretty_print().finalize(&info).unwrap();

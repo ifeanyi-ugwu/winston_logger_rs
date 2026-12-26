@@ -266,8 +266,9 @@ assert_eq!(format.finalize(&LogInfo::new("info", "hi")).unwrap(), "info - hi");
 
 Strings print in single quotes with quotes, backslashes and control characters
 escaped, so a value cannot add a line to the output. The line and paragraph
-separators (U+2028, U+2029) and the bidirectional controls (U+061C, U+200E,
-U+200F, U+202A to U+202E, U+2066 to U+2069) are printed as `\u{202e}` and the
+separators (U+2028, U+2029), the zero-width space and byte order mark (U+200B,
+U+FEFF) and the bidirectional controls (U+061C, U+200E, U+200F, U+202A to
+U+202E, U+2066 to U+2069) are printed as `\u{202e}` and the
 like, in keys and values alike.
 
 A key prints bare when it is a plain word and in single quotes when it is
