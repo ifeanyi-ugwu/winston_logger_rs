@@ -7,6 +7,7 @@ use crate::{
 use logform::IntoFormatPipeline;
 use std::collections::HashMap;
 
+/// Builds a [`Logger`]. Get one from [`Logger::builder`].
 pub struct LoggerBuilder {
     options: LoggerOptions,
     spawn_fn: Option<SpawnFn>,
@@ -19,6 +20,7 @@ impl Default for LoggerBuilder {
 }
 
 impl LoggerBuilder {
+    /// Every setting unset; `build` fills in the defaults of [`Logger::new`].
     pub fn new() -> Self {
         LoggerBuilder {
             options: LoggerOptions::default(),
@@ -26,16 +28,23 @@ impl LoggerBuilder {
         }
     }
 
+    /// Where workers run, by default one OS thread per queued transport. See
+    /// [`Logger::new_with_spawner`].
     pub fn spawner(mut self, spawn_fn: SpawnFn) -> Self {
         self.spawn_fn = Some(spawn_fn);
         self
     }
 
+    /// The least severe level logged, `info` by default. A transport with its own
+    /// level uses that instead. A name the level table lacks is reported on stderr
+    /// and counts as unset.
     pub fn level<T: Into<String>>(mut self, level: T) -> Self {
         self.options = self.options.level(level);
         self
     }
 
+    /// The logger's format, JSON without a timestamp by default. End a chain with
+    /// `finalize`, not `chain`, so that its transforms run once per entry.
     pub fn format<F>(mut self, format: F) -> Self
     where
         F: IntoFormatPipeline,
@@ -44,11 +53,13 @@ impl LoggerBuilder {
         self
     }
 
+    /// Appends a transport.
     pub fn transport(mut self, transport: impl IntoLoggerTransport) -> Self {
         self.options = self.options.transport(transport);
         self
     }
 
+    /// Appends a transport that [`Logger::query`] can read.
     pub fn queryable_transport<T>(mut self, transport: T) -> Self
     where
         T: winston_transport::Transport + winston_transport::Queryable,
@@ -57,6 +68,7 @@ impl LoggerBuilder {
         self
     }
 
+    /// Replaces every transport added so far.
     pub fn transports<I>(mut self, transports: I) -> Self
     where
         I: IntoIterator,
@@ -66,11 +78,15 @@ impl LoggerBuilder {
         self
     }
 
+    /// Replaces the standard level table. A lower number is more severe.
     pub fn levels(mut self, levels: HashMap<String, u8>) -> Self {
         self.options = self.options.levels(levels);
         self
     }
 
+    /// Makes the logger and starts its workers. A
+    /// [`LoggerTransport`](crate::LoggerTransport) that is already attached is
+    /// skipped and reported on stderr.
     pub fn build(self) -> Logger {
         let spawn_fn = self.spawn_fn.unwrap_or_else(pipeline::default_spawner);
         Logger::new_with_spawner(Some(self.options), spawn_fn)

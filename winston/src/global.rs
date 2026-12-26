@@ -160,6 +160,21 @@ pub fn flush() -> Result<(), crate::FlushError> {
     global_logger().flush()
 }
 
+/// Flushes and closes the global logger. See
+/// [`Logger::close`](crate::Logger::close).
+///
+/// Call it before the process exits, `std::process::exit` included, unless the
+/// [`Guard`] from [`init_guarded`] does it: the logger lives in a `static`, which
+/// is never dropped.
+///
+/// The logger stays initialized. Afterwards [`is_initialized`] is still `true`,
+/// [`log()`] discards entries, [`try_log`] returns `true` for an entry it
+/// discards, and [`init`] still panics. Closing again is harmless.
+///
+/// # Panics
+/// Panics if the global logger is not initialized. Like
+/// [`Logger::close`](crate::Logger::close), it also panics if it has to wait
+/// inside a `futures` executor; await [`close_async`] there.
 pub fn close() {
     global_logger().close();
 }

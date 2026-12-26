@@ -185,8 +185,17 @@ impl std::fmt::Debug for LoggerOptions {
 /// useful ones (metrics, dashboards, last-known-state telemetry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OverflowPolicy {
+    /// The caller waits until the queue has room. This is the `Default` value of the
+    /// enum; a transport's default follows its
+    /// [`MEDIUM`](winston_transport::Transport::MEDIUM).
     #[default]
     Block,
+    /// The entry being logged is discarded and counted in
+    /// [`dropped_total`](crate::TransportStats::dropped_total).
     DropNewest,
+    /// The oldest queued entry is discarded to make room and counted in
+    /// [`dropped_total`](crate::TransportStats::dropped_total), as well as in
+    /// `dispatched_total` from when it was queued. A pending flush is never evicted;
+    /// if nothing else is queued, the new entry is dropped.
     DropOldest,
 }

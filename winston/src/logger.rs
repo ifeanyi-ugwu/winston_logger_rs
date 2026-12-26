@@ -20,6 +20,14 @@ use winston_transport::{DynQueryHandle, LogQuery, Transport, TransportError};
 
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 
+/// Identifies one attached transport. Pass it to
+/// [`Logger::remove_transport`] or [`Logger::transport_stats`]. It also appears
+/// in [`TransportQueryResult`] and [`BackpressureEvent`].
+///
+/// [`Logger::add_transport`] and the chain started by [`Logger::transport`] return
+/// one. For a transport given to the builder or to [`LoggerOptions`], the handle
+/// is seen only in query results and backpressure events. Loggers never share a
+/// handle. A handle returned when nothing was attached matches no transport.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TransportHandle(pub(crate) usize);
 
@@ -62,17 +70,21 @@ impl std::fmt::Display for FlushError {
 
 impl std::error::Error for FlushError {}
 
+/// Settings for a transport about to be attached, from [`Logger::transport`].
+/// Nothing is attached until `add`.
 pub struct TransportBuilder<'a> {
     logger: &'a Logger,
     logger_transport: LoggerTransport,
 }
 
 impl<'a> TransportBuilder<'a> {
+    /// See [`LoggerTransport::with_level`].
     pub fn with_level(mut self, level: impl Into<String>) -> Self {
         self.logger_transport = self.logger_transport.with_level(level);
         self
     }
 
+    /// See [`LoggerTransport::with_format`].
     pub fn with_format<F>(mut self, format: F) -> Self
     where
         F: logform::IntoFormatPipeline,
@@ -81,16 +93,20 @@ impl<'a> TransportBuilder<'a> {
         self
     }
 
+    /// See [`LoggerTransport::with_overflow_policy`].
     pub fn with_overflow_policy(mut self, policy: OverflowPolicy) -> Self {
         self.logger_transport = self.logger_transport.with_overflow_policy(policy);
         self
     }
 
+    /// See [`LoggerTransport::with_queue_capacity`].
     pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.logger_transport = self.logger_transport.with_queue_capacity(capacity);
         self
     }
 
+    /// Attaches the transport and starts its worker, as
+    /// [`Logger::add_transport`] does. On a closed logger nothing is attached.
     pub fn add(self) -> TransportHandle {
         self.logger.add_transport(self.logger_transport)
     }
@@ -594,10 +610,35 @@ pub struct Logger {
 }
 
 impl Logger {
+    /// A logger with `options`. `None` is the same as [`LoggerOptions::new`]: level
+    /// `info`, JSON without a timestamp, no transports, and the levels `error` (0),
+    /// `warn` (1), `info` (2), `debug` (3) and `trace` (4). Level names are
+    /// case-sensitive.
+    ///
+    /// Workers run on [`default_spawner`](crate::default_spawner), one OS thread per
+    /// queued transport, including transports added later. Use
+    /// [`new_with_spawner`](Logger::new_with_spawner) to choose another.
     pub fn new(options: Option<LoggerOptions>) -> Self {
         Self::new_with_spawner(options, pipeline::default_spawner())
     }
 
+    /// Like [`new`](Logger::new), with workers run by `spawn_fn`. Use it to put them
+    /// on an async runtime or on a bounded number of threads
+    /// ([`pooled_spawner`](crate::pooled_spawner),
+    /// [`single_threaded_spawner`](crate::single_threaded_spawner)).
+    /// [`SpawnFn`](crate::SpawnFn) shows the closures for Tokio and smol.
+    ///
+    /// The logger keeps `spawn_fn` and uses it for transports added later too. Each
+    /// queued transport's worker is one future passed to it. A transport made with
+    /// [`from_sink`](LoggerTransport::from_sink) has no worker. The workers for the
+    /// transports in `options` are spawned before this returns, so a runtime that
+    /// `spawn_fn` relies on must exist already.
+    ///
+    /// `spawn_fn` must run each future to completion. A worker that is never polled
+    /// writes nothing, and `flush` and `close` then wait for it forever. If the
+    /// workers run on the current thread, use
+    /// [`flush_async`](Logger::flush_async) and
+    /// [`close_async`](Logger::close_async).
     pub fn new_with_spawner(options: Option<LoggerOptions>, spawn_fn: pipeline::SpawnFn) -> Self {
         Logger {
             core: Arc::new(Core::new(options, spawn_fn)),
@@ -605,6 +646,16 @@ impl Logger {
         }
     }
 
+    /// The usual way to make a logger. Chain `level`, `levels`, `format`,
+    /// `transport`, `queryable_transport`, `transports` and `spawner`, then call
+    /// `build`. What is left unset takes the defaults of [`new`](Logger::new).
+    ///
+    /// ```
+    /// use winston::{transports::stdout, Logger};
+    ///
+    /// let logger = Logger::builder().level("debug").transport(stdout()).build();
+    /// assert!(logger.is_level_enabled("debug"));
+    /// ```
     pub fn builder() -> LoggerBuilder {
         LoggerBuilder::new()
     }
@@ -886,6 +937,17 @@ impl Logger {
         futures::executor::block_on(self.query(options))
     }
 
+    /// Configures a transport and attaches it in one chain. Set any of `with_level`,
+    /// `with_format`, `with_overflow_policy` and `with_queue_capacity`, then call
+    /// `add`, which returns the [`TransportHandle`].
+    ///
+    /// Nothing is attached until `add`. Dropping the chain before it attaches
+    /// nothing, and the compiler does not warn.
+    ///
+    /// It takes a transport that accepts [`FormattedEntry`](logform::FormattedEntry),
+    /// not a [`LoggerTransport`] such as [`stdout()`](crate::transports::stdout)
+    /// returns. For one of those, for a structured or queryable transport, or for an
+    /// `on_error` hook, use [`add_transport`](Logger::add_transport).
     pub fn transport<T>(&self, transport: T) -> TransportBuilder<'_>
     where
         T: Transport,

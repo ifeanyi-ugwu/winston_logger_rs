@@ -42,6 +42,22 @@ pub struct LoggerTransport {
 }
 
 impl LoggerTransport {
+    /// Wraps `transport` so that its level, format, queue and error hook can be set
+    /// before it is attached.
+    ///
+    /// Unless changed, it follows the logger's level and format, takes its overflow
+    /// policy from [`Transport::MEDIUM`] (`Local` blocks, `Remote` drops the newest),
+    /// queues up to [`DEFAULT_TRANSPORT_QUEUE_CAPACITY`] entries and reports failures
+    /// on stderr. It is not queryable, even if the transport implements
+    /// [`Queryable`]; use [`queryable`](LoggerTransport::queryable) for that.
+    ///
+    /// No worker starts until a logger attaches it. It can be attached once, clones
+    /// included. One that is never attached drops the transport without calling its
+    /// `close`.
+    ///
+    /// `E` is inferred unless the transport implements `Transport` for both entry
+    /// types. [`structured`](LoggerTransport::structured) picks
+    /// [`LogInfo`](logform::LogInfo).
     pub fn new<E, T>(transport: T) -> Self
     where
         E: TransportEntry,
@@ -114,6 +130,18 @@ impl LoggerTransport {
         self
     }
 
+    /// A format for this transport, in place of the logger's rendering.
+    ///
+    /// The logger's transforms still run first, once per entry, and `format` receives
+    /// their result. Only the logger's rendering step is replaced. A logger format
+    /// such as `timestamp().chain(json())` is a rendering step as a whole, so this
+    /// transport gets none of its enrichment; `timestamp().finalize(json())` keeps the
+    /// two apart.
+    ///
+    /// A format with no rendering step does not fall back to the logger's: a string
+    /// transport then writes the unrendered [`LogInfo`](logform::LogInfo). An entry
+    /// that `format` drops is missed by this transport only. A structured transport
+    /// runs the transforms and never renders.
     pub fn with_format<F>(mut self, format: F) -> Self
     where
         F: IntoFormatPipeline,
@@ -122,6 +150,10 @@ impl LoggerTransport {
         self
     }
 
+    /// What happens when this transport's queue is full, in place of the default from
+    /// its [`MEDIUM`](Transport::MEDIUM). It does not apply to a
+    /// [`from_sink`](LoggerTransport::from_sink) transport, which has no queue. A
+    /// transport that is already attached keeps the policy it was attached with.
     pub fn with_overflow_policy(mut self, policy: OverflowPolicy) -> Self {
         self.overflow_policy = policy;
         self
@@ -161,22 +193,35 @@ impl LoggerTransport {
         self.on_error.as_ref()
     }
 
+    /// The level set with [`with_level`](LoggerTransport::with_level), or `None` if
+    /// the transport follows the logger. The name is not checked against a level
+    /// table.
     pub fn get_level(&self) -> Option<&String> {
         self.level.as_ref()
     }
 
+    /// This transport's own format, or `None` if it uses the logger's.
     pub fn get_format(&self) -> Option<Arc<FormatPipeline>> {
         self.format.clone()
     }
 
+    /// The policy set, or the default from the transport's
+    /// [`MEDIUM`](Transport::MEDIUM). Unused by a
+    /// [`from_sink`](LoggerTransport::from_sink) transport, which reports `Block`
+    /// unless another was set.
     pub fn overflow_policy(&self) -> OverflowPolicy {
         self.overflow_policy
     }
 
+    /// The queue's capacity in entries, at least 1. Unused by a
+    /// [`from_sink`](LoggerTransport::from_sink) transport.
     pub fn queue_capacity(&self) -> usize {
         self.queue_capacity
     }
 
+    /// The read side that `Logger::query` uses. `None` unless this was made with
+    /// [`queryable`](LoggerTransport::queryable). It stays usable after the transport
+    /// has moved into its worker.
     pub fn query_handle(&self) -> Option<&Arc<dyn DynQueryHandle>> {
         self.query_handle.as_ref()
     }
@@ -205,7 +250,17 @@ impl fmt::Debug for LoggerTransport {
     }
 }
 
+/// What [`Logger::add_transport`](crate::Logger::add_transport),
+/// [`LoggerOptions::transport`](crate::LoggerOptions::transport) and the logger
+/// builder accept: a [`LoggerTransport`], or any [`Transport`] that takes
+/// [`FormattedEntry`].
+///
+/// A transport that takes only [`LogInfo`](logform::LogInfo) does not implement
+/// it; wrap one with [`LoggerTransport::structured`]. Implement it yourself for a
+/// type that is not a transport, such as a configuration struct that builds one.
 pub trait IntoLoggerTransport {
+    /// A bare transport gets the defaults of [`LoggerTransport::new`]; a
+    /// [`LoggerTransport`] is returned unchanged.
     fn into_logger_transport(self) -> LoggerTransport;
 }
 
