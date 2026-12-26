@@ -11,6 +11,21 @@ use common::MockTransport;
 use logform::{FormattedEntry, LogInfo, Meta};
 use winston::{Logger, LoggerOptions, LoggerTransport, Medium, Transport, TransportResult};
 
+/// A writer whose bytes the test can read back.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Keeps the rendered text of each entry.
 #[derive(Clone, Default)]
 struct Rendered(Arc<Mutex<Vec<String>>>);
@@ -159,18 +174,111 @@ fn an_already_attached_transport_does_not_replace_the_current_ones() {
 }
 
 #[test]
-fn an_already_attached_transport_is_left_out_of_a_new_list() {
-    let old = MockTransport::new();
-    let used = LoggerTransport::new(old.clone());
-    let logger = Logger::builder().transport(used.clone()).build();
-    let new = MockTransport::new();
+fn a_listed_live_transport_keeps_running_and_an_unlisted_one_closes() {
+    let (kept, unlisted, added) = (
+        MockTransport::new(),
+        MockTransport::new(),
+        MockTransport::new(),
+    );
+    let live = LoggerTransport::new(kept.clone());
+    let logger = Logger::builder().transport(unlisted.clone()).build();
+    let handle = logger.add_transport(live.clone());
 
-    logger.configure(LoggerOptions::new().transport(used).transport(new.clone()));
+    logger.configure(
+        LoggerOptions::new()
+            .transport(live)
+            .transport(added.clone()),
+    );
     logger.log(entry("info"));
     logger.flush().unwrap();
 
-    assert_eq!(old.log_count(), 0);
-    assert_eq!(new.log_count(), 1);
+    assert_eq!(kept.log_count(), 1);
+    assert_eq!(added.log_count(), 1);
+    assert_eq!(unlisted.log_count(), 0);
+    assert_eq!(logger.transport_stats(handle).unwrap().dispatched_total, 1);
+    assert!(logger.remove_transport(handle));
+}
+
+#[test]
+fn a_carried_transport_takes_the_level_of_the_listed_clone() {
+    let mock = MockTransport::new();
+    let live = LoggerTransport::new(mock.clone());
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    logger.configure(LoggerOptions::new().transport(live.with_level("error")));
+    logger.log(entry("info"));
+    logger.log(entry("error"));
+    logger.flush().unwrap();
+
+    assert_eq!(mock.log_count(), 1);
+}
+
+#[test]
+fn a_transport_listed_twice_receives_each_entry_once() {
+    let mock = MockTransport::new();
+    let live = LoggerTransport::new(mock.clone());
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    logger.configure(LoggerOptions::new().transport(live.clone()).transport(live));
+    logger.log(entry("info"));
+    logger.flush().unwrap();
+
+    assert_eq!(mock.log_count(), 1);
+}
+
+#[test]
+fn a_transport_of_another_logger_or_a_removed_one_keeps_the_current_set() {
+    let other = LoggerTransport::new(MockTransport::new());
+    let _owner = Logger::builder().transport(other.clone()).build();
+    let removed = LoggerTransport::new(MockTransport::new());
+    let current = MockTransport::new();
+    let logger = Logger::builder().transport(current.clone()).build();
+    let handle = logger.add_transport(removed.clone());
+    logger.remove_transport(handle);
+
+    logger.configure(LoggerOptions::new().transport(other));
+    logger.configure(LoggerOptions::new().transport(removed));
+    logger.log(entry("info"));
+    logger.flush().unwrap();
+
+    assert_eq!(current.log_count(), 1);
+}
+
+#[test]
+fn a_direct_sink_carries_over() {
+    let written = Shared::default();
+    let live = LoggerTransport::from_sink(winston::WriteSink::new(written.clone()));
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    logger.configure(LoggerOptions::new().transport(live));
+    logger.log(entry("info"));
+    logger.flush().unwrap();
+
+    let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(written.lines().count(), 1);
+}
+
+#[test]
+fn a_transport_carried_over_while_logging_receives_every_entry() {
+    let mock = MockTransport::new();
+    let live = LoggerTransport::new(mock.clone());
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    let writer = {
+        let logger = logger.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                logger.log(entry("info"));
+            }
+        })
+    };
+    for _ in 0..500 {
+        logger.configure(LoggerOptions::new().transport(live.clone()));
+    }
+    writer.join().unwrap();
+    logger.close();
+
+    assert_eq!(mock.log_count(), 2000);
 }
 
 #[test]
@@ -183,4 +291,45 @@ fn clear_transports_removes_every_transport() {
     logger.flush().unwrap();
 
     assert_eq!(transport.log_count(), 0);
+}
+
+#[test]
+fn a_changed_queue_capacity_on_a_carried_transport_is_reported() {
+    const CHILD: &str = "WINSTON_TEST_CARRIED_CAPACITY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let live = LoggerTransport::new(MockTransport::new());
+        let logger = Logger::builder().transport(live.clone()).build();
+        logger.configure(LoggerOptions::new().transport(live.with_queue_capacity(7)));
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "a_changed_queue_capacity_on_a_carried_transport_is_reported",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("keeps its queue capacity").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_carried_transport_takes_the_format_of_the_listed_clone() {
+    let written = Rendered::default();
+    let live = LoggerTransport::new(written.clone());
+    let logger = Logger::builder().transport(live.clone()).build();
+
+    let listed = live.with_format(logform::printf(|info| format!("listed {}", info.message)));
+    logger.configure(LoggerOptions::new().transport(listed));
+    logger.log(entry("info"));
+    logger.flush().unwrap();
+
+    assert_eq!(*written.0.lock().unwrap(), ["listed message"]);
 }
