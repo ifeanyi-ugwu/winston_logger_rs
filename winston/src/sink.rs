@@ -115,10 +115,10 @@ pub trait Pending: Send {
 /// child does not hold up the offers to the others. Children that returned
 /// [`Offer::Pending`] are waited on afterwards: [`Offer::block`] takes them one
 /// at a time in order, and `Offer::wait` takes them together. `offer` returns
-/// [`Offer::Pending`] if any child did and [`Offer::Accepted`] otherwise, even
-/// when a child filtered or dropped the entry. A waited offer settles as
-/// [`Settled::Closed`] if every child was closed, and [`Settled::Accepted`]
-/// otherwise.
+/// [`Offer::Pending`] if any child did, [`Offer::Closed`] if every child is
+/// closed, and [`Offer::Accepted`] otherwise, even when a child filtered or
+/// dropped the entry. A waited offer settles as [`Settled::Closed`] if every
+/// child was closed, and [`Settled::Accepted`] otherwise.
 pub struct Fanout<E> {
     sinks: Vec<Arc<dyn Sink<E>>>,
 }
@@ -144,8 +144,9 @@ where
     fn offer(&self, entry: E) -> Offer {
         let mut pending: Vec<Box<dyn Pending>> = Vec::new();
         let mut entry = Some(entry);
-        // Whether a child that is not pending still takes entries.
-        let mut open = false;
+        // Whether a child that is not pending still takes entries. An empty
+        // fanout has no closed child to report.
+        let mut open = self.sinks.is_empty();
         let last = self.sinks.len().saturating_sub(1);
         for (i, sink) in self.sinks.iter().enumerate() {
             let e = if i == last {
@@ -159,10 +160,12 @@ where
                 _ => open = true,
             }
         }
-        if pending.is_empty() {
+        if !pending.is_empty() {
+            Offer::Pending(Box::new(PendingAll { pending, open }))
+        } else if open {
             Offer::Accepted
         } else {
-            Offer::Pending(Box::new(PendingAll { pending, open }))
+            Offer::Closed
         }
     }
 
@@ -421,6 +424,34 @@ mod tests {
         let (_, a) = recorder(false);
         let (_, b) = recorder(false);
         assert!(matches!(Fanout::new(vec![a, b]).offer(1), Offer::Accepted));
+    }
+
+    struct ClosedSink;
+    impl Sink<u32> for ClosedSink {
+        fn offer(&self, _: u32) -> Offer {
+            Offer::Closed
+        }
+        fn flush(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn fanout_is_closed_only_when_every_child_is() {
+        let closed = || Arc::new(ClosedSink) as Arc<dyn Sink<u32>>;
+        let (open, open_sink) = recorder(false);
+
+        let all = Fanout::new(vec![closed(), closed()]).offer(1);
+        let some = Fanout::new(vec![closed(), open_sink]).offer(2);
+        let none = Fanout::<u32>::new(Vec::new()).offer(3);
+
+        assert!(matches!(all, Offer::Closed));
+        assert!(matches!(some, Offer::Accepted));
+        assert_eq!(*open.seen.lock().unwrap(), vec![2]);
+        assert!(matches!(none, Offer::Accepted));
     }
 
     #[test]
