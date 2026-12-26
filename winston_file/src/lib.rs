@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -17,6 +17,11 @@ use winston_transport::{
     QuerySource, Queryable, Transport, TransportError, TransportResult,
 };
 use winston_transport::{EntryView, record_filter::Filter};
+
+mod line_writer;
+
+#[doc(hidden)]
+pub use line_writer::LineWriter;
 
 pub struct FileTransportOptions {
     pub filename: PathBuf,
@@ -52,21 +57,19 @@ impl FileTransportBuilder {
 
 /// File-backed transport.
 ///
-/// The writer lives behind an `Arc<Mutex<...>>` so a [`FileRotateHandle`]
-/// extracted via [`FileTransport::rotate_handle`] can perform out-of-band
-/// rotation (rename + reopen) concurrently with the live writer.
+/// Each entry is one line, handed to the operating system before `log` returns.
+/// Entries waiting in the queue go out together in one write. An entry that has
+/// been logged therefore survives a crash of the process and is visible to a
+/// query. `flush` and `close` also wait for the disk, which is what protects
+/// entries from a power loss; that wait can take milliseconds.
 ///
-/// The lock is uncontended on the hot path — the `WritableStream` task is
-/// the only writer in normal operation; rotation requests are rare. Held
-/// only during sync I/O (`writeln!`, `flush`, `rename`), never across an
-/// `await`.
+/// The writer is shared with every [`FileRotateHandle`] and ingest handle taken
+/// from the transport, so lines from them never interleave and a rotation never
+/// leaves one of them writing to the old file. The lock is held only during
+/// sync I/O, never across an `await`.
 pub struct FileTransport {
-    inner: Arc<Mutex<FileInner>>,
+    writer: Arc<Mutex<LineWriter>>,
     path: PathBuf,
-}
-
-struct FileInner {
-    writer: BufWriter<File>,
 }
 
 impl FileTransport {
@@ -76,9 +79,7 @@ impl FileTransport {
             .append(true)
             .open(&options.filename)?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(FileInner {
-                writer: BufWriter::new(file),
-            })),
+            writer: Arc::new(Mutex::new(LineWriter::new(file))),
             path: options.filename,
         })
     }
@@ -95,7 +96,7 @@ impl FileTransport {
     /// proxy pattern (atomic rename → drain into another sink → delete).
     pub fn rotate_handle(&self) -> FileRotateHandle {
         FileRotateHandle {
-            inner: Arc::clone(&self.inner),
+            writer: Arc::clone(&self.writer),
             path: self.path.clone(),
         }
     }
@@ -104,20 +105,29 @@ impl FileTransport {
 impl Transport for FileTransport {
     const MEDIUM: Medium = Medium::Local;
 
+    const BATCHED: bool = true;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-        let mut inner = self.inner.lock();
-        writeln!(&mut inner.writer, "{}", entry)?;
+        self.writer.lock().append(format!("{entry}\n").as_bytes())?;
+        Ok(())
+    }
+
+    async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
+        let mut lines = Vec::new();
+        for entry in entries {
+            writeln!(lines, "{entry}")?;
+        }
+        self.writer.lock().append(&lines)?;
         Ok(())
     }
 
     async fn flush(&mut self) -> TransportResult<()> {
-        self.inner.lock().writer.flush()?;
+        self.writer.lock().sync()?;
         Ok(())
     }
 
     async fn close(self) -> TransportResult<()> {
-        let mut inner = self.inner.lock();
-        inner.writer.flush()?;
+        self.writer.lock().sync()?;
         Ok(())
     }
 }
@@ -133,7 +143,7 @@ impl Queryable for FileTransport {
 impl Ingestible for FileTransport {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         Box::new(FileIngestHandle {
-            path: self.path.clone(),
+            writer: Arc::clone(&self.writer),
         })
     }
 }
@@ -158,7 +168,7 @@ impl DynQueryHandle for FileQueryHandle {
 /// renamed file into another sink (HTTP, MongoDB, …) via its `ingest_handle`,
 /// then delete. See [`Self::rotate_and_drain`].
 pub struct FileRotateHandle {
-    inner: Arc<Mutex<FileInner>>,
+    writer: Arc<Mutex<LineWriter>>,
     path: PathBuf,
 }
 
@@ -186,10 +196,9 @@ impl FileRotateHandle {
     ///   impossible.
     pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
         let renamed_path = {
-            let mut inner = self.inner.lock();
-            // Flush before rename so the renamed file gets everything that's
-            // been logged up to this point.
-            inner.writer.flush()?;
+            let mut writer = self.writer.lock();
+            // The transport's next `flush` reaches only the new file.
+            writer.sync()?;
             let renamed = unique_renamed_path(&self.path)?;
             std::fs::rename(&self.path, &renamed)?;
             // Reopen at the original path so the live writer keeps going.
@@ -218,7 +227,7 @@ impl FileRotateHandle {
                     return Err(open_err);
                 }
             };
-            inner.writer = BufWriter::new(new_file);
+            *writer = LineWriter::new(new_file);
             renamed
         };
 
@@ -315,12 +324,10 @@ fn unique_renamed_path(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// Out-of-band ingest target. Each call opens a fresh append-mode file
-/// handle, writes every entry as a line, flushes, and closes. Safe to run
-/// concurrently with the live writer because POSIX `O_APPEND`
-/// guarantees atomic appends per write call (within `PIPE_BUF`).
+/// Out-of-band ingest target. A batch goes through the live writer, so it lands
+/// whole between two live entries and follows a rotation to the new file.
 struct FileIngestHandle {
-    path: PathBuf,
+    writer: Arc<Mutex<LineWriter>>,
 }
 
 impl DynIngestHandle for FileIngestHandle {
@@ -329,23 +336,14 @@ impl DynIngestHandle for FileIngestHandle {
         logs: Vec<LogInfo>,
     ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
         Box::pin(async move {
-            if logs.is_empty() {
-                return Ok(());
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .map_err(TransportError::other)?;
-            let mut writer = BufWriter::new(file);
+            let mut lines = Vec::new();
             for entry in logs {
                 // Ingested entries are structured `LogInfo`; write them as the
                 // JSON line `parse_log_entry` reads back, so File -> File proxy
                 // round-trips through the queryable on-disk format.
-                writeln!(&mut writer, "{}", entry.to_flat_value())
-                    .map_err(TransportError::other)?;
+                writeln!(lines, "{}", entry.to_flat_value())?;
             }
-            writer.flush().map_err(TransportError::other)?;
+            self.writer.lock().append(&lines)?;
             Ok(())
         })
     }
@@ -895,6 +893,85 @@ mod tests {
         let handle = FileQueryHandle { path };
 
         assert!(handle.query(&LogQuery::all()).is_err());
+    }
+
+    #[test]
+    fn an_ingest_racing_a_rotation_is_drained_or_kept() {
+        const BATCHES: usize = 50;
+        const BATCH: usize = 2000;
+        let path = unique_path("ingest_race");
+        let transport = FileTransport::builder().filename(&path).build();
+        let ingest = transport.ingest_handle();
+        let rotate = transport.rotate_handle();
+
+        let ingester = std::thread::spawn(move || {
+            for _ in 0..BATCHES {
+                let batch = vec![LogInfo::new("info", "x"); BATCH];
+                futures::executor::block_on(ingest.ingest(batch)).unwrap();
+            }
+        });
+        let mut seen = 0;
+        loop {
+            let last = ingester.is_finished();
+            let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
+            while futures::executor::block_on(source.next_dyn())
+                .unwrap()
+                .is_some()
+            {
+                seen += 1;
+            }
+            std::fs::remove_file(&renamed).unwrap();
+            if last {
+                break;
+            }
+        }
+        ingester.join().unwrap();
+
+        assert_eq!(seen, BATCHES * BATCH);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_live_and_ingested_lines_stay_whole() {
+        let path = unique_path("interleave");
+        let mut transport = FileTransport::builder().filename(&path).build();
+        let ingest = transport.ingest_handle();
+        // Longer than the 8 KiB a buffered writer splits its output at.
+        let long = "x".repeat(20_000);
+
+        let ingester = std::thread::spawn({
+            let long = long.clone();
+            move || {
+                for _ in 0..200 {
+                    let batch = vec![LogInfo::new("info", &long); 3];
+                    futures::executor::block_on(ingest.ingest(batch)).unwrap();
+                }
+            }
+        });
+        for _ in 0..600 {
+            futures::executor::block_on(transport.log(json_log("info", &long))).unwrap();
+        }
+        ingester.join().unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1200);
+        assert!(content.lines().all(|l| parse_log_entry(l).is_some()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_logged_entry_is_visible_without_a_flush() {
+        let path = unique_path("unflushed");
+        let mut transport = FileTransport::builder().filename(&path).build();
+        futures::executor::block_on(async {
+            transport.log(json_log("info", "one")).await.unwrap();
+            let batch = vec![json_log("info", "two"), json_log("info", "three")];
+            transport.log_batch(batch).await.unwrap();
+        });
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(messages(&content, LogQuery::all()), ["one", "two", "three"]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
