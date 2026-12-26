@@ -938,7 +938,7 @@ impl Logger {
     /// does.
     ///
     /// A `log` running on another thread at the same moment can find the
-    /// transport's queue closed. That entry does not reach the transport and is
+    /// transport closed. That entry does not reach the transport and is
     /// not counted.
     pub fn remove_transport(&self, handle: TransportHandle) -> bool {
         self.core.remove_transport(handle)

@@ -5,7 +5,7 @@
 //! writers are all sinks or wrap one, so any of them composes with any other.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -260,15 +260,22 @@ impl<S: Sink<FormattedEntry>> Sink<LogInfo> for Formatted<S> {
 /// the writer emits a `tracing` event, is dropped and counted. The same applies
 /// to a second `WriteSink` that another thread is writing to at that moment,
 /// because the two threads could be waiting for each other.
+///
+/// `close` flushes and drops the writer. Called from inside a writer that holds
+/// or blocks this one, it refuses later entries but leaves the writer to be
+/// dropped with the sink.
 pub struct WriteSink<W> {
-    writer: Mutex<W>,
+    /// `None` once `close` has released it.
+    writer: Mutex<Option<W>>,
+    closed: AtomicBool,
     failed: AtomicU64,
 }
 
 impl<W: io::Write + Send> WriteSink<W> {
     pub fn new(writer: W) -> Self {
         Self {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
+            closed: AtomicBool::new(false),
             failed: AtomicU64::new(0),
         }
     }
@@ -280,7 +287,7 @@ impl<W: io::Write + Send> WriteSink<W> {
     }
 
     /// Runs `write` under the lock and counts it unless it succeeds.
-    fn with_writer(&self, write: impl FnOnce(&mut W) -> io::Result<()>) -> Result<(), ()> {
+    fn with_writer<R>(&self, write: impl FnOnce(&mut Option<W>) -> io::Result<R>) -> Result<R, ()> {
         // A thread already inside a writer never waits for a lock: it can hold
         // this one, or one that this lock's owner is waiting for.
         let writer = if in_writer() {
@@ -300,21 +307,43 @@ impl<W: io::Write + Send> WriteSink<W> {
 
 impl<W: io::Write + Send> Sink<FormattedEntry> for WriteSink<W> {
     fn offer(&self, entry: FormattedEntry) -> Offer {
-        match self.with_writer(|writer| writeln!(writer, "{entry}")) {
-            Ok(()) => Offer::Accepted,
-            Err(()) => Offer::Dropped,
+        // Before the lock, so that a closed sink is not reported as `Dropped`
+        // when the lock is refused.
+        if self.closed.load(Ordering::Relaxed) {
+            return Offer::Closed;
         }
+        let written = self.with_writer(|writer| match writer {
+            // `close` can start while this waits for the lock.
+            Some(writer) if !self.closed.load(Ordering::Relaxed) => {
+                writeln!(writer, "{entry}").map(|()| Offer::Accepted)
+            }
+            _ => Ok(Offer::Closed),
+        });
+        written.unwrap_or(Offer::Dropped)
     }
 
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             // Counted by `with_writer`.
-            let _ = self.with_writer(|writer| writer.flush());
+            let _ = self.with_writer(|writer| writer.as_mut().map_or(Ok(()), W::flush));
         })
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        self.flush()
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Relaxed);
+            let mut released = None;
+            // Counted by `with_writer`. A failed flush still releases the writer.
+            let _ = self.with_writer(|writer| {
+                let flushed = writer.as_mut().map_or(Ok(()), W::flush);
+                released = writer.take();
+                flushed
+            });
+            // Dropped outside the lock: the writer's `Drop` can log into this
+            // sink.
+            let _mark = Mark::writer();
+            drop(released);
+        })
     }
 }
 
@@ -322,6 +351,7 @@ impl<W: io::Write + Send> Sink<FormattedEntry> for WriteSink<W> {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+    use std::sync::{OnceLock, Weak};
 
     /// Records offers; `Full` makes every offer pending.
     struct Recorder {
@@ -502,5 +532,87 @@ mod tests {
             Offer::Dropped
         ));
         assert_eq!(sink.failed_total(), 1);
+    }
+
+    fn line(message: &str) -> FormattedEntry {
+        FormattedEntry::new(LogInfo::new("info", message), None)
+    }
+
+    #[test]
+    fn write_sink_refuses_entries_after_close() {
+        let out = Shared::default();
+        let sink = WriteSink::new(out.clone());
+        assert!(matches!(sink.offer(line("before")), Offer::Accepted));
+
+        futures::executor::block_on(sink.close());
+
+        assert!(matches!(sink.offer(line("after")), Offer::Closed));
+        let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written:?}");
+        assert!(written.contains("before"), "{written:?}");
+        assert_eq!(sink.failed_total(), 0);
+    }
+
+    #[test]
+    fn write_sink_close_releases_the_writer() {
+        struct Released(Arc<AtomicBool>);
+        impl io::Write for Released {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Released {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let sink = WriteSink::new(Released(Arc::clone(&released)));
+
+        futures::executor::block_on(sink.close());
+
+        assert!(released.load(Ordering::Relaxed), "writer still held");
+    }
+
+    #[test]
+    fn write_sink_writer_can_log_into_its_sink_while_dropping() {
+        type Own = Arc<OnceLock<Weak<WriteSink<Farewell>>>>;
+        struct Farewell {
+            sink: Own,
+            refused: Arc<AtomicBool>,
+        }
+        impl io::Write for Farewell {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Farewell {
+            fn drop(&mut self) {
+                if let Some(sink) = self.sink.get().and_then(Weak::upgrade) {
+                    let offer = sink.offer(line("bye"));
+                    self.refused
+                        .store(matches!(offer, Offer::Closed), Ordering::Relaxed);
+                }
+            }
+        }
+        crate::test_support::finishes(|| {
+            let own = Own::default();
+            let refused = Arc::new(AtomicBool::new(false));
+            let sink = Arc::new(WriteSink::new(Farewell {
+                sink: Arc::clone(&own),
+                refused: Arc::clone(&refused),
+            }));
+            assert!(own.set(Arc::downgrade(&sink)).is_ok());
+
+            futures::executor::block_on(sink.close());
+
+            assert!(refused.load(Ordering::Relaxed));
+        });
     }
 }
