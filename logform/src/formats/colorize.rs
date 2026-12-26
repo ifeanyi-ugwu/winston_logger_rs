@@ -37,7 +37,7 @@ impl Colorizer {
             message: false,
         };
         for (level, color) in config::common_colors() {
-            colorizer.set(level, &color);
+            colorizer.add(level, color.into());
         }
         colorizer
     }
@@ -74,26 +74,19 @@ impl Colorizer {
     }
 
     fn add(&mut self, level: String, color: serde_json::Value) {
-        match color {
-            serde_json::Value::String(spec) => self.set(level, &spec),
-            serde_json::Value::Array(names) => {
-                let spec: Vec<&str> = names.iter().filter_map(|v| v.as_str()).collect();
-                self.set(level, &spec.join(" "));
+        let (style, rejected) = parse_color(&color);
+        for part in &rejected {
+            match part {
+                Rejected::Name(name) => eprintln!(
+                    "[logform::colorize] unknown color '{name}' for level '{level}'. Skipping."
+                ),
+                Rejected::Value(value) => eprintln!(
+                    "[logform::colorize] invalid color for level '{level}': {value}. Skipping."
+                ),
             }
-            other => eprintln!(
-                "[logform::colorize] invalid color for level '{level}': {other}. Skipping."
-            ),
         }
-    }
-
-    fn set(&mut self, level: String, spec: &str) {
-        let (style, unknown) = Style::parse(spec);
-        for name in &unknown {
-            eprintln!("[logform::colorize] unknown color '{name}' for level '{level}'. Skipping.");
-        }
-        // An empty spec removes the colour; one that only names unknown colours
-        // does not.
-        if unknown.is_empty() || style != Style::default() {
+        // An empty spec removes the colour; one with nothing usable does not.
+        if rejected.is_empty() || style != Style::default() {
             self.all_colors.insert(level, style);
         }
     }
@@ -104,6 +97,31 @@ impl Colorizer {
             None => text.to_string(),
         }
     }
+}
+
+/// A part of a colour that cannot be applied.
+#[derive(Debug, PartialEq)]
+enum Rejected {
+    Name(String),
+    Value(String),
+}
+
+fn parse_color(color: &serde_json::Value) -> (Style, Vec<Rejected>) {
+    let items = match color {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut names = Vec::new();
+    let mut rejected = Vec::new();
+    for item in items {
+        match item.as_str() {
+            Some(name) => names.push(name),
+            None => rejected.push(Rejected::Value(item.to_string())),
+        }
+    }
+    let (style, unknown) = Style::parse(&names.join(" "));
+    rejected.extend(unknown.into_iter().map(Rejected::Name));
+    (style, rejected)
 }
 
 impl Format<LogInfo> for Colorizer {
@@ -272,5 +290,29 @@ mod tests {
             let level = painted_info(colorize().with_color("info", empty.clone()));
             assert_eq!(level, "info", "{empty}");
         }
+    }
+
+    #[test]
+    fn non_string_items_in_a_colour_array_are_skipped() {
+        for (color, expected) in [
+            (json!([5]), "\x1b[32minfo\x1b[0m"),
+            (json!(["red", 5]), "\x1b[31minfo\x1b[0m"),
+        ] {
+            let level = painted_info(colorize().with_color("info", color.clone()));
+            assert_eq!(level, expected, "{color}");
+        }
+    }
+
+    #[test]
+    fn every_rejected_part_of_a_colour_is_reported() {
+        let (style, rejected) = parse_color(&json!(["red", 5, null]));
+        assert_eq!(style, Style::parse("red").0);
+        assert_eq!(
+            rejected,
+            [
+                Rejected::Value("5".to_string()),
+                Rejected::Value("null".to_string())
+            ]
+        );
     }
 }

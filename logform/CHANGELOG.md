@@ -49,6 +49,7 @@ Releases before this file are recorded in the git tags and history.
 - `pad_levels` and `cli` pad a level outside their set, such as `notice` or `critical`, to the same column with at least one filler character. `cli` no longer writes `notice:message` without a space, and `pad_levels` no longer leaves the message of such a level untouched.
 - `metadata` no longer loses an entry already under its target key when that entry is excluded or not listed; it moves into the new object.
 - A `colorize` colour made only of unknown names no longer strips the colour from the level.
+- `colorize` reports non-string items in a colour array on stderr, and an array with nothing but such items no longer strips the colour from the level.
 
 ### Security
 
