@@ -20,23 +20,31 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 /// endpoint drains at the cost of one attempt per call and `Logger::close` is
 /// not held up for `limit` per entry.
 ///
-/// The next failure gets a full window once the outage has ended. It ends when a
-/// call succeeds, or when no call is made for longer than `limit` after the last
-/// failure. A queue that drains against a dead endpoint leaves no such gap, and
-/// the time spent in a `flush` does not count as a gap between writes, or the
-/// reverse.
+/// Writes (`log` and `log_batch`) and flushes have separate outages, because
+/// each can return `Ok` without reaching the endpoint: a write into a buffer, a
+/// flush of an empty one. An outage ends, and the next failure gets a full
+/// window, in one of two ways:
+///
+/// - A call of that kind succeeds. Any `Ok` from `flush` ends a flush outage,
+///   since `Retry` cannot tell whether there was anything to flush.
+/// - `Retry` is idle for longer than `limit` between the last transient failure
+///   of that kind and the next call of that kind. Time inside any call does not
+///   count as idle: not a call of the other kind, a refused one, or one that its
+///   caller drops half-way. A queue that drains against a dead endpoint therefore
+///   does not end the outage.
 ///
 /// A [permanent](crate::TransportError::permanent) error is never retried and
 /// does not change the outage. A transport may raise one before any I/O, for an
 /// entry it cannot serialize, so it says nothing about the endpoint.
 ///
-/// Writes (`log` and `log_batch`) and flushes have separate outages, because
-/// each can return `Ok` without reaching the endpoint: a write into a buffer, a
-/// flush of an empty one. When both fail, each spends its own window, and
-/// `Logger::close` can wait for up to twice `limit`.
+/// `Logger::close` waits for the queue to drain. While no call succeeds, that
+/// takes at most twice `limit`, one window for writes and one for flushes, plus
+/// the time of one attempt per call and of the closing attempt, which is not
+/// retried. Each success restores a window, so an endpoint that fails on and off
+/// can hold `close` for longer.
 ///
-/// `limit` bounds the waiting, not the attempts: a transport that can hang needs
-/// a timeout of its own.
+/// `limit` bounds the pauses, not the attempts: a transport that can hang needs a
+/// timeout of its own.
 ///
 /// A retry repeats the same call with the same input, which is safe for a
 /// transport that keeps the [error contract](Transport#errors). When the
@@ -47,8 +55,6 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 /// the queue behind a failing write backs up during it. Pair `Retry` with a
 /// [`Medium::Remote`] transport, whose queue drops the newest entry when full.
 /// On a blocking queue the producer waits for the whole window.
-///
-/// `close` is not retried.
 pub struct Retry<T> {
     inner: T,
     limit: Duration,
@@ -56,6 +62,8 @@ pub struct Retry<T> {
     max_delay: Duration,
     write_outage: Outage,
     flush_outage: Outage,
+    /// When the last call ended.
+    idle_since: Instant,
 }
 
 /// The current run of transient failures, if there is one.
@@ -64,7 +72,8 @@ struct Outage(Option<Failures>);
 
 struct Failures {
     first: Instant,
-    last: Instant,
+    /// Time since the last failure that no call of either kind was running.
+    idle: Duration,
 }
 
 impl Outage {
@@ -72,21 +81,15 @@ impl Outage {
         self.0 = None;
     }
 
-    /// Ends the outage if nothing was attempted for longer than `limit`. Called
-    /// before the first attempt of a call, so the duration of an attempt does not
-    /// count as idle time.
-    fn expire(&mut self, limit: Duration) {
-        if self.0.as_ref().is_some_and(|f| now() - f.last > limit) {
-            self.end();
+    fn add_idle(&mut self, gap: Duration) {
+        if let Some(failures) = &mut self.0 {
+            failures.idle += gap;
         }
     }
 
-    /// Keeps the time a call of the other kind took from counting as idle.
-    /// Without this, writes and flushes that fail in turn would each reopen the
-    /// other's window.
-    fn exclude(&mut self, busy: Duration) {
-        if let Some(failures) = &mut self.0 {
-            failures.last += busy;
+    fn end_if_idle_beyond(&mut self, limit: Duration) {
+        if self.0.as_ref().is_some_and(|f| f.idle > limit) {
+            self.end();
         }
     }
 
@@ -95,11 +98,23 @@ impl Outage {
         let now = now();
         let failures = self.0.get_or_insert(Failures {
             first: now,
-            last: now,
+            idle: Duration::ZERO,
         });
-        failures.last = now;
+        failures.idle = Duration::ZERO;
         let remaining = limit.saturating_sub(now - failures.first);
         (!remaining.is_zero()).then_some(remaining)
+    }
+}
+
+/// Notes the end of a call when it is dropped, so a call that its caller drops
+/// half-way does not count as idle time.
+struct Running<'a> {
+    idle_since: &'a mut Instant,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.idle_since = now();
     }
 }
 
@@ -114,6 +129,7 @@ impl<T> Retry<T> {
             max_delay: Duration::from_secs(5),
             write_outage: Outage::default(),
             flush_outage: Outage::default(),
+            idle_since: now(),
         }
     }
 
@@ -163,15 +179,19 @@ async fn sleep(duration: Duration) {
 }
 
 /// Runs `$call` until it succeeds, fails for good or spends `$outage`'s window.
-/// `$other` is the outage of the other kind of call.
 /// A macro because a closure cannot return a future that borrows the `&mut` it is
 /// handed.
 macro_rules! retrying {
-    ($self:ident, $outage:ident, $other:ident, $call:expr) => {{
-        let started = now();
-        $self.$outage.expire($self.limit);
+    ($self:ident, $outage:ident, $call:expr) => {{
+        let gap = now() - $self.idle_since;
+        $self.write_outage.add_idle(gap);
+        $self.flush_outage.add_idle(gap);
+        $self.$outage.end_if_idle_beyond($self.limit);
+        let _running = Running {
+            idle_since: &mut $self.idle_since,
+        };
         let mut delay = $self.initial_delay.min($self.max_delay);
-        let result = loop {
+        loop {
             match $call.await {
                 Ok(()) => {
                     $self.$outage.end();
@@ -186,9 +206,7 @@ macro_rules! retrying {
                     delay = delay.saturating_mul(2).min($self.max_delay);
                 }
             }
-        };
-        $self.$other.exclude(now() - started);
-        result
+        }
     }};
 }
 
@@ -201,22 +219,12 @@ where
     const BATCHED: bool = T::BATCHED;
 
     async fn log(&mut self, entry: E) -> TransportResult<()> {
-        retrying!(
-            self,
-            write_outage,
-            flush_outage,
-            self.inner.log(entry.clone())
-        )
+        retrying!(self, write_outage, self.inner.log(entry.clone()))
     }
 
     async fn log_batch(&mut self, entries: Vec<E>) -> TransportResult<()> {
         if T::BATCHED {
-            return retrying!(
-                self,
-                write_outage,
-                flush_outage,
-                self.inner.log_batch(entries.clone())
-            );
+            return retrying!(self, write_outage, self.inner.log_batch(entries.clone()));
         }
         // The default `log_batch` leaves the entries before a failure delivered,
         // so repeating the batch would write them again.
@@ -227,7 +235,7 @@ where
     }
 
     async fn flush(&mut self) -> TransportResult<()> {
-        retrying!(self, flush_outage, write_outage, self.inner.flush())
+        retrying!(self, flush_outage, self.inner.flush())
     }
 
     async fn close(self) -> TransportResult<()> {
@@ -251,7 +259,7 @@ impl<T: Ingestible> Ingestible for Retry<T> {
 mod tests {
     use super::*;
     use crate::TransportError;
-    use futures::executor::block_on;
+    use futures::{executor::block_on, FutureExt};
     use logform::{FormattedEntry, LogInfo};
     use std::{
         cell::Cell,
@@ -552,6 +560,62 @@ mod tests {
         block_on(t.log(entry("x"))).expect("the later failure has a window of its own");
     }
 
+    /// Fails for good on `refused`, never answers `hang`, and is down for the
+    /// rest. A `refused` or `hang` call runs for longer than the window.
+    struct Slow(usize);
+
+    impl Transport for Slow {
+        const MEDIUM: Medium = Medium::Remote;
+
+        async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+            self.0 += 1;
+            match entry.info.message.as_str() {
+                "refused" => {
+                    advance(LIMIT * 2);
+                    Err(refused())
+                }
+                "hang" => {
+                    advance(LIMIT * 2);
+                    std::future::pending().await
+                }
+                _ => Err(down()),
+            }
+        }
+    }
+
+    fn spent_and_slow() -> Retry<Slow> {
+        use_virtual_time();
+        let mut t = Retry::new(Slow(0), LIMIT);
+        block_on(t.log(entry("x"))).unwrap_err();
+        t.inner.0 = 0;
+        t
+    }
+
+    #[test]
+    fn a_slow_refusal_is_not_an_idle_gap() {
+        let mut t = spent_and_slow();
+        block_on(t.log(entry("refused"))).unwrap_err();
+        block_on(t.log(entry("x"))).unwrap_err();
+        assert_eq!(t.inner.0, 2);
+    }
+
+    #[test]
+    fn a_dropped_call_is_not_an_idle_gap() {
+        let mut t = spent_and_slow();
+        assert!(t.log(entry("hang")).now_or_never().is_none());
+        block_on(t.log(entry("x"))).unwrap_err();
+        assert_eq!(t.inner.0, 2);
+    }
+
+    #[test]
+    fn a_gap_after_a_slow_refusal_still_ends_the_outage() {
+        let mut t = spent_and_slow();
+        block_on(t.log(entry("refused"))).unwrap_err();
+        advance(LIMIT * 2);
+        block_on(t.log(entry("x"))).unwrap_err();
+        assert!(t.inner.0 > 2, "{} attempts", t.inner.0);
+    }
+
     #[test]
     fn a_permanent_error_leaves_a_spent_window_spent() {
         use_virtual_time();
@@ -793,13 +857,13 @@ mod tests {
             t.inner.trace
         }
 
-        /// How long calls of the other kind than `flush` took between two times.
-        fn busy(trace: &[Attempt], flush: bool, from: Instant, to: Instant) -> Duration {
-            let inside = |a: &&Attempt| a.flush != flush && a.started >= from && a.ended <= to;
-            let others: Vec<_> = trace.iter().filter(inside).collect();
-            others
-                .chunk_by(|a, b| a.call == b.call)
-                .map(|call| call[call.len() - 1].ended - call[0].started)
+        /// The time between two instants that no call of either kind was running.
+        fn idle(trace: &[Attempt], from: Instant, to: Instant) -> Duration {
+            trace
+                .windows(2)
+                .filter(|w| (w[0].flush, w[0].call) != (w[1].flush, w[1].call))
+                .filter(|w| w[0].ended >= from && w[1].started <= to)
+                .map(|w| w[1].started - w[0].ended)
                 .sum()
         }
 
@@ -808,7 +872,7 @@ mod tests {
         fn outage_start(trace: &[Attempt], earlier: &[Attempt], failed: Attempt) -> Instant {
             let first_of_call = |a: Attempt| {
                 let same_call = earlier.iter().find(|e| e.call == a.call);
-                same_call.copied().unwrap_or(a).started
+                same_call.copied().unwrap_or(a)
             };
             let mut start = failed;
             for &previous in earlier.iter().rev() {
@@ -816,10 +880,8 @@ mod tests {
                     Outcome::Permanent => continue,
                     Outcome::Delivered => break,
                     Outcome::Transient => {
-                        let resumed = first_of_call(start);
-                        let gap = resumed.saturating_duration_since(previous.ended);
-                        let idle = gap - busy(trace, failed.flush, previous.ended, resumed);
-                        if idle > LIMIT {
+                        let resumed = first_of_call(start).started;
+                        if idle(trace, previous.ended, resumed) > LIMIT {
                             break;
                         }
                         start = previous;

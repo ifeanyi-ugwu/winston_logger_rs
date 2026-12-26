@@ -69,10 +69,15 @@ Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
 doubling delays until it succeeds or `limit` passes, then returns the last error.
 
 - `limit` covers a whole outage, not one call. Once it is spent, each call makes one
-  attempt. The outage ends when a call succeeds, or when no call is made for longer than
-  `limit`.
-- Writes and flushes have separate outages. `Logger::close` therefore waits for up to
-  twice `limit`, plus the attempts themselves and one closing attempt that is not retried.
+  attempt.
+- Writes and flushes have separate outages. An outage ends when a call of that kind
+  succeeds, and any `Ok` from `flush` counts, whether or not there was something to flush.
+- It also ends when more than `limit` of idle time passes between the last transient
+  failure of that kind and the next call of that kind. Time inside a call is not idle,
+  including a call of the other kind and one that ends in a permanent error.
+- `Logger::close` waits for the queue to drain. While no call succeeds, that takes at most
+  twice `limit`, plus one attempt per call and one closing attempt that is not retried. Each
+  success restores a window, so an endpoint that fails on and off can take longer.
 - A `TransportError::permanent` error is never retried and does not change the outage.
 - The wait works on any executor and does not block it. It does hold the transport's
   worker, so pair `Retry` with a `Remote` transport.

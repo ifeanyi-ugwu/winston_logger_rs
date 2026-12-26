@@ -205,15 +205,23 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 - **`Retry` is an opt-in wrapper** with a time limit per outage. The window opens at the
   first failure and every call shares it. Once it is spent, each call makes one attempt,
   so a full queue behind a dead endpoint does not hold `close` for the limit once per
-  entry. The outage ends when a call succeeds, or when no call is made for longer than the
-  limit after the last failure, a gap that a draining queue never leaves. Writes and
-  flushes have separate windows, because a write into a buffer or a flush of an empty one
-  returns `Ok` while the endpoint is down, so `close` waits for at most two windows. Time
-  spent in one kind of call does not count as a gap for the other. A
-  permanent error is never retried and does not change the outage: a transport may raise it
-  before any I/O, so it says nothing about the endpoint. The wait does not block
-  the executor and needs no particular runtime. The worker is held during the wait, so
-  under `Block` a producer waits for the rest of the window. Nothing checks for that pairing.
+  entry.
+  - Writes and flushes have separate windows, because a write into a buffer or a flush of
+    an empty one returns `Ok` while the endpoint is down.
+  - An outage ends when a call of that kind succeeds. Any `Ok` from `flush` counts, since
+    `Retry` cannot tell whether there was anything to flush.
+  - It also ends when `Retry` is idle for longer than the limit between the last transient
+    failure of that kind and the next call of that kind. Time inside a call is not idle,
+    including a call of the other kind and one that ends in a permanent error, so a draining
+    queue never leaves such a gap.
+  - A permanent error is never retried and does not change the outage: a transport may raise
+    it before any I/O, so it says nothing about the endpoint.
+  - While no call succeeds, `close` waits for at most two windows, plus one attempt per call
+    and one closing attempt that is not retried. Each success restores a window, so an
+    endpoint that fails on and off can hold it for longer.
+  - The wait does not block the executor and needs no particular runtime. The worker is held
+    during it, so under `Block` a producer waits for the rest of the window. Nothing checks
+    for that pairing.
 - **`init_guarded` returns a `#[must_use]` guard** that flushes and closes on drop. A
   static is never dropped, so without the guard queued lines and buffered writer
   contents are lost at exit. `init` keeps returning `()`: a guard returned from it would
