@@ -267,3 +267,47 @@ fn a_direct_writer_does_not_wait_for_room_in_a_queue() {
         std::mem::forget(target);
     });
 }
+
+/// The writer is still inside its own sink after the write to the other one.
+#[test]
+fn a_direct_writer_can_log_into_another_writer_and_then_into_its_own() {
+    struct Both {
+        other: Logger,
+        own: Target,
+        first: bool,
+    }
+    impl io::Write for Both {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.first) {
+                self.other.log(LogInfo::new("info", "to the other"));
+                self.own
+                    .get()
+                    .unwrap()
+                    .log(LogInfo::new("info", "to itself"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    finishes(|| {
+        let other = Logger::builder().build();
+        let to_other = other.add_transport(LoggerTransport::from_sink(WriteSink::new(io::sink())));
+        let own = Target::default();
+        let logger = Logger::builder().build();
+        let to_own = logger.add_transport(LoggerTransport::from_sink(WriteSink::new(Both {
+            other: other.clone(),
+            own: Arc::clone(&own),
+            first: true,
+        })));
+        own.set(logger.clone()).unwrap();
+
+        logger.log(LogInfo::new("info", "outer"));
+
+        let stats = |logger: &Logger, handle| logger.transport_stats(handle).unwrap();
+        assert_eq!(stats(&other, to_other).dispatched_total, 1);
+        assert_eq!(stats(&logger, to_own).dispatched_total, 1);
+        assert_eq!(stats(&logger, to_own).failed_total, 1);
+    });
+}

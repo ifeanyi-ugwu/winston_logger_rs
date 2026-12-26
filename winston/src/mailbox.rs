@@ -381,6 +381,20 @@ mod tests {
     use futures::executor::block_on;
     use futures::StreamExt;
 
+    /// Runs `body` on its own thread, so a push that wrongly parks fails the
+    /// test instead of hanging it.
+    fn finishes(body: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let body = std::thread::spawn(move || {
+            body();
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(Duration::from_secs(5)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("a push is still parked"),
+            _ => body.join().unwrap(),
+        }
+    }
+
     #[test]
     fn try_push_succeeds_until_full() {
         let (tx, _rx) = channel::<u32>(2);
@@ -586,53 +600,59 @@ mod tests {
 
     #[test]
     fn a_sealed_mailbox_takes_barriers_only() {
-        let (tx, mut rx) = channel::<u32>(4);
-        tx.push_last(1).unwrap();
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(4);
+            tx.push_last(1).unwrap();
 
-        assert!(matches!(tx.try_push(2), Err(TryPushError::Closed(2))));
-        assert_eq!(
-            tx.force_push_dropping_oldest(3, |_| true),
-            ForcePush::Closed(3)
-        );
-        assert!(tx.push_blocking(4).is_err());
-        assert!(tx.push_barrier(5, |_| false).is_ok());
-        assert_eq!(
-            [rx.try_next(), rx.try_next(), rx.try_next()],
-            [Some(1), Some(5), None]
-        );
+            assert!(matches!(tx.try_push(2), Err(TryPushError::Closed(2))));
+            assert_eq!(
+                tx.force_push_dropping_oldest(3, |_| true),
+                ForcePush::Closed(3)
+            );
+            assert!(tx.push_blocking(4).is_err());
+            assert!(tx.push_barrier(5, |_| false).is_ok());
+            assert_eq!(
+                [rx.try_next(), rx.try_next(), rx.try_next()],
+                [Some(1), Some(5), None]
+            );
+        });
     }
 
     #[test]
     fn a_producer_parked_when_the_mailbox_is_sealed_is_refused() {
-        let (tx, mut rx) = channel::<u32>(1);
-        tx.try_push(1).unwrap();
-        let tx = Arc::new(tx);
-        let producer = std::thread::spawn({
-            let tx = Arc::clone(&tx);
-            move || tx.push_blocking(2).is_ok()
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        tx.push_last(3).unwrap();
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(1);
+            tx.try_push(1).unwrap();
+            let tx = Arc::new(tx);
+            let producer = std::thread::spawn({
+                let tx = Arc::clone(&tx);
+                move || tx.push_blocking(2).is_ok()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            tx.push_last(3).unwrap();
 
-        assert_eq!(rx.try_next(), Some(1));
-        assert_eq!(rx.try_next(), Some(3));
-        assert!(!producer.join().unwrap());
-        assert_eq!(rx.try_next(), None);
+            assert_eq!(rx.try_next(), Some(1));
+            assert_eq!(rx.try_next(), Some(3));
+            assert!(!producer.join().unwrap());
+            assert_eq!(rx.try_next(), None);
+        });
     }
 
     #[test]
     fn barriers_enter_a_full_queue_and_entries_still_wait_for_room() {
-        let (tx, mut rx) = channel::<u32>(1);
-        tx.try_push(1).unwrap();
-        tx.push_barrier(2, |_| false).unwrap();
-        tx.push_barrier(3, |_| false).unwrap();
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(1);
+            tx.try_push(1).unwrap();
+            tx.push_barrier(2, |_| false).unwrap();
+            tx.push_barrier(3, |_| false).unwrap();
 
-        for expected in [1, 2] {
-            assert!(matches!(tx.try_push(4), Err(TryPushError::Full(4))));
-            assert_eq!(rx.try_next(), Some(expected));
-        }
-        assert_eq!(rx.try_next(), Some(3));
-        assert!(tx.try_push(4).is_ok());
+            for expected in [1, 2] {
+                assert!(matches!(tx.try_push(4), Err(TryPushError::Full(4))));
+                assert_eq!(rx.try_next(), Some(expected));
+            }
+            assert_eq!(rx.try_next(), Some(3));
+            assert!(tx.try_push(4).is_ok());
+        });
     }
 
     /// Barriers past the capacity make a batch wake producers that then find
@@ -728,20 +748,22 @@ mod tests {
 
     #[test]
     fn removing_abandoned_barriers_wakes_a_parked_producer() {
-        let (tx, _rx) = channel::<u32>(2);
-        tx.push_barrier(0, |_| false).unwrap();
-        tx.push_barrier(0, |_| false).unwrap();
-        let tx = Arc::new(tx);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn({
-            let tx = Arc::clone(&tx);
-            move || done_tx.send(tx.push_blocking(1).is_ok())
+        finishes(|| {
+            let (tx, _rx) = channel::<u32>(2);
+            tx.push_barrier(0, |_| false).unwrap();
+            tx.push_barrier(0, |_| false).unwrap();
+            let tx = Arc::new(tx);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn({
+                let tx = Arc::clone(&tx);
+                move || done_tx.send(tx.push_blocking(1).is_ok())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+
+            tx.push_barrier(2, |queued| *queued == 0).unwrap();
+
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         });
-        std::thread::sleep(Duration::from_millis(50));
-
-        tx.push_barrier(2, |queued| *queued == 0).unwrap();
-
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     #[test]
