@@ -59,10 +59,8 @@ fn retention_orders_by_the_date_in_the_name_and_deletes_plain_files() {
     let left = names(temp.path());
     assert_eq!(left.len(), 3, "{left:?}");
     assert!(
-        !left
-            .iter()
-            .any(|n| n.contains("2000-01-01") || n.contains("2000-01-02")),
-        "older dates outlived a newer one: {left:?}"
+        !left.iter().any(|n| n.contains("2000-01-01")),
+        "the oldest date outlived a newer one: {left:?}"
     );
 }
 
@@ -179,6 +177,25 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
         std::fs::read_to_string(temp.path().join("app.log.2000-01-01.torn")).unwrap(),
         "{\"level\":\"info\",\"mess"
     );
+}
+
+#[test]
+fn restarts_that_log_nothing_do_not_push_out_files_with_entries() {
+    let temp = TempDir::new().unwrap();
+    let build = || {
+        DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .max_files(3)
+            .build()
+            .unwrap()
+    };
+    block_on(build().log(entry("kept"))).unwrap();
+    for _ in 0..5 {
+        drop(build());
+    }
+
+    assert_eq!(messages(&temp.path().join(today("app.log"))), ["kept"]);
+    assert_eq!(names(temp.path()).len(), 2, "{:?}", names(temp.path()));
 }
 
 /// Reads every archive the moment it appears.

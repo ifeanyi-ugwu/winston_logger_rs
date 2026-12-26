@@ -98,14 +98,19 @@ impl LogFiles {
     }
 
     /// Delete the oldest rotated files until `max_files` are left, counting the
-    /// active one, which is always kept.
+    /// active one, which is always kept. Empty files go first and do not count: a
+    /// process that starts and logs nothing leaves one, and must not push out a
+    /// file with entries.
     pub fn prune(self: &Arc<Self>, max_files: u32) {
         let rotated = match self.rotated() {
             Ok(rotated) => rotated,
             Err(e) => return report(format_args!("Failed to list old log files: {e}")),
         };
+        let (empty, filled): (Vec<_>, Vec<_>) = rotated
+            .iter()
+            .partition(|path| path.metadata().is_ok_and(|m| m.len() == 0));
         let kept = (max_files as usize).saturating_sub(1);
-        for path in rotated.iter().rev().skip(kept) {
+        for path in filled.iter().rev().skip(kept).chain(&empty) {
             let Some(_claim) = self.claim(path) else {
                 continue;
             };
