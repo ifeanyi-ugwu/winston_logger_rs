@@ -84,8 +84,11 @@ pub struct FileTransport {
 }
 
 impl FileTransport {
+    /// Open `options.filename` for appending, creating it if needed. A relative
+    /// path is resolved once, here, so a later change of working directory does
+    /// not affect queries or rotation.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
-        let path = options.filename;
+        let path = std::path::absolute(&options.filename)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(LineWriter::new(file))),
@@ -278,7 +281,7 @@ impl FileRotateHandle {
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|s| s.to_str())
-                && name.starts_with(&prefix)
+                && name.strip_prefix(&prefix).is_some_and(is_drain_suffix)
             {
                 out.push(p);
             }
@@ -313,6 +316,16 @@ impl FileDrain {
         drop(self.source);
         std::fs::remove_file(&self.path)
     }
+}
+
+/// Whether `suffix` is the `<timestamp>-<counter>` that [`unique_renamed_path`]
+/// generates.
+fn is_drain_suffix(suffix: &str) -> bool {
+    const TIMESTAMP_DIGITS: usize = "YYYYmmddHHMMSS".len() + "nnnnnnnnn".len();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    suffix.split_once('-').is_some_and(|(timestamp, counter)| {
+        timestamp.len() == TIMESTAMP_DIGITS && digits(timestamp) && digits(counter)
+    })
 }
 
 /// Produce a never-before-seen path adjacent to `path`. Uses a nanosecond
@@ -933,6 +946,20 @@ mod tests {
         assert!(FileTransport::builder().try_build().is_err());
         let path = unique_path("no_such_dir").join("app.log");
         assert!(FileTransport::builder().filename(path).try_build().is_err());
+    }
+
+    #[test]
+    fn list_pending_drains_ignores_files_it_did_not_name() {
+        let path = unique_path("drain_names");
+        let transport = FileTransport::builder().filename(&path).build();
+        let foreign = PathBuf::from(format!("{}.drain-notes.txt", path.display()));
+        std::fs::write(&foreign, "keep me").unwrap();
+
+        let pending = transport.rotate_handle().list_pending_drains().unwrap();
+
+        let _ = std::fs::remove_file(&foreign);
+        let _ = std::fs::remove_file(&path);
+        assert!(pending.is_empty(), "{pending:?}");
     }
 
     #[test]
