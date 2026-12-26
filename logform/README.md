@@ -230,7 +230,7 @@ A colour is a space-separated string or an array of names: `black`, `red`,
 `green`, `yellow`, `blue`, `magenta`, `cyan` and `white`, each also as
 `bright_red` and as a background, `on_red` and `on_bright_red`; `grey` and
 `gray` (bright black, foreground only); and the styles `bold`, `dim`,
-`italic`, `underline`, `blink`, `inverse`, `hidden` and `strikethrough`. An
+`italic`, `underline`, `blink`, `inverse` and `strikethrough`. An
 unknown name is reported on stderr and skipped. The default colours cover the `rust` and
 `cli` level sets in `logform::config`.
 
@@ -275,10 +275,12 @@ A key prints bare when it is a plain word and in single quotes when it is
 empty or holds whitespace, a control character, `:`, `,`, a quote, a backslash
 or a bracket, so a key cannot read as two fields.
 
-Colour sequences (`ESC [ digits and semicolons m`) pass through only in the
-`level` and `message` values, the two fields `colorize` writes. In every other
-key and value, and in any other escape sequence, the escape character is
-printed as `\x1b`.
+Colour sequences pass through only in the `level` and `message` values, the two
+fields `colorize` writes, and only when every parameter is one `colorize`
+emits: reset, the styles above, and the 16 foreground and background colours.
+Conceal (`ESC[8m`), extended colours (`ESC[38;5;Nm`), any other sequence, and
+every sequence in a key or another value are printed with the escape character
+as `\x1b`.
 
 ## Differences from JS `logform`
 

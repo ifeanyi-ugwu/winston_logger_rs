@@ -204,6 +204,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_codes_colorize_writes_pass_through_in_the_message() {
+        for (input, passes) in [
+            ("\x1b[31mred\x1b[0m", true),
+            ("\x1b[1;4;90mx\x1b[0m", true),
+            ("\x1b[8mhidden", false),
+            ("\x1b[38;5;196mx", false),
+            ("\x1b[m", false),
+            ("\x1b[999m", false),
+        ] {
+            let out = pretty_print()
+                .finalize(&LogInfo::new("info", input))
+                .unwrap();
+            assert_eq!(out.contains(input), passes, "{input:?} in {out:?}");
+        }
+    }
+
+    #[test]
     fn the_real_level_wins_over_a_meta_entry() {
         let info = LogInfo::new("info", "m").with_meta("level", "x");
         let out = pretty_print().finalize(&info).unwrap();

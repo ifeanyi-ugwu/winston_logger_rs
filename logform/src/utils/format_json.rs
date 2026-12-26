@@ -1,11 +1,11 @@
-use crate::utils::ansi::{paint, sgr_len};
+use crate::utils::ansi::{colour_sgr_len, paint};
 use serde_json::Value;
 
 /// Quote a string the way `util.inspect` does: single quotes, with the quote,
 /// the backslash, control characters and Unicode line and bidi controls
 /// escaped so a value cannot start a new line or reorder the text around it.
-/// ESC is escaped too, except that `sgr` lets colour sequences through for the
-/// fields `colorize` writes.
+/// ESC is escaped too, except that `sgr` lets the colour sequences `colorize`
+/// writes through for the fields it writes.
 fn quote(s: &str, sgr: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -30,7 +30,7 @@ fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\x1b' => match sgr.then(|| sgr_len(&s[i..])).flatten() {
+            '\x1b' => match sgr.then(|| colour_sgr_len(&s[i..])).flatten() {
                 Some(len) => {
                     out.push_str(&s[i..i + len]);
                     chars.nth(len - 2);

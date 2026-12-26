@@ -34,7 +34,6 @@ fn code(name: &str) -> Option<(Group, u8)> {
         "underline" => 4,
         "blink" => 5,
         "inverse" | "reversed" => 7,
-        "hidden" => 8,
         "strikethrough" => 9,
         _ => return None,
     };
@@ -97,6 +96,23 @@ pub fn sgr_len(s: &str) -> Option<usize> {
     (tail.as_bytes().get(params) == Some(&b'm')).then_some(2 + params + 1)
 }
 
+/// Length of the SGR sequence at the start of `s` when every parameter is one
+/// that `colorize` writes: reset, the styles bold, dim, italic, underline,
+/// blink, inverse and strikethrough, and the 16 foreground and background
+/// colours. Anything else, such as conceal or an extended colour, is `None`.
+pub fn colour_sgr_len(s: &str) -> Option<usize> {
+    let len = sgr_len(s)?;
+    let params = &s[2..len - 1];
+    let allowed = !params.is_empty()
+        && params.split(';').all(|p| {
+            matches!(
+                p.parse::<u8>(),
+                Ok(0..=5 | 7 | 9 | 30..=37 | 40..=47 | 90..=97 | 100..=107)
+            ) && !p.starts_with('+')
+        });
+    allowed.then_some(len)
+}
+
 /// Remove SGR sequences (`ESC [ digits/semicolons m`).
 pub fn strip(input: &str) -> Cow<'_, str> {
     if !input.contains('\x1b') {
@@ -135,6 +151,42 @@ mod tests {
             paint("red", &format!("a{inner}c")),
             "\x1b[31ma\x1b[34mb\x1b[0m\x1b[31mc\x1b[0m"
         );
+    }
+
+    #[test]
+    fn colour_sgr_len_accepts_only_what_paint_writes() {
+        for name in [
+            "bold",
+            "dim",
+            "italic",
+            "underline",
+            "blink",
+            "inverse",
+            "strikethrough",
+            "red",
+            "bright_red",
+            "on_blue",
+            "on_bright_white",
+            "grey",
+        ] {
+            let painted = paint(name, "x");
+            assert_eq!(
+                colour_sgr_len(&painted),
+                Some(painted.find('x').unwrap()),
+                "{name}"
+            );
+        }
+        assert_eq!(colour_sgr_len("\x1b[0m"), Some(4));
+        for other in ["\x1b[8m", "\x1b[38;5;1m", "\x1b[m", "\x1b[1;8m", "\x1b[K"] {
+            assert_eq!(colour_sgr_len(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_is_not_a_colour_name() {
+        let (style, unknown) = Style::parse("hidden");
+        assert!(style.0.is_empty());
+        assert_eq!(unknown, vec!["hidden"]);
     }
 
     #[test]
