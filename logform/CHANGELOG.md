@@ -41,6 +41,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Fixed
 
+- `log_info!` accepts a trailing comma after the last `key = value` pair.
 - Metadata named `level` or `message` no longer replaces the entry's own level or message in output.
 - `LogInfo::from_value` and parsing from a string keep the custom fields of `json` output.
 - Parsing the `[level] message {..}` form no longer cuts the message at the first brace or splits values on commas inside quotes.

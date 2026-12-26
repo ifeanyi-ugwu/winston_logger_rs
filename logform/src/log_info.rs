@@ -228,17 +228,17 @@ impl LogInfo {
 #[macro_export]
 macro_rules! log_info {
     // Without metadata
-    ($level:ident, $msg:expr) => {{
+    ($level:ident, $msg:expr $(,)?) => {{
         $crate::LogInfo::new(stringify!($level).trim_start_matches("r#"), $msg)
     }};
 
     // With metadata
-    ($level:ident, $msg:expr, $($key:ident = $value:expr),*) => {{
+    ($level:ident, $msg:expr, $($key:ident = $value:expr),+ $(,)?) => {{
         let mut log_entry =
             $crate::LogInfo::new(stringify!($level).trim_start_matches("r#"), $msg);
         $(
             log_entry = log_entry.with_meta(stringify!($key).trim_start_matches("r#"), $value);
-        )*
+        )+
         log_entry
     }};
 }
@@ -400,6 +400,13 @@ mod tests {
         let entry = log_info!(r#try, "m", r#type = "x", plain = 1);
         assert_eq!(entry.level, "try");
         assert_eq!(entry.meta.keys().collect::<Vec<_>>(), ["type", "plain"]);
+    }
+
+    #[test]
+    fn log_info_accepts_a_trailing_comma() {
+        let entry = log_info!(info, "m", a = 1, b = 2,);
+        assert_eq!(entry.meta.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert!(log_info!(info, "m",).meta.is_empty());
     }
 }
 
