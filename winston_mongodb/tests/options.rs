@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use winston_mongodb::{MongoDBOptions, MongoDBTransport};
 use winston_transport::{FormattedEntry, LogInfo, Transport};
 
@@ -22,7 +24,9 @@ async fn an_unreadable_connection_string_is_not_quoted_in_the_error() {
         "mongodb://user@host/?hunter2",
         "hunter2",
     ] {
-        let mut transport = MongoDBTransport::builder(uri, "db", "logs").build();
+        let mut transport = MongoDBTransport::builder(uri, "db", "logs")
+            .build()
+            .unwrap();
         let entry = FormattedEntry::new(LogInfo::new("info", "a"), None);
 
         let err = transport.log(entry).await.unwrap_err();
@@ -30,5 +34,29 @@ async fn an_unreadable_connection_string_is_not_quoted_in_the_error() {
         assert!(err.is_permanent(), "{err}");
         assert!(!format!("{err} {err:?}").contains("hunter2"), "{err:?}");
         assert!(err.to_string().contains("connection string"), "{err}");
+    }
+}
+
+#[test]
+fn an_expiry_the_server_cannot_apply_is_refused() {
+    let build = |age| {
+        MongoDBTransport::builder("mongodb://localhost", "db", "logs")
+            .expire_after(age)
+            .build()
+    };
+    let longest = Duration::from_secs(2_147_483_647);
+    for age in [Duration::from_secs(1), longest] {
+        assert!(build(age).is_ok(), "{age:?}");
+    }
+    for age in [
+        Duration::ZERO,
+        Duration::from_millis(999),
+        longest + Duration::from_nanos(1),
+        Duration::MAX,
+    ] {
+        let err = build(age)
+            .err()
+            .unwrap_or_else(|| panic!("{age:?} accepted"));
+        assert!(err.is_permanent() && err.to_string().contains("expire_after"));
     }
 }

@@ -3,11 +3,15 @@
 
 mod support;
 
-use serde_json::json;
 use std::{future::Future, pin::Pin, time::Duration};
+
+use serde_json::json;
 use support::{FakeMongo, Fault};
 use winston_mongodb::{
-    mongodb::bson::doc, mongodb::bson::DateTime, mongodb::bson::Document, mongodb::Client,
+    mongodb::{
+        bson::{doc, DateTime, Document},
+        Client,
+    },
     MongoDBTransport, MongoDBTransportBuilder, RejectedEntries,
 };
 use winston_transport::{
@@ -28,7 +32,7 @@ fn builder(server: &FakeMongo) -> MongoDBTransportBuilder {
 }
 
 fn transport(server: &FakeMongo) -> MongoDBTransport {
-    builder(server).build()
+    builder(server).build().unwrap()
 }
 
 fn retried(server: &FakeMongo) -> Retry<MongoDBTransport> {
@@ -74,7 +78,7 @@ async fn an_entry_equal_to_one_given_up_on_is_new_after_the_retry_window() {
     let server = FakeMongo::start();
     server.state().faults.push_back(Fault::StoreThenHangUp(1));
     let window = Duration::from_millis(20);
-    let mut transport = builder(&server).retry_window(window).build();
+    let mut transport = builder(&server).retry_window(window).build().unwrap();
 
     transport.log(entry("hit")).await.unwrap_err();
     tokio::time::sleep(window).await;
@@ -166,7 +170,8 @@ async fn a_server_that_stops_answering_fails_the_write_and_is_tried_again() {
     server.state().faults.push_back(Fault::Hang);
     let mut transport = builder(&server)
         .write_timeout(Duration::from_millis(300))
-        .build();
+        .build()
+        .unwrap();
 
     let err = transport.log(entry("a")).await.unwrap_err();
     assert!(!err.is_permanent());
@@ -209,7 +214,7 @@ fn a_write_without_a_runtime_is_an_error() {
 async fn a_transport_and_its_handles_share_one_connection() {
     let server = FakeMongo::start();
     // Its background request would take a second connection from the pool.
-    let mut transport = builder(&server).create_indexes(false).build();
+    let mut transport = builder(&server).create_indexes(false).build().unwrap();
     transport.log(entry("a")).await.unwrap();
     for message in ["b", "c"] {
         let ingest = transport.ingest_handle();
@@ -365,7 +370,7 @@ async fn an_entry_may_have_a_language() {
 #[tokio::test]
 async fn a_text_index_that_was_asked_for_leaves_an_entrys_language_alone() {
     let server = FakeMongo::start();
-    let mut transport = builder(&server).text_index(true).build();
+    let mut transport = builder(&server).text_index(true).build().unwrap();
     transport.ensure_indexes().await.unwrap();
     let mut rust = entry("compiled");
     rust.info.meta.insert("language", json!("rust"));
@@ -377,12 +382,30 @@ async fn a_text_index_that_was_asked_for_leaves_an_entrys_language_alone() {
 }
 
 #[tokio::test]
+async fn an_expiry_is_set_on_the_timestamp_index_alone() {
+    let server = FakeMongo::start();
+    let week = Duration::from_secs(7 * 24 * 60 * 60);
+    let transport = builder(&server).expire_after(week).build().unwrap();
+
+    transport.ensure_indexes().await.unwrap();
+
+    let state = server.state();
+    let expiries: Vec<_> = state
+        .indexes
+        .iter()
+        .map(|index| index.get_i32("expireAfterSeconds").ok())
+        .collect();
+    assert_eq!(expiries, [Some(604_800), None]);
+}
+
+#[tokio::test]
 async fn a_client_of_the_applications_is_used_as_it_is() {
     let server = FakeMongo::start();
     let client = Client::with_uri_str(&server.uri).await.unwrap();
 
     MongoDBTransport::builder_with_client(client, "db", "logs")
         .build()
+        .unwrap()
         .log(entry("a"))
         .await
         .unwrap();

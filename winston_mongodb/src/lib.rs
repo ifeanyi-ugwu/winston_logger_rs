@@ -109,7 +109,7 @@ impl MongoDBTransport {
             options.database,
             options.collection,
         )
-        .build()
+        .finish()
     }
 
     pub fn builder(
@@ -181,6 +181,7 @@ impl MongoDBTransportBuilder {
                 database,
                 collection,
                 write_timeout: Duration::from_secs(10),
+                expire_after: None,
                 text_index: false,
                 runtime: None,
             },
@@ -215,6 +216,24 @@ impl MongoDBTransportBuilder {
         self
     }
 
+    /// Has MongoDB delete each document this long after its `timestamp`, in
+    /// whole seconds. Entries are kept forever by default.
+    ///
+    /// The `timestamp` is the entry's own where it has one, so old entries that
+    /// are ingested expire by their original time.
+    ///
+    /// The setting is part of the index on `timestamp`. If the collection
+    /// already has that index with another setting, the server refuses the
+    /// change and [`ensure_indexes`](MongoDBTransport::ensure_indexes) returns
+    /// its error. Drop the index or change it with `collMod`.
+    ///
+    /// [`build`](Self::build) refuses less than 1 s, which the server would take
+    /// for 0, and more than the server's limit of 2,147,483,647 s.
+    pub fn expire_after(mut self, age: Duration) -> Self {
+        self.connection.expire_after = Some(age);
+        self
+    }
+
     /// Also creates a text index on `message`, for `$text` searches of your own.
     /// Off by default: no query of this crate uses it, and it makes every write
     /// more expensive.
@@ -236,7 +255,23 @@ impl MongoDBTransportBuilder {
 
     /// Call this inside the tokio runtime that is to run the driver. The
     /// transport and its handles then work from any executor.
-    pub fn build(mut self) -> MongoDBTransport {
+    ///
+    /// Fails if [`expire_after`](Self::expire_after) is out of range. The
+    /// connection string is read by the first write.
+    pub fn build(self) -> TransportResult<MongoDBTransport> {
+        let applicable = Duration::from_secs(1)..=MAX_EXPIRY;
+        if let Some(age) = self.connection.expire_after {
+            if !applicable.contains(&age) {
+                return Err(refused(format!(
+                    "expire_after must be from 1 s to {} s, not {age:?}",
+                    MAX_EXPIRY.as_secs()
+                )));
+            }
+        }
+        Ok(self.finish())
+    }
+
+    fn finish(mut self) -> MongoDBTransport {
         self.connection.runtime = Handle::try_current().ok();
         MongoDBTransport {
             connection: Arc::new(self.connection),
@@ -246,6 +281,9 @@ impl MongoDBTransportBuilder {
         }
     }
 }
+
+/// The server's limit for `expireAfterSeconds`.
+const MAX_EXPIRY: Duration = Duration::from_secs(i32::MAX as u64);
 
 impl Transport for MongoDBTransport {
     const MEDIUM: Medium = Medium::Remote;
@@ -797,8 +835,9 @@ mod tests {
     #[tokio::test]
     async fn an_entry_with_its_own_timestamp_reads_back() {
         let (_mongo, uri) = mongo_setup().await;
-        let transport =
-            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_timestamp").build();
+        let transport = MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_timestamp")
+            .build()
+            .unwrap();
         let mut entry = LogInfo::new("info", "stamped");
         entry
             .meta
@@ -825,8 +864,9 @@ mod tests {
     #[tokio::test]
     async fn a_residual_is_applied_before_skip_limit_and_deletion() {
         let (_mongo, uri) = mongo_setup().await;
-        let transport =
-            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_residual").build();
+        let transport = MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_residual")
+            .build()
+            .unwrap();
         let handle = transport.consume_handle();
 
         async fn messages(mut source: Box<dyn DynQuerySource>) -> Vec<String> {
@@ -875,7 +915,9 @@ mod tests {
     async fn consumed_documents_are_deleted_whatever_their_id() {
         let (_mongo, uri) = mongo_setup().await;
         let transport =
-            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_consume_ids").build();
+            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_consume_ids")
+                .build()
+                .unwrap();
         let handle = transport.consume_handle();
         for (ingest, message) in [
             (transport.ingest_handle(), "generated id"),
@@ -901,7 +943,11 @@ mod tests {
     async fn an_entry_read_back_can_be_ingested_again() {
         let (_mongo, uri) = mongo_setup().await;
         let database = "winston_mongodb_test_db";
-        let transport = |name: &str| MongoDBTransport::builder(uri.clone(), database, name).build();
+        let transport = |name: &str| {
+            MongoDBTransport::builder(uri.clone(), database, name)
+                .build()
+                .unwrap()
+        };
         let client = Client::with_uri_str(&uri).await.unwrap();
         let collection = |name: &str| client.database(database).collection::<Document>(name);
         for name in [
@@ -967,7 +1013,11 @@ mod tests {
     async fn an_entry_copied_and_then_moved_is_stored_once() {
         let (_mongo, uri) = mongo_setup().await;
         let database = "winston_mongodb_test_db";
-        let transport = |name: &str| MongoDBTransport::builder(uri.clone(), database, name).build();
+        let transport = |name: &str| {
+            MongoDBTransport::builder(uri.clone(), database, name)
+                .build()
+                .unwrap()
+        };
         let client = Client::with_uri_str(&uri).await.unwrap();
         let collection = |name: &str| client.database(database).collection::<Document>(name);
         for name in ["logs_move_source", "logs_move_target"] {
@@ -999,8 +1049,9 @@ mod tests {
     #[tokio::test]
     async fn an_id_is_returned_only_when_asked_for() {
         let (_mongo, uri) = mongo_setup().await;
-        let transport =
-            MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_query_id").build();
+        let transport = MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_query_id")
+            .build()
+            .unwrap();
         transport
             .ingest_handle()
             .ingest(vec![LogInfo::new("info", "identified")])

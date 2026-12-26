@@ -1,11 +1,21 @@
-use crate::insert::driver_error;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
 use mongodb::{
-    bson::doc, bson::Document, error::ErrorKind, options::ClientOptions, options::IndexOptions,
+    bson::{doc, Document},
+    error::ErrorKind,
+    options::{ClientOptions, IndexOptions},
     Client, Collection, IndexModel,
 };
-use std::{future::Future, io, pin::Pin, task::Context, task::Poll, time::Duration};
 use tokio::{runtime::Handle, sync::OnceCell, time::timeout};
 use winston_transport::{TransportError, TransportResult};
+
+use crate::insert::driver_error;
 
 /// How long the driver looks for a usable server, unless the connection string
 /// says. Shorter than the default write timeout, so that a write to an
@@ -30,6 +40,7 @@ pub(crate) struct Connection {
     pub database: String,
     pub collection: String,
     pub write_timeout: Duration,
+    pub expire_after: Option<Duration>,
     pub text_index: bool,
     /// The runtime the transport was built in, if any.
     pub runtime: Option<Handle>,
@@ -114,8 +125,11 @@ impl Connection {
 
     fn indexes(&self) -> Vec<IndexModel> {
         let index = |keys, options| IndexModel::builder().keys(keys).options(options).build();
+        let expiring = IndexOptions::builder()
+            .expire_after(self.expire_after)
+            .build();
         let mut indexes = vec![
-            index(doc! { "timestamp": 1 }, IndexOptions::default()),
+            index(doc! { "timestamp": 1 }, expiring),
             index(doc! { "level": 1, "timestamp": 1 }, IndexOptions::default()),
         ];
         if self.text_index {
