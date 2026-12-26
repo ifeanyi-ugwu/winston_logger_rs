@@ -1,7 +1,7 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use flate2::{write::GzEncoder, Compression};
 use logform::{FormattedEntry, LogInfo};
-use std::fs::{create_dir_all, read_dir, File, OpenOptions};
+use std::fs::{create_dir_all, File, OpenOptions};
 use std::future::Future;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use std::sync::{Arc, RwLock};
 use winston_transport::{
     DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
 };
+
+use crate::file_names::FileNames;
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,
@@ -34,6 +36,7 @@ pub struct DailyRotateFileOptions {
 pub struct DailyRotateFile {
     writer: BufWriter<File>,
     options: DailyRotateFileOptions,
+    names: Arc<FileNames>,
     last_rotation: DateTime<Utc>,
     file_path: PathBuf,
     /// Shared with [`DailyRotateRotationHandle`]s for observing the current
@@ -44,17 +47,14 @@ pub struct DailyRotateFile {
 
 impl DailyRotateFile {
     pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
-        let current_date = if options.utc {
-            Utc::now()
-        } else {
-            Local::now().with_timezone(&Utc)
-        };
-
-        let (file, path) = Self::create_file(&options, &current_date)?;
+        let current_date = Utc::now();
+        let names = FileNames::new(&options)?;
+        let (file, path) = Self::create_file(&names, &current_date)?;
 
         Ok(DailyRotateFile {
             writer: BufWriter::new(file),
             options,
+            names: Arc::new(names),
             last_rotation: current_date,
             active_path_shared: Arc::new(RwLock::new(path.clone())),
             file_path: path,
@@ -74,80 +74,34 @@ impl DailyRotateFile {
     /// instance is no longer accessible.
     pub fn rotation_handle(&self) -> DailyRotateRotationHandle {
         DailyRotateRotationHandle {
-            dirname: self.options.dirname.clone(),
-            filename: self.options.filename.clone(),
+            names: Arc::clone(&self.names),
             active_path: Arc::clone(&self.active_path_shared),
         }
     }
 
-    fn create_file(
-        options: &DailyRotateFileOptions,
-        date: &DateTime<Utc>,
-    ) -> std::io::Result<(File, PathBuf)> {
-        let filename =
-            Self::get_filename(&options.filename, date, &options.date_pattern, options.utc);
+    fn create_file(names: &FileNames, now: &DateTime<Utc>) -> std::io::Result<(File, PathBuf)> {
+        create_dir_all(names.dir())?;
 
-        let log_dir = options.dirname.as_deref().unwrap_or_else(|| Path::new("."));
-        let full_path = log_dir.join(&filename);
-
-        let parent = full_path.parent().unwrap_or(log_dir);
-        create_dir_all(parent)?;
-
-        Self::create_unique_file(log_dir, &filename)
-    }
-
-    fn create_unique_file(log_dir: &Path, filename: &Path) -> std::io::Result<(File, PathBuf)> {
-        let mut counter = 0;
-
-        let base_name = filename
-            .file_stem()
-            .unwrap_or_else(|| std::ffi::OsStr::new("log"));
-        let ext = filename.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // Past every index in use for this date, even if lower ones are free:
+        // the index is what orders the files of one date.
+        let date = names.date(now);
+        let day = names.parse(&names.name(&date, 0)).map(|name| name.date);
+        let mut index = names
+            .scan()?
+            .into_iter()
+            .filter(|(_, name)| Some(name.date) == day)
+            .map(|(_, name)| name.index.saturating_add(1))
+            .max()
+            .unwrap_or(0);
 
         loop {
-            let new_filename = if counter == 0 {
-                filename.to_path_buf()
-            } else {
-                let mut unique_filename = filename.to_path_buf();
-                unique_filename.set_file_name(if ext.is_empty() {
-                    format!("{}_{}", base_name.to_string_lossy(), counter)
-                } else {
-                    format!("{}_{}.{}", base_name.to_string_lossy(), counter, ext)
-                });
-
-                log_dir.join(unique_filename)
-            };
-
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&new_filename)
-            {
-                Ok(file) => return Ok((file, new_filename)),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    counter += 1;
-                    continue;
-                }
+            let path = names.dir().join(names.name(&date, index));
+            match OpenOptions::new().append(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((file, path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => index += 1,
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    fn get_filename(base_path: &Path, date: &DateTime<Utc>, pattern: &str, utc: bool) -> PathBuf {
-        let date_str = if utc {
-            date.format(pattern).to_string()
-        } else {
-            date.with_timezone(&Local).format(pattern).to_string()
-        };
-
-        let mut filename = base_path.to_path_buf();
-        let original_filename = filename
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("log");
-
-        filename.set_file_name(format!("{}.{}", original_filename, date_str));
-        filename
     }
 
     fn current_file_size(&mut self) -> u64 {
@@ -162,26 +116,7 @@ impl DailyRotateFile {
     fn should_rotate(&mut self, new_entry_size: usize) -> bool {
         let now = Utc::now();
 
-        let now_str = if self.options.utc {
-            now.format(&self.options.date_pattern).to_string()
-        } else {
-            now.with_timezone(&Local)
-                .format(&self.options.date_pattern)
-                .to_string()
-        };
-
-        let last_rotation_str = if self.options.utc {
-            self.last_rotation
-                .format(&self.options.date_pattern)
-                .to_string()
-        } else {
-            self.last_rotation
-                .with_timezone(&Local)
-                .format(&self.options.date_pattern)
-                .to_string()
-        };
-
-        if last_rotation_str != now_str {
+        if self.names.date(&now) != self.names.date(&self.last_rotation) {
             return true;
         }
 
@@ -197,7 +132,7 @@ impl DailyRotateFile {
 
         let previous_file_path = self.file_path.clone();
 
-        let (new_file, new_path) = Self::create_file(&self.options, &now)?;
+        let (new_file, new_path) = Self::create_file(&self.names, &now)?;
         self.writer = BufWriter::new(new_file);
         self.file_path = new_path.clone();
         self.last_rotation = now;
@@ -286,35 +221,12 @@ impl DailyRotateFile {
     }
 
     fn cleanup_old_files(&self, max_files: u32) -> std::io::Result<()> {
-        let log_dir = self
-            .options
-            .dirname
-            .as_deref()
-            .or_else(|| self.options.filename.parent())
-            .unwrap_or_else(|| Path::new("."));
-
-        let base_name = self
-            .options
-            .filename
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("log");
-
-        let mut log_files: Vec<PathBuf> = Vec::new();
-
-        for entry in read_dir(log_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_file() {
-                let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if filename.starts_with(&format!("{}.", base_name))
-                    || filename.starts_with(&format!("{}_", base_name))
-                {
-                    log_files.push(path);
-                }
-            }
-        }
+        let mut log_files: Vec<PathBuf> = self
+            .names
+            .scan()?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
 
         if log_files.len() <= max_files as usize {
             return Ok(());
@@ -470,8 +382,7 @@ impl DynIngestHandle for DailyRotateIngestHandle {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub struct DailyRotateRotationHandle {
-    dirname: Option<PathBuf>,
-    filename: PathBuf,
+    names: Arc<FileNames>,
     /// Shared with the live transport — `rotate()` updates this so the
     /// listing always excludes the current active file even after rotations.
     active_path: Arc<RwLock<PathBuf>>,
@@ -485,41 +396,14 @@ impl DailyRotateRotationHandle {
     /// Files are returned in arbitrary order — sort by mtime if you want
     /// oldest-first shipping.
     pub fn list_rotated_files(&self) -> std::io::Result<Vec<PathBuf>> {
-        let log_dir = self
-            .dirname
-            .as_deref()
-            .or_else(|| self.filename.parent())
-            .unwrap_or_else(|| Path::new("."));
-
-        let base_name = self
-            .filename
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("log");
-
         let active = self.active_path.read().ok().map(|p| p.clone());
-
-        let mut rotated = Vec::new();
-        for entry in read_dir(log_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            // Match the same patterns the rotation logic produces:
-            // "<base>.<date>", "<base>_<n>.<date>", and their `.gz` variants.
-            let matches = filename.starts_with(&format!("{}.", base_name))
-                || filename.starts_with(&format!("{}_", base_name));
-            if !matches {
-                continue;
-            }
-            if active.as_ref().map(|a| a == &path).unwrap_or(false) {
-                continue;
-            }
-            rotated.push(path);
-        }
-        Ok(rotated)
+        Ok(self
+            .names
+            .scan()?
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| active.as_ref() != Some(path))
+            .collect())
     }
 }
 
@@ -618,8 +502,7 @@ mod tests {
     }
 
     fn setup_temp_dir() -> TempDir {
-        let project_root = std::env::current_dir().expect("Failed to get current directory");
-        TempDir::new_in(&project_root).expect("Failed to create temp directory in project folder")
+        TempDir::new().expect("Failed to create temp directory")
     }
 
     fn thread_spawner<F>(fut: F) -> std::thread::JoinHandle<()>
