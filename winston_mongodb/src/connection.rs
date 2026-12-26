@@ -164,7 +164,7 @@ fn invalid() -> TransportError {
     ))
 }
 
-/// Whether an unescaped `?` comes before the only `@`. In
+/// Whether an unescaped `?` comes before every `@`. In
 /// `user:31337?a=b@host` the driver takes `user:31337` for the host and port, and
 /// names them in its connection errors.
 fn hides_user_info(uri: &str) -> bool {
