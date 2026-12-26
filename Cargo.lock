@@ -4167,6 +4167,7 @@ dependencies = [
  "flate2",
  "futures",
  "logform",
+ "parking_lot",
  "serde_json",
  "tempfile",
  "tokio",

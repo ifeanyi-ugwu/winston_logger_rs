@@ -3,13 +3,15 @@ use flate2::{write::GzEncoder, Compression};
 use logform::{FormattedEntry, LogInfo};
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::future::Future;
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use winston_transport::{
-    DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
-};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use winston_file::LineWriter;
+use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
 
@@ -23,41 +25,61 @@ pub struct DailyRotateFileOptions {
     pub utc: bool,
 }
 
+/// How long a failed rotation waits before it is tried again.
+const ROTATION_RETRY: Duration = Duration::from_secs(1);
+
 /// Daily-rotating file transport.
 ///
-/// Writes one entry per `write` call. Before each write we check whether
-/// rotation is due (date boundary or `max_size` exceeded) and roll over if so.
-/// Optional gzip compression of the previous file and `max_files` retention
-/// happen during rotation.
+/// Each entry is one line, handed to the operating system before `log` returns.
+/// Entries waiting in the queue go out together in one write per file. `flush`
+/// and `close` also wait for the disk.
 ///
-/// State is accessed via `&mut self` from the WritableStream's task — no
-/// `Mutex` required, in contrast to the legacy `Transport<L>` impl which had
-/// to lock-around-`&self` for every write.
+/// A new file is started when the rendered date changes or the entry would take
+/// the file to `max_size`. If the new file cannot be created, entries keep going
+/// to the current one, the failure is reported on stderr, and the rotation is
+/// tried again a second later. Compression and `max_files` retention run as part
+/// of a rotation.
+///
+/// The open file is shared with the ingest handles taken from the transport, so
+/// their batches are subject to the same rotation and never split a line.
 pub struct DailyRotateFile {
-    writer: BufWriter<File>,
+    active: Arc<Mutex<ActiveFile>>,
+    names: Arc<FileNames>,
+    active_path_shared: Arc<RwLock<PathBuf>>,
+}
+
+struct ActiveFile {
+    writer: LineWriter,
     options: DailyRotateFileOptions,
     names: Arc<FileNames>,
-    last_rotation: DateTime<Utc>,
+    /// The rendered date the file was opened for.
+    date: String,
+    retry_at: Option<Instant>,
     file_path: PathBuf,
     /// Shared with [`DailyRotateRotationHandle`]s for observing the current
-    /// active file. Updated under lock during `rotate()` (rare); read by
-    /// `list_rotated_files`. No contention with the write hot path.
+    /// active file.
     active_path_shared: Arc<RwLock<PathBuf>>,
 }
 
 impl DailyRotateFile {
     pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
-        let current_date = Utc::now();
-        let names = FileNames::new(&options)?;
-        let (file, path) = Self::create_file(&names, &current_date)?;
+        let now = Utc::now();
+        let names = Arc::new(FileNames::new(&options)?);
+        let (file, path) = ActiveFile::create_file(&names, &now)?;
+        let active_path_shared = Arc::new(RwLock::new(path.clone()));
 
         Ok(DailyRotateFile {
-            writer: BufWriter::new(file),
-            options,
-            names: Arc::new(names),
-            last_rotation: current_date,
-            active_path_shared: Arc::new(RwLock::new(path.clone())),
-            file_path: path,
+            active: Arc::new(Mutex::new(ActiveFile {
+                writer: LineWriter::new(file),
+                options,
+                date: names.date(&now),
+                names: Arc::clone(&names),
+                retry_at: None,
+                file_path: path,
+                active_path_shared: Arc::clone(&active_path_shared),
+            })),
+            names,
+            active_path_shared,
         })
     }
 
@@ -78,7 +100,9 @@ impl DailyRotateFile {
             active_path: Arc::clone(&self.active_path_shared),
         }
     }
+}
 
+impl ActiveFile {
     fn create_file(names: &FileNames, now: &DateTime<Utc>) -> std::io::Result<(File, PathBuf)> {
         create_dir_all(names.dir())?;
 
@@ -104,40 +128,74 @@ impl DailyRotateFile {
         }
     }
 
-    fn current_file_size(&mut self) -> u64 {
-        let _ = self.writer.flush();
-        self.writer
-            .get_ref()
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0)
+    /// Write `lines`, rotating wherever one is due. `Err` means none of them was
+    /// taken.
+    fn write(&mut self, lines: impl IntoIterator<Item = String>) -> std::io::Result<()> {
+        let now = Utc::now();
+        let date = self.names.date(&now);
+        let mut size = self.writer.get_ref().metadata()?.len();
+        let mut chunk = String::new();
+        let mut delivered = false;
+
+        for line in lines {
+            let length = line.len() as u64;
+            let full = self
+                .options
+                .max_size
+                .is_some_and(|max| size + length >= max);
+            if (full || self.date != date)
+                && self.write_chunk(&mut chunk, &mut delivered)?
+                && self.rotate(&now)
+            {
+                size = 0;
+            }
+            size += length;
+            chunk.push_str(&line);
+        }
+        self.write_chunk(&mut chunk, &mut delivered)?;
+        Ok(())
     }
 
-    fn should_rotate(&mut self, new_entry_size: usize) -> bool {
-        let now = Utc::now();
-
-        if self.names.date(&now) != self.names.date(&self.last_rotation) {
-            return true;
+    /// Move `chunk` to the file and return whether the file has all of it.
+    ///
+    /// Once an earlier chunk of the same call was `delivered`, the call can no
+    /// longer be refused, and what does not fit stays with the writer.
+    fn write_chunk(&mut self, chunk: &mut String, delivered: &mut bool) -> std::io::Result<bool> {
+        if *delivered {
+            self.writer.defer(chunk.as_bytes());
+        } else {
+            self.writer.append(chunk.as_bytes())?;
+            *delivered = !chunk.is_empty();
         }
-
-        if let Some(max_size) = self.options.max_size {
-            return self.current_file_size() + new_entry_size as u64 >= max_size;
-        }
-        false
+        chunk.clear();
+        Ok(self.writer.drain().is_ok())
     }
 
-    fn rotate(&mut self) -> std::io::Result<()> {
-        let now = Utc::now();
-        let _ = self.writer.flush();
-
-        let previous_file_path = self.file_path.clone();
-
-        let (new_file, new_path) = Self::create_file(&self.names, &now)?;
-        self.writer = BufWriter::new(new_file);
-        self.file_path = new_path.clone();
-        self.last_rotation = now;
-        // Publish the new active path so any rotation handle's
-        // `list_rotated_files` correctly excludes it.
+    /// Start a new file. On failure the current one stays in use.
+    fn rotate(&mut self, now: &DateTime<Utc>) -> bool {
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+        // The transport's next `flush` reaches only the new file.
+        let created = self
+            .writer
+            .sync()
+            .and_then(|()| Self::create_file(&self.names, now));
+        let (new_file, new_path) = match created {
+            Ok(created) => created,
+            Err(e) => {
+                eprintln!(
+                    "Failed to rotate log file, still writing to {}: {e}",
+                    self.file_path.display()
+                );
+                self.retry_at = Some(Instant::now() + ROTATION_RETRY);
+                return false;
+            }
+        };
+        self.retry_at = None;
+        self.writer = LineWriter::new(new_file);
+        self.date = self.names.date(now);
+        let previous_file_path = std::mem::replace(&mut self.file_path, new_path.clone());
         if let Ok(mut guard) = self.active_path_shared.write() {
             *guard = new_path;
         }
@@ -154,7 +212,7 @@ impl DailyRotateFile {
             }
         }
 
-        Ok(())
+        true
     }
 
     fn compress_file(file_path: &Path) -> std::io::Result<()> {
@@ -272,26 +330,26 @@ impl DailyRotateFile {
 impl Transport for DailyRotateFile {
     const MEDIUM: Medium = Medium::Local;
 
+    const BATCHED: bool = true;
+
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-        // Use the full Display so any logform finalizer (json, printf, etc.)
-        // gets honored. This matches `winston_file::FileTransport` and lets
-        // rotated files round-trip through `FileSource` for `ship_rotated_files`.
-        let line = entry.to_string();
-        let entry_size = line.len() + 1; // +1 for the trailing newline
-        if self.should_rotate(entry_size) {
-            self.rotate()?;
-        }
-        writeln!(&mut self.writer, "{}", line)?;
+        self.active.lock().write([format!("{entry}\n")])?;
+        Ok(())
+    }
+
+    async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
+        let lines = entries.iter().map(|entry| format!("{entry}\n"));
+        self.active.lock().write(lines)?;
         Ok(())
     }
 
     async fn flush(&mut self) -> TransportResult<()> {
-        self.writer.flush()?;
+        self.active.lock().writer.sync()?;
         Ok(())
     }
 
-    async fn close(mut self) -> TransportResult<()> {
-        self.writer.flush()?;
+    async fn close(self) -> TransportResult<()> {
+        self.active.lock().writer.sync()?;
         Ok(())
     }
 
@@ -304,22 +362,15 @@ impl Transport for DailyRotateFile {
 impl Ingestible for DailyRotateFile {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         Box::new(DailyRotateIngestHandle {
-            active_path: Arc::clone(&self.active_path_shared),
+            active: Arc::clone(&self.active),
         })
     }
 }
 
-/// Out-of-band ingest target for a daily-rotate file. Each call opens the
-/// *current* active file (read from the shared active-path slot) in append
-/// mode, writes the batch via Display, flushes, closes. Doesn't drive
-/// rotation — the live writer's date/size checks own that — so ingested
-/// batches land in whatever file is active at the moment of the call.
-///
-/// Ordering between ingested entries and the live writer's entries isn't
-/// guaranteed (the live writer is buffered; the ingest handle flushes
-/// immediately). For an archive/consolidation flow that's fine.
+/// Out-of-band ingest target for a daily-rotate file. A batch goes through the
+/// live writer, as JSON lines that [`winston_file::FileSource`] reads back.
 struct DailyRotateIngestHandle {
-    active_path: Arc<RwLock<PathBuf>>,
+    active: Arc<Mutex<ActiveFile>>,
 }
 
 impl DynIngestHandle for DailyRotateIngestHandle {
@@ -328,27 +379,8 @@ impl DynIngestHandle for DailyRotateIngestHandle {
         logs: Vec<LogInfo>,
     ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
         Box::pin(async move {
-            if logs.is_empty() {
-                return Ok(());
-            }
-            let path = match self.active_path.read() {
-                Ok(guard) => guard.clone(),
-                Err(_) => {
-                    return Err(TransportError::from(
-                        "daily-rotate active path lock poisoned",
-                    ))
-                }
-            };
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(TransportError::other)?;
-            let mut writer = BufWriter::new(file);
-            for entry in logs {
-                writeln!(&mut writer, "{}", entry).map_err(TransportError::other)?;
-            }
-            writer.flush().map_err(TransportError::other)?;
+            let lines = logs.iter().map(|log| format!("{}\n", log.to_flat_value()));
+            self.active.lock().write(lines)?;
             Ok(())
         })
     }
@@ -532,6 +564,29 @@ mod tests {
             let (_locked, writer) = stream.get_writer().expect("get_writer");
             body(writer).await;
         });
+    }
+
+    #[test]
+    fn a_rotation_that_cannot_empty_the_old_file_keeps_it_and_its_entries() {
+        let temp_dir = setup_temp_dir();
+        let path = temp_dir.path().join("test.log");
+        let transport = DailyRotateFile::builder()
+            .filename(&path)
+            .max_size(1)
+            .build()
+            .unwrap();
+        let mut active = transport.active.lock();
+        let log_file = active.file_path.clone();
+
+        // A read-only descriptor stands in for a full disk: every write fails.
+        active.writer = LineWriter::new(File::open(&log_file).unwrap());
+        active.writer.defer(b"accepted\n");
+        assert!(active.write(["refused\n".to_owned()]).is_err());
+        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+
+        assert_eq!(active.file_path, log_file);
+        // Draining succeeds only when nothing is held.
+        assert!(active.writer.drain().is_err());
     }
 
     #[test]
