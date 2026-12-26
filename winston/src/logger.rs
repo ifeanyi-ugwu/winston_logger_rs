@@ -660,7 +660,8 @@ impl Logger {
     /// - **No retry handle** — a cancelled `log_async` does not return the entry.
     ///
     /// Closing the logger does not wait for a future still awaiting room. A
-    /// queue that closes meanwhile refuses its entry, which is not counted.
+    /// queue that closes meanwhile refuses its entry, which is not counted, and
+    /// the future returns when it is next polled.
     ///
     /// # From a transport
     ///
@@ -692,6 +693,10 @@ impl Logger {
     /// call still holds a closing transport's queue, such as a suspended
     /// `log_async` or a second `flush`, it can return once the accepted entries
     /// are written and flushed, before the transport is closed.
+    ///
+    /// Once a transport has closed the logger and no other call holds the queue,
+    /// this waits for the transport's own `close` and does not call its `flush`. A
+    /// custom [`close`](crate::Transport::close) has to flush for itself.
     ///
     /// Blocks the calling thread until the workers finish, so on an async
     /// runtime use [`flush_async`](Logger::flush_async). It never returns on a
@@ -734,7 +739,9 @@ impl Logger {
 
     /// Sync teardown: flush, then close every transport. Each worker runs the
     /// transport's `close` (its final durable flush) before exiting. Entries
-    /// logged afterwards are discarded.
+    /// logged afterwards are discarded. A `log` or `log_async` call that is still
+    /// waiting for room when a queue closes is refused, and its entry is not
+    /// counted in [`dropped_total`](crate::TransportStats::dropped_total).
     ///
     /// Blocks the calling thread, and like [`flush`](Logger::flush) never returns
     /// on a thread that a worker needs.

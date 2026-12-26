@@ -179,9 +179,10 @@ fn main() {
 
 A transport that connects to a service opens the connection on its first `log` and
 retries on the next, so a failed connection recovers. A transport with a bulk write
-path overrides `log_batch` and sets `BATCHED = true`. A transport that can be read
-back implements `Queryable`; one that accepts batches from another implements
-`Ingestible`.
+path overrides `log_batch` and sets `BATCHED = true`. A transport that overrides
+`close` flushes there too, since `close` can run without a `flush` before it. A
+transport that can be read back implements `Queryable`; one that accepts batches from
+another implements `Ingestible`.
 
 ## Crates
 
