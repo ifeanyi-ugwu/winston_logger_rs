@@ -44,6 +44,7 @@ Releases before this file are recorded in the git tags and history.
 - `logstash` reads a numeric timestamp in milliseconds as milliseconds.
 - `simple` writes metadata in a fixed order.
 - `pad_levels` pads a level that `colorize` has already coloured.
+- `pad_levels` and `cli` pad a level outside their set, such as `notice` or `critical`, to the same column with at least one filler character. `cli` no longer writes `notice:message` without a space, and `pad_levels` no longer leaves the message of such a level untouched.
 
 ### Security
 

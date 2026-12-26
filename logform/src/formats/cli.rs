@@ -101,6 +101,15 @@ mod tests {
     }
 
     #[test]
+    fn a_level_outside_the_padding_set_is_still_separated_from_the_message() {
+        let cli_format = CliFormat::new();
+        for (level, expected) in [("notice", "notice:  m"), ("critical", "critical: m")] {
+            let out = cli_format.finalize(&LogInfo::new(level, "m")).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
     fn test_cli_format_with_options() {
         let levels = HashMap::from([
             ("info".to_string(), "info".to_string()),

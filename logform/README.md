@@ -265,6 +265,9 @@ let out = padder.transform(LogInfo::new("info", "ready")).unwrap();
 assert_eq!(out.message, "--ready");
 ```
 
+`with_levels` sets the column width, taken from its longest level. A level
+outside the set is padded to that width, with at least one filler character.
+
 `cli()` combines the padder and the colorizer and is configured with
 `with_levels`, `with_filler`, `with_colors`, `with_all`, `with_level` and
 `with_message`.
