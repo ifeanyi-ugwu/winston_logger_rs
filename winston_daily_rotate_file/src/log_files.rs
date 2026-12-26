@@ -183,8 +183,8 @@ impl LogFiles {
                 continue;
             };
             // An unreadable archive is no copy of anything, so both files stay.
-            if archive.exists() && holds_same_content(&path, &archive).unwrap_or(false) {
-                remove_if_present(&path)?;
+            if let Ok(Some((log, size))) = archived_in(&path, &archive) {
+                remove_archived(&path, &log, size)?;
             }
         }
         Ok(())
@@ -322,16 +322,30 @@ fn remove_original(path: &Path, log: &File, size: u64, archive: &Path) -> io::Re
     removed
 }
 
-fn holds_same_content(path: &Path, archive: &Path) -> io::Result<bool> {
-    let mut plain = BufReader::new(File::open(path)?).bytes();
+/// The log at `path` and how much of it was read, if `archive` holds the same.
+fn archived_in(path: &Path, archive: &Path) -> io::Result<Option<(File, u64)>> {
     let mut unpacked = BufReader::new(GzDecoder::new(File::open(archive)?)).bytes();
-    loop {
-        match (plain.next().transpose()?, unpacked.next().transpose()?) {
-            (None, None) => return Ok(true),
-            (a, b) if a != b => return Ok(false),
-            _ => {}
+    let log = File::open(path)?;
+    let mut size = 0;
+    for byte in BufReader::new(&log).bytes() {
+        if unpacked.next().transpose()? != Some(byte?) {
+            return Ok(None);
         }
+        size += 1;
     }
+    let same = unpacked.next().transpose()?.is_none();
+    Ok(same.then_some((log, size)))
+}
+
+/// Delete `log` from `path` if it still has the `size` that was compared.
+///
+/// The process that made the archive deletes it when the log grows, so the log
+/// can be the only copy by now.
+fn remove_archived(path: &Path, log: &File, size: u64) -> io::Result<()> {
+    if is_at(log, path)? && log.metadata()?.len() == size {
+        remove_if_present(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -373,5 +387,24 @@ mod tests {
         assert!(remove_original(&path, &log, 4, &archive).is_err());
         assert!(!archive.exists());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn the_cleanup_keeps_a_log_that_changed_after_it_was_compared() {
+        let (_temp, path, _, archive) = archived();
+        let mut encoder = GzEncoder::new(File::create(&archive).unwrap(), Compression::default());
+        encoder.write_all(b"one\n").unwrap();
+        encoder.finish().unwrap();
+        let (log, size) = archived_in(&path, &archive).unwrap().unwrap();
+
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        writer.write_all(b"two\n").unwrap();
+        remove_archived(&path, &log, size).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert!(archived_in(&path, &archive).unwrap().is_none());
+
+        // The archive has more than the log.
+        std::fs::write(&path, "on").unwrap();
+        assert!(archived_in(&path, &archive).unwrap().is_none());
     }
 }
