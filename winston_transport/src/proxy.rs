@@ -272,7 +272,7 @@ pub async fn pipe_to_ingest(
 ///     &[&*http_ingest, &*mongo_ingest, &*archive_file_ingest],
 ///     /*batch_size*/ 100,
 /// ).await?;
-/// for err in stats.per_target_last_error.iter().flatten() {
+/// for err in stats.per_target_last_error().iter().flatten() {
 ///     eprintln!("a target fell behind: {err}");
 /// }
 /// // Only delete the source if every target took the full payload.
@@ -344,24 +344,45 @@ async fn send_batch_to_all(
 
 /// Per-target accounting for [`fan_out_to_ingests`]. Indexed by the position
 /// of the target in the input slice. A target that failed N batches has
-/// `per_target_failed[i] == N`; the entries from those batches are NOT
-/// counted in `per_target_shipped[i]`. Cross-checking: a target with zero
-/// failures received `per_target_shipped[i]` entries in total.
+/// `per_target_failed()[i] == N`; the entries from those batches are NOT
+/// counted in `per_target_shipped()[i]`, although a failed batch may have been
+/// written in part. A target with zero failures received
+/// `per_target_shipped()[i]` entries in total.
+///
+/// The counters are read-only, since a receipt is built from them:
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_failed.clear();
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct FanOutStats {
-    /// Number of entries successfully shipped to each target.
-    pub per_target_shipped: Vec<usize>,
-    /// Number of batches each target failed.
-    pub per_target_failed: Vec<usize>,
-    /// The error of each target's most recent failed batch, `None` for a target
-    /// that failed none.
-    pub per_target_last_error: Vec<Option<TransportError>>,
-    /// Set by [`fan_out_to_ingests`] alone, so counters that were filled in by
-    /// hand or cut short by a source error never yield a receipt.
+    per_target_shipped: Vec<usize>,
+    per_target_failed: Vec<usize>,
+    per_target_last_error: Vec<Option<TransportError>>,
+    /// False while the source has entries left, so counters cut short by a
+    /// source error never yield a receipt.
     source_exhausted: bool,
 }
 
 impl FanOutStats {
+    /// Number of entries successfully shipped to each target.
+    pub fn per_target_shipped(&self) -> &[usize] {
+        &self.per_target_shipped
+    }
+
+    /// Number of batches each target failed.
+    pub fn per_target_failed(&self) -> &[usize] {
+        &self.per_target_failed
+    }
+
+    /// The error of each target's most recent failed batch, `None` for a target
+    /// that failed none.
+    pub fn per_target_last_error(&self) -> &[Option<TransportError>] {
+        &self.per_target_last_error
+    }
+
     /// `true` iff there was at least one target and none of them failed any
     /// batch. The stats inside a [`FanOutError`] can be clean although the
     /// source was not read to its end.
@@ -507,8 +528,8 @@ mod tests {
         ))
         .expect("fan_out_to_ingests");
 
-        assert_eq!(stats.per_target_shipped, vec![5, 5, 5]);
-        assert_eq!(stats.per_target_failed, vec![0, 0, 0]);
+        assert_eq!(stats.per_target_shipped(), vec![5, 5, 5]);
+        assert_eq!(stats.per_target_failed(), vec![0, 0, 0]);
         assert!(stats.all_targets_clean());
 
         for store in [&c1, &c2, &c3] {
@@ -532,8 +553,8 @@ mod tests {
             futures::executor::block_on(fan_out_to_ingests(source, &[], /*batch_size*/ 1))
                 .expect("fan_out_to_ingests");
 
-        assert!(stats.per_target_shipped.is_empty());
-        assert!(stats.per_target_failed.is_empty());
+        assert!(stats.per_target_shipped().is_empty());
+        assert!(stats.per_target_failed().is_empty());
         assert!(!stats.all_targets_clean(), "no targets → not clean");
         assert!(
             stats.into_drain_receipt().is_none(),
@@ -571,11 +592,11 @@ mod tests {
         .expect("fan_out_to_ingests");
 
         // Good target gets everything; bad target records two batch failures.
-        assert_eq!(stats.per_target_shipped, vec![4, 0]);
-        assert_eq!(stats.per_target_failed, vec![0, 2]);
+        assert_eq!(stats.per_target_shipped(), vec![4, 0]);
+        assert_eq!(stats.per_target_failed(), vec![0, 2]);
         assert_eq!(captured.lock().unwrap().len(), 4);
         let last_errors: Vec<_> = stats
-            .per_target_last_error
+            .per_target_last_error()
             .iter()
             .map(|e| e.as_ref().map(ToString::to_string))
             .collect();
@@ -609,7 +630,7 @@ mod tests {
         .expect_err("the source fails");
 
         assert_eq!(err.source.to_string(), "cursor lost");
-        assert_eq!(err.stats.per_target_shipped, [2]);
+        assert_eq!(err.stats.per_target_shipped(), [2]);
         assert!(
             err.stats.into_drain_receipt().is_none(),
             "a part-read source → no receipt (don't delete the source)"
