@@ -174,6 +174,12 @@ impl TransportEntry for LogInfo {
 /// with the same input is then safe: it neither loses nor duplicates an entry, as
 /// far as the backend can tell. [`Retry`](crate::Retry) relies on this.
 ///
+/// The one exception is `log_batch` on a transport that leaves
+/// [`BATCHED`](Transport::BATCHED) `false`. The default writes entry by entry, so
+/// its `Err` leaves the entries before the failed one delivered, also through
+/// `Retry`. The Logger calls `log_batch` only when `BATCHED` is `true`, so only
+/// code that calls it directly sees this.
+///
 /// - Do not collect entries for a later send across `log` calls. Their `log` has
 ///   already returned `Ok`, so when that send fails no caller can repeat them.
 ///   Batching belongs to the queue, through [`BATCHED`](Transport::BATCHED) and
@@ -303,6 +309,18 @@ pub trait DynQueryHandle: Send + Sync + 'static {
 /// live `log` — typically by opening their own per-call resources rather
 /// than sharing mutable state with the live writer.
 pub trait DynIngestHandle: Send + Sync + 'static {
+    /// Write `logs` to the store.
+    ///
+    /// `Ok` means that the store acknowledged every entry. A caller may delete its
+    /// own copy on the strength of it, so an implementation does not return `Ok`
+    /// for entries it still holds or has skipped.
+    ///
+    /// `Err` is weaker than in [`Transport`]: none, some or all of the entries may
+    /// have been written, and the error does not say which. The caller keeps its
+    /// copy and repeats the whole batch, or gives up. The handle keeps nothing
+    /// from a failed call and stays usable. Delivery is therefore at least once,
+    /// and a repeated batch leaves duplicates unless the store deduplicates on a
+    /// key such as [`content_id`](crate::content_id).
     fn ingest<'s>(
         &'s self,
         logs: Vec<LogInfo>,

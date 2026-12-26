@@ -159,8 +159,8 @@ where
         if T::BATCHED {
             return retrying!(self, write_outage, self.inner.log_batch(entries.clone()));
         }
-        // The default `log_batch` keeps the entries written before a failure, so
-        // repeating the batch would write them again.
+        // The default `log_batch` leaves the entries before a failure delivered,
+        // so repeating the batch would write them again.
         for entry in entries {
             self.log(entry).await?;
         }

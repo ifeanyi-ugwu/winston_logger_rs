@@ -105,7 +105,13 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
   and that the transport holds no partial state from it. Repeating the call with the same
   input neither loses nor duplicates an entry, as far as the backend allows. A transport
   does not collect entries across `log` calls; batching belongs to the queue. `flush`
-  empties write buffers only.
+  empties write buffers only. The one exception is `log_batch` on a transport without
+  `BATCHED`: the default writes entry by entry, so its `Err` leaves the entries before the
+  failed one delivered, also through `Retry`. The Logger calls `log_batch` only on a
+  `BATCHED` transport, so only direct callers see this.
+- `DynIngestHandle::ingest` is at least once. `Ok` means the store acknowledged every
+  entry. After an `Err` any part of the batch may have been written, so the caller keeps its
+  copy and repeats the whole batch.
 - A network transport sets `BATCHED`, makes `log_batch` all or nothing from the caller's
   view, classifies its failures as permanent or transient, and never fails a write because
   of optional setup such as an index.
@@ -120,7 +126,7 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
   64. It applies only to a transport that sets `BATCHED = true`, which a store with a bulk
   path does. Every other transport gets one `log` call per entry, so each failure is
   reported on its own and the worker does no extra queue read. The default `log_batch`
-  stops at the first error and leaves the entries before it delivered.
+  stops at the first error.
 - The default `close` calls `flush`.
 - `winston_transport` has no streams dependency.
 
