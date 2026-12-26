@@ -8,9 +8,10 @@
 //! id. A key moved aside takes the prefix again while the metadata already has
 //! the name, so the existing key keeps its value and the name filters refer to.
 //!
-//! BSON has no integer wider than `i64`. A larger one, such as a hash or a trace
-//! id, is stored as a `Decimal128`, which holds every `u64` exactly and which
-//! MongoDB compares with other numbers by value.
+//! BSON has no integer wider than `i64`. A wider one of up to 34 digits, such as
+//! a hash or a trace id, is stored as a `Decimal128`, which holds it exactly and
+//! which MongoDB compares with other numbers by value. A longer one, possible
+//! only with serde_json's `arbitrary_precision`, is stored as the nearest double.
 
 use std::collections::HashMap;
 
@@ -71,10 +72,10 @@ fn to_bson(value: Value, depth: usize) -> Result<Bson, Unstorable> {
     Ok(match value {
         Value::Null => Bson::Null,
         Value::Bool(b) => Bson::Boolean(b),
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(int), ..) => Bson::Int64(int),
-            (_, Some(wide), _) => Bson::Decimal128(decimal(wide)),
-            (.., float) => Bson::Double(float.unwrap_or(f64::NAN)),
+        Value::Number(n) => match (n.as_i64(), n.as_i128().and_then(decimal)) {
+            (Some(int), _) => Bson::Int64(int),
+            (_, Some(wide)) => Bson::Decimal128(wide),
+            _ => Bson::Double(n.as_f64().unwrap_or(f64::NAN)),
         },
         Value::String(s) => Bson::String(s),
         Value::Array(items) => Bson::Array(
@@ -91,10 +92,13 @@ fn to_bson(value: Value, depth: usize) -> Result<Bson, Unstorable> {
     })
 }
 
-fn decimal(int: u64) -> Decimal128 {
-    int.to_string()
-        .parse()
-        .expect("34 digits hold the 20 of a u64")
+/// `int` as a `Decimal128`, if its 34 digits hold it exactly.
+fn decimal(int: i128) -> Option<Decimal128> {
+    (int.unsigned_abs() < 10u128.pow(34)).then(|| {
+        int.to_string()
+            .parse()
+            .expect("a Decimal128 holds 34 digits")
+    })
 }
 
 fn to_json(value: Bson) -> TransportResult<Value> {
@@ -102,9 +106,11 @@ fn to_json(value: Bson) -> TransportResult<Value> {
         // Written by `to_bson` if it is an integer beyond `i64`.
         Bson::Decimal128(decimal) => {
             let text = decimal.to_string();
-            match text.parse::<u64>() {
-                Ok(int) if i64::try_from(int).is_err() => int.into(),
-                _ => json!({ "$numberDecimal": text }),
+            let wide = text.parse().ok().filter(|int| i64::try_from(*int).is_err());
+            // `None` beyond `u64` without serde_json's `arbitrary_precision`.
+            match wide.and_then(serde_json::Number::from_i128) {
+                Some(int) => Value::Number(int),
+                None => json!({ "$numberDecimal": text }),
             }
         }
         Bson::Array(items) => items.into_iter().map(to_json).collect::<Result<_, _>>()?,
@@ -292,6 +298,34 @@ mod tests {
                 prop_assert_eq!(read.meta.get("n"), Some(&value));
             }
         }
+    }
+
+    /// Can only fail with serde_json's `arbitrary_precision` feature on:
+    /// `cargo test -p winston_mongodb --features serde_json/arbitrary_precision`.
+    #[test]
+    fn an_integer_beyond_u64_reads_back_as_written() {
+        for digits in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            "9999999999999999999999999999999999",
+            "-9999999999999999999999999999999999",
+        ] {
+            let int: Value = serde_json::from_str(digits).unwrap();
+            for value in [int.clone(), json!({ "in": [int] })] {
+                let raw = stored(entry(&[("n", value.clone())])).unwrap();
+                let read = to_entry(&raw, false).unwrap();
+                assert_eq!(read.meta.get("n"), Some(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_no_decimal_holds_is_stored_as_the_nearest_double() {
+        let int = serde_json::from_str("12345678901234567890123456789012345").unwrap();
+        assert_eq!(
+            to_bson(int, 1).unwrap(),
+            Bson::Double(1.234_567_890_123_457e34)
+        );
     }
 
     #[test]

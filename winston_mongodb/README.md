@@ -134,8 +134,9 @@ index first with `db.logs.dropIndex("timestamp_1")`.
 the millisecond, and reads back in UTC. Any other `timestamp` is kept as
 `original_timestamp`, and the entry is dated by the write. If the metadata already has
 the new name, the prefix is repeated, as in `meta_meta_level` or
-`original_original_timestamp`. An integer beyond `i64` is stored as a `Decimal128` and
-read back as an integer.
+`original_original_timestamp`. An integer beyond `i64` of up to 34 digits is stored as
+a `Decimal128` and read back as an integer. A longer one, possible only with
+serde_json's `arbitrary_precision`, is stored as the nearest double.
 
 **Metadata keys are sent unchanged.** Servers before 5.0 reject an entry with a
 top-level key that starts with `$`, and it is reported as above. The names `$ref` and
