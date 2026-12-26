@@ -1,0 +1,104 @@
+# winston_daily_rotate_file
+
+A [winston](../winston) transport that starts a new log file every day, hour or other
+period, or when the current one reaches a size. It can compress old files, delete them
+past a count, and ship them to another transport.
+
+For a single log file that can be queried, use [`winston_file`](../winston_file).
+
+## Install
+
+```toml
+[dependencies]
+winston = "0.9"
+winston_daily_rotate_file = "0.5"
+```
+
+## Quick start
+
+```rust
+use winston::{
+    format::{json, timestamp, FinalizeExt},
+    log, Logger,
+};
+use winston_daily_rotate_file::DailyRotateFile;
+
+fn main() {
+    let dir = std::env::temp_dir().join("winston-daily-rotate");
+
+    let transport = DailyRotateFile::builder()
+        .dirname(&dir)
+        .filename("app.log")
+        .max_size(10 * 1024 * 1024)
+        .max_files(14)
+        .zipped_archive(true)
+        .build()
+        .expect("open the log file");
+    let rotation = transport.rotation_handle();
+
+    let logger = Logger::builder()
+        .format(timestamp().finalize(json()))
+        .transport(transport)
+        .build();
+
+    log!(logger, info, "application started", port = 8080);
+    logger.close();
+
+    println!("logs are in {}", dir.display());
+    println!("rotated so far: {:?}", rotation.list_rotated_files().unwrap());
+}
+```
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `filename` | required | Name the files are built from. May include a directory. |
+| `dirname` | working directory | Directory `filename` is resolved in. An absolute `filename` ignores it. |
+| `date_pattern` | `%Y-%m-%d` | [strftime pattern](https://docs.rs/chrono/latest/chrono/format/strftime/). A new file starts when its output changes. |
+| `max_size` | none | Bytes at which a new file starts. |
+| `max_files` | none | Files to keep, counting the current one. |
+| `zipped_archive` | `false` | Compress a file with gzip once it is rotated. |
+| `utc` | `false` | Take dates in UTC in place of local time. |
+
+`build` returns an error if the file cannot be created or the date pattern is not
+usable. The pattern must include the year, and cannot contain a path separator.
+
+## What to know before you adopt it
+
+**File names.** The first file of a date is `app.log.2026-01-31`, the next ones are
+`app.log_1.2026-01-31` and so on, and a compressed one ends in `.gz`. Each start of the
+process begins a new file. Only names of exactly this form are deleted or shipped, so
+other files can share the directory. The exception is a second logger whose filename is
+the first one's plus `_<number>`, such as `app` and `app_1`: give those separate
+directories.
+
+**One process per filename.** A second process or transport with the same filename and
+directory would treat this one's current file as rotated.
+
+**Durability.** A logged entry is with the operating system when the write returns, and
+survives a crash of the process. `flush` and `close` also wait for the disk, which
+protects against a power loss and can take milliseconds.
+
+**Failures.** If a new file cannot be created, entries keep going to the current one,
+and the rotation is tried again after a second. Problems with rotation, compression and
+retention are reported on stderr.
+
+**Blocking.** Compression runs on the transport's worker as part of the rotation.
+Entries logged meanwhile wait in the queue.
+
+**No queries.** Entries cannot be read back through the logger.
+
+## Shipping rotated files
+
+`archive::ship_rotated_files` sends each rotated file to another transport and deletes
+it. The files must hold JSON lines, so log with the `json` format. Call it on a timer;
+[`examples/ship_to_mongodb.rs`](examples/ship_to_mongodb.rs) shows one pass into
+MongoDB.
+
+Delivery is at least once. A pass that fails partway leaves the file, and the next one
+sends all of it again. A last line that a crash cut short is moved to `<file>.torn`,
+which `max_files` does not count.
+
+Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).
+Licensed under MIT.

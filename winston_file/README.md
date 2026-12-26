@@ -1,0 +1,81 @@
+# winston_file
+
+A [winston](../winston) transport that appends log entries to one file, and can query
+them back.
+
+For a new file per day or per size, use
+[`winston_daily_rotate_file`](../winston_daily_rotate_file).
+
+## Install
+
+```toml
+[dependencies]
+winston = "0.9"
+winston_file = "0.4"
+```
+
+`winston` also exports the transport as `winston::transports::File`.
+
+## Quick start
+
+```rust
+use winston::{
+    format::{json, timestamp, FinalizeExt},
+    log, LogQuery, Logger, LoggerTransport,
+};
+use winston_file::FileTransport;
+
+fn main() {
+    let path = std::env::temp_dir().join("winston-file-quickstart.log");
+
+    let file = FileTransport::builder()
+        .filename(&path)
+        .try_build()
+        .expect("open the log file");
+    let logger = Logger::builder()
+        .format(timestamp().finalize(json()))
+        .transport(LoggerTransport::queryable(file))
+        .build();
+
+    log!(logger, info, "application started", port = 8080);
+    log!(logger, warn, "disk space low", used_percent = 92);
+    logger.flush().unwrap();
+
+    for result in logger.query_blocking(&LogQuery::new().levels(vec!["warn"])) {
+        for entry in result.result.unwrap() {
+            println!("[{}] {}", entry.level, entry.message);
+        }
+    }
+    logger.close();
+}
+```
+
+## What to know before you adopt it
+
+**Format.** The file holds whatever line the logger's format renders. Queries read JSON
+lines with string `level` and `message` fields and skip anything else, and a query with
+a time window also needs a `timestamp`. Use `timestamp().finalize(json())` if the file
+is to be queried.
+
+**Opening.** The file is created if it is missing, and its directory must exist.
+`try_build` returns an error when the file cannot be opened; `build` panics.
+
+**Durability.** A logged entry is with the operating system when the write returns. It
+is visible to a query and survives a crash of the process. `flush` and `close` also wait
+for the disk, which protects against a power loss and can take milliseconds.
+
+**Size.** The file grows without limit, and a query reads it from the start.
+
+## Moving entries elsewhere
+
+- `ingest_handle()` accepts batches from another transport and appends them as JSON
+  lines, whole and between live entries.
+- `rotate_handle().rotate_and_drain()` renames the file, continues logging to a new one
+  and returns the old entries as a source. Pass the source to
+  `winston_transport::proxy::pipe_to_ingest`, then delete the file.
+- `rotate_handle().list_pending_drains()` finds renamed files that a crash left behind.
+  Check it at startup.
+- `FileSource` reads any JSON-lines log file.
+
+Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_file). Licensed under
+MIT.
