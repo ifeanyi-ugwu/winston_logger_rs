@@ -162,11 +162,17 @@ impl Core {
                     .format
                     .unwrap_or_else(|| Arc::new(json().into_format_pipeline())),
             ),
-            Some(options.level.unwrap_or_else(|| "info".to_string())),
-            Some(options.levels.unwrap_or_default()),
+            options.level,
+            options.levels.unwrap_or_default(),
             Arc::clone(&hold),
             Arc::clone(&event_senders),
         ));
+
+        {
+            let routing = routing.load();
+            routing.report_unknown_level();
+            routing.report_unknown_route_levels(&routing.routes);
+        }
 
         Core {
             routing,
@@ -415,6 +421,9 @@ impl Core {
             self.publish(cur.with_routes(routes))
         };
         // Outside the admin lock so a slow Block sink doesn't stall it.
+        if let Some(added) = routing.routes.last() {
+            routing.report_unknown_route_levels(std::slice::from_ref(added));
+        }
         routing.drain(held);
 
         handle
@@ -490,7 +499,42 @@ impl Core {
         }
     }
 
+    /// The routes for `listed`, and those of `current` it leaves out. A transport
+    /// already running here goes on running.
+    fn replace_routes(
+        &self,
+        current: &[Arc<pipeline::Route>],
+        listed: Vec<(TransportHandle, LoggerTransport)>,
+    ) -> (Vec<Arc<pipeline::Route>>, Vec<Arc<pipeline::Route>>) {
+        let clearing = listed.is_empty();
+        let mut left = current.to_vec();
+        let mut routes = Vec::with_capacity(listed.len());
+        for (handle, transport) in listed {
+            if let Some(at) = left.iter().position(|route| route.runs(&transport)) {
+                routes.push(left.remove(at).with_settings_of(&transport));
+            } else {
+                routes.extend(build_route(
+                    &self.spawn_fn,
+                    &self.stats_map,
+                    &self.event_senders,
+                    handle,
+                    transport,
+                ));
+            }
+        }
+        // With none of them attached, closing the current ones would leave the
+        // logger silent.
+        if routes.is_empty() && !clearing {
+            return (current.to_vec(), Vec::new());
+        }
+        (routes, left)
+    }
+
     fn configure(&self, options: LoggerOptions) {
+        let table_set = options.levels.is_some();
+        let level_set = table_set || options.level.is_some();
+        let transports_set = options.transports.is_some();
+
         // Merge, build and publish under one admin lock hold, so a concurrent
         // add/remove can't land between reading the current routing and
         // storing the new one.
@@ -501,20 +545,8 @@ impl Core {
             }
             let cur = self.routing.load_full();
 
-            let new_routes = options.transports.and_then(|new_transports| {
-                let asked = new_transports.len();
-                let routes: Vec<_> = new_transports
-                    .into_iter()
-                    .filter_map(|(h, t)| {
-                        build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
-                    })
-                    .collect();
-                // With none of them attached, closing the current ones would
-                // leave the logger silent.
-                (asked == 0 || !routes.is_empty()).then_some(routes)
-            });
-            let (routes, old_routes) = match new_routes {
-                Some(routes) => (routes, cur.routes.clone()),
+            let (routes, old_routes) = match options.transports {
+                Some(listed) => self.replace_routes(&cur.routes, listed),
                 None => (cur.routes.clone(), Vec::new()),
             };
 
@@ -523,13 +555,19 @@ impl Core {
                 routes,
                 options.format.or_else(|| cur.global_format.clone()),
                 options.level.or_else(|| cur.global_level.clone()),
-                options.levels.or_else(|| cur.levels.clone()),
+                options.levels.unwrap_or_else(|| cur.levels.clone()),
                 Arc::clone(&self.hold),
                 Arc::clone(&self.event_senders),
             ));
             (retired, routing, held)
         };
 
+        if level_set {
+            routing.report_unknown_level();
+        }
+        if table_set || transports_set {
+            routing.report_unknown_route_levels(&routing.routes);
+        }
         retired.close_sync(&self.spawn_fn, &self.stats_map);
         routing.drain(held);
     }
@@ -889,12 +927,16 @@ impl Logger {
     /// on another thread at the same moment can miss both the old transports and
     /// the new ones.
     ///
-    /// A [`LoggerTransport`] can be attached once, its clones included. One that
-    /// already was is skipped and reported on stderr, and if that leaves none of
-    /// a non-empty list, the current transports stay.
-    /// A clone of a transport this logger already uses counts as attached, so it
-    /// does not carry over into the new set. To add a transport and keep the
-    /// others, use [`add_transport`](Logger::add_transport).
+    /// A listed clone of a transport this logger is running keeps it running,
+    /// with the same worker, queue, handle and stats, so no entry misses it.
+    /// Its level and format are those of the listed clone. Its queue capacity,
+    /// overflow policy and `on_error` hook stay as they were when it was
+    /// attached; a different capacity or policy is reported on stderr.
+    ///
+    /// A [`LoggerTransport`] otherwise attaches once, its clones included. One
+    /// listed twice, attached to another logger or already removed is skipped
+    /// and reported, and if that leaves none of a non-empty list, the current
+    /// transports stay.
     ///
     /// The change applies to every handle on this logger, children included,
     /// and does nothing once the logger is closed.
@@ -1126,7 +1168,7 @@ mod tests {
     #[test]
     fn test_logger_creation_with_default_options() {
         let logger = Logger::new(None);
-        assert!(logger.core.routing().levels.is_some());
+        assert!(logger.is_level_enabled("info"));
     }
 
     #[test]

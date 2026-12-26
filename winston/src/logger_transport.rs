@@ -106,6 +106,9 @@ impl LoggerTransport {
         this
     }
 
+    /// The least severe level this transport takes, in place of the logger's. A
+    /// name the logger's level table lacks is reported on stderr, and the
+    /// transport then follows the logger.
     pub fn with_level(mut self, level: impl Into<String>) -> Self {
         self.level = Some(level.into());
         self
@@ -175,6 +178,11 @@ impl LoggerTransport {
 
     pub fn query_handle(&self) -> Option<&Arc<dyn DynQueryHandle>> {
         self.query_handle.as_ref()
+    }
+
+    /// Whether `other` is this transport or a clone of it, whatever their settings.
+    pub(crate) fn is_clone_of(&self, other: &LoggerTransport) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
     }
 
     /// Take the one-shot writer builder. Returns `None` if already consumed.

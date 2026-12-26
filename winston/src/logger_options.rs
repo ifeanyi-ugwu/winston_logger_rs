@@ -28,6 +28,11 @@ impl LoggerOptions {
 
     /// Sets the logging level for the logger.
     ///
+    /// A name the level table lacks is reported on stderr and counts as unset:
+    /// the logger then uses `info` if the table has it, and the table's least
+    /// severe level if not. The name is kept, so it applies again under a table
+    /// that has it.
+    ///
     /// # Arguments
     ///
     /// * `level` - A string slice that represents the logging level.
@@ -125,6 +130,10 @@ impl LoggerOptions {
     /// # Arguments
     ///
     /// * `levels` - A `HashMap` where the key is the level name and the value is its severity.
+    ///
+    /// With no level set, or one the table lacks, the logger uses `info` if the
+    /// table has it, and the table's least severe level if not. An empty table
+    /// admits nothing and is reported on stderr.
     pub fn levels(mut self, levels: HashMap<String, u8>) -> Self {
         self.levels = Some(LoggerLevels::new(levels));
         self
