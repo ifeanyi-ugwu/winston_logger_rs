@@ -19,3 +19,6 @@ parse_datetime = "0.6.0"
 record_filter.workspace = true
 serde_json = "1.0.127"
 sha2 = "0.10"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }

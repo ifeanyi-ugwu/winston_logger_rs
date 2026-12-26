@@ -20,13 +20,18 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 /// endpoint drains at the cost of one attempt per call and `Logger::close` is
 /// not held up for `limit` per entry.
 ///
-/// A success ends the outage, and the next failure gets a full window. A
-/// [permanent](crate::TransportError::permanent) error is returned at once and also ends
-/// it, because an endpoint that rejects an entry is reachable.
+/// The next failure gets a full window once the outage has ended. It ends when a
+/// call succeeds, or when no call is made for longer than `limit` after the last
+/// failure. A queue that drains against a dead endpoint leaves no such gap.
+///
+/// A [permanent](crate::TransportError::permanent) error is never retried and
+/// does not change the outage. A transport may raise one before any I/O, for an
+/// entry it cannot serialize, so it says nothing about the endpoint.
 ///
 /// Writes (`log` and `log_batch`) and flushes have separate outages, because
 /// each can return `Ok` without reaching the endpoint: a write into a buffer, a
-/// flush of an empty one. When both fail, each spends its own window.
+/// flush of an empty one. When both fail, each spends its own window, and
+/// `Logger::close` can wait for up to twice `limit`.
 ///
 /// `limit` bounds the waiting, not the attempts: a transport that can hang needs
 /// a timeout of its own.
@@ -51,20 +56,38 @@ pub struct Retry<T> {
     flush_outage: Outage,
 }
 
-/// When the current run of failures began, if there is one.
+/// The current run of transient failures, if there is one.
 #[derive(Default)]
-struct Outage(Option<Instant>);
+struct Outage(Option<Failures>);
+
+struct Failures {
+    first: Instant,
+    last: Instant,
+}
 
 impl Outage {
     fn end(&mut self) {
         self.0 = None;
     }
 
+    /// Ends the outage if nothing was attempted for longer than `limit`. Called
+    /// before the first attempt of a call, so the duration of an attempt does not
+    /// count as idle time.
+    fn expire(&mut self, limit: Duration) {
+        if self.0.as_ref().is_some_and(|f| now() - f.last > limit) {
+            self.end();
+        }
+    }
+
     /// What is left of the window after a failure, or `None` once it is spent.
     fn remaining(&mut self, limit: Duration) -> Option<Duration> {
-        let now = Instant::now();
-        let since = *self.0.get_or_insert(now);
-        let remaining = limit.saturating_sub(now - since);
+        let now = now();
+        let failures = self.0.get_or_insert(Failures {
+            first: now,
+            last: now,
+        });
+        failures.last = now;
+        let remaining = limit.saturating_sub(now - failures.first);
         (!remaining.is_zero()).then_some(remaining)
     }
 }
@@ -97,9 +120,21 @@ impl<T> Retry<T> {
     }
 }
 
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::virtual_now() {
+        return now;
+    }
+    Instant::now()
+}
+
 /// Completes after `duration` on any executor. A helper thread keeps the time,
 /// since the crate does not depend on an async runtime.
 async fn sleep(duration: Duration) {
+    #[cfg(test)]
+    if tests::advance(duration) {
+        return;
+    }
     let (wake, woken) = oneshot::channel::<()>();
     let timer = thread::Builder::new()
         .name("winston-retry-timer".into())
@@ -116,10 +151,12 @@ async fn sleep(duration: Duration) {
     }
 }
 
-/// Runs `$call` until it succeeds, fails for good or spends `$outage`'s window. A macro because a
-/// closure cannot return a future that borrows the `&mut` it is handed.
+/// Runs `$call` until it succeeds, fails for good or spends `$outage`'s window.
+/// A macro because a closure cannot return a future that borrows the `&mut` it is
+/// handed.
 macro_rules! retrying {
     ($self:ident, $outage:ident, $call:expr) => {{
+        $self.$outage.expire($self.limit);
         let mut delay = $self.initial_delay.min($self.max_delay);
         loop {
             match $call.await {
@@ -127,10 +164,7 @@ macro_rules! retrying {
                     $self.$outage.end();
                     break Ok(());
                 }
-                Err(err) if err.is_permanent() => {
-                    $self.$outage.end();
-                    break Err(err);
-                }
+                Err(err) if err.is_permanent() => break Err(err),
                 Err(err) => {
                     let Some(remaining) = $self.$outage.remaining($self.limit) else {
                         break Err(err);
@@ -194,9 +228,12 @@ mod tests {
     use crate::TransportError;
     use futures::executor::block_on;
     use logform::{FormattedEntry, LogInfo};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
     };
 
     /// Fails while `failures_left` is above zero. Every attempt is counted and
@@ -255,6 +292,12 @@ mod tests {
         }
     }
 
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
     fn entry(message: &str) -> FormattedEntry {
         FormattedEntry::new(LogInfo::new("info", message), None)
     }
@@ -263,10 +306,35 @@ mod tests {
         ["a", "b", "c"].map(entry).into()
     }
 
+    thread_local! {
+        static VIRTUAL_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// The virtual time of this thread, if the test runs on one.
+    pub(super) fn virtual_now() -> Option<Instant> {
+        VIRTUAL_NOW.get()
+    }
+
+    /// Moves virtual time forward. `false` on a thread that uses real time.
+    pub(super) fn advance(by: Duration) -> bool {
+        VIRTUAL_NOW.set(VIRTUAL_NOW.get().map(|now| now + by));
+        VIRTUAL_NOW.get().is_some()
+    }
+
+    /// Puts this thread on virtual time, where a pause takes none. Every test
+    /// has a thread of its own.
+    fn use_virtual_time() -> Instant {
+        let start = Instant::now();
+        VIRTUAL_NOW.set(Some(start));
+        start
+    }
+
+    const LIMIT: Duration = Duration::from_millis(50);
+
     /// Down for good, with its window already used up by one failed write.
     fn spent() -> Retry<Flaky<false>> {
-        let mut t = Retry::new(Flaky::failing(usize::MAX), Duration::from_millis(20))
-            .initial_delay(Duration::from_millis(5));
+        use_virtual_time();
+        let mut t = Retry::new(Flaky::failing(usize::MAX), LIMIT);
         block_on(t.log(entry("x"))).unwrap_err();
         assert!(t.inner.attempts >= 2, "the first failure was not retried");
         t.inner.attempts = 0;
@@ -305,8 +373,6 @@ mod tests {
     #[test]
     fn a_successful_write_restores_the_window() {
         let mut t = spent();
-        t.limit = Duration::from_secs(5);
-        *t.write_outage.0.as_mut().unwrap() -= t.limit;
         t.inner.failures_left = 0;
         block_on(t.log(entry("x"))).unwrap();
 
@@ -346,13 +412,14 @@ mod tests {
     }
 
     fn split(log_fails: bool, flush_fails: bool) -> Retry<Split> {
+        use_virtual_time();
         let inner = Split {
             log_fails,
             flush_fails,
             logs: 0,
             flushes: 0,
         };
-        Retry::new(inner, Duration::from_millis(100)).initial_delay(Duration::from_millis(20))
+        Retry::new(inner, LIMIT)
     }
 
     #[test]
@@ -382,28 +449,78 @@ mod tests {
         assert_eq!(t.inner.logs, 1);
     }
 
+    /// Fails with these errors in order, then succeeds.
+    struct Scripted(std::vec::IntoIter<TransportError>);
+
+    impl Transport for Scripted {
+        const MEDIUM: Medium = Medium::Remote;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            self.0.next().map_or(Ok(()), Err)
+        }
+    }
+
+    fn down() -> TransportError {
+        "down".into()
+    }
+
+    fn refused() -> TransportError {
+        TransportError::permanent(std::io::Error::other("refused"))
+    }
+
     #[test]
-    fn a_permanent_error_ends_the_outage() {
-        /// Gives the outcomes in order, then succeeds.
-        struct Scripted(std::vec::IntoIter<TransportError>);
-        impl Transport for Scripted {
+    fn refused_entries_do_not_reopen_the_window_of_a_dead_endpoint() {
+        struct RefusesEverySecond(usize);
+        impl Transport for RefusesEverySecond {
             const MEDIUM: Medium = Medium::Remote;
 
-            async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
-                self.0.next().map_or(Ok(()), Err)
+            async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+                self.0 += 1;
+                Err(if entry.info.message == "refused" {
+                    refused()
+                } else {
+                    down()
+                })
             }
         }
-        let limit = Duration::from_millis(50);
-        let rejected = TransportError::permanent(std::io::Error::other("rejected"));
-        let script = vec!["down".into(), rejected, "down".into()];
-        let mut t =
-            Retry::new(Scripted(script.into_iter()), limit).initial_delay(Duration::from_millis(1));
+        let start = use_virtual_time();
+        let mut t = Retry::new(RefusesEverySecond(0), LIMIT);
+        for message in ["x", "refused"].repeat(10) {
+            block_on(t.log(entry(message))).unwrap_err();
+        }
+        assert_eq!(now() - start, LIMIT, "the drain waited beyond one window");
+    }
 
+    /// One transient failure, then a permanent one that ends the call. The
+    /// outage it leaves behind has all but the first pause of its window left.
+    fn refused_during_an_outage() -> Retry<Scripted> {
+        use_virtual_time();
+        let script = vec![down(), refused(), down()];
+        let mut t =
+            Retry::new(Scripted(script.into_iter()), LIMIT).initial_delay(Duration::from_millis(1));
         let err = block_on(t.log(entry("x"))).unwrap_err();
         assert!(err.is_permanent());
-        thread::sleep(limit * 2);
+        t
+    }
 
+    #[test]
+    fn an_idle_gap_longer_than_the_limit_ends_the_outage() {
+        let mut t = refused_during_an_outage();
+        advance(LIMIT * 2);
         block_on(t.log(entry("x"))).expect("the later failure has a window of its own");
+    }
+
+    #[test]
+    fn a_permanent_error_leaves_a_spent_window_spent() {
+        use_virtual_time();
+        let mut script = vec![down(); 2];
+        script.extend([refused(), down()]);
+        // The first pause takes the whole window, so two failures spend it.
+        let mut t = Retry::new(Scripted(script.into_iter()), LIMIT).initial_delay(LIMIT);
+        for permanent in [false, true, false] {
+            let err = block_on(t.log(entry("x"))).unwrap_err();
+            assert_eq!(err.is_permanent(), permanent);
+        }
     }
 
     #[test]
@@ -466,15 +583,18 @@ mod tests {
                 }
             }
         }
-        let up = Arc::new(AtomicBool::new(false));
-        let mut t = Retry::new(UpWhen(Arc::clone(&up)), Duration::from_secs(1))
-            .initial_delay(Duration::from_millis(1));
+        async fn write_while_another_task_runs() -> TransportResult<()> {
+            let up = Arc::new(AtomicBool::new(false));
+            let mut t = Retry::new(UpWhen(Arc::clone(&up)), Duration::from_secs(1))
+                .initial_delay(Duration::from_millis(1));
+            let other = async { up.store(true, Ordering::SeqCst) };
+            futures::future::join(t.log(entry("x")), other).await.0
+        }
 
-        let (written, ()) = block_on(futures::future::join(t.log(entry("x")), async {
-            up.store(true, Ordering::SeqCst)
-        }));
-
-        written.unwrap();
+        block_on(write_while_another_task_runs()).unwrap();
+        current_thread_runtime()
+            .block_on(write_while_another_task_runs())
+            .unwrap();
     }
 
     #[test]
@@ -496,5 +616,206 @@ mod tests {
             .initial_delay(Duration::from_secs(3600))
             .max_delay(Duration::from_millis(1));
         block_on(t.log(entry("x"))).unwrap();
+    }
+
+    /// Random calls on a transport with random outcomes, checked against the
+    /// rule stated over the recorded attempts instead of over running state.
+    mod model {
+        use super::*;
+
+        const LIMIT: Duration = Duration::from_millis(40);
+        const FIRST_DELAY: Duration = Duration::from_millis(3);
+        const MAX_DELAY: Duration = Duration::from_millis(10);
+
+        struct Rng(u64);
+
+        impl Rng {
+            /// SplitMix64.
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (z ^ (z >> 31)) % n
+            }
+
+            fn millis_below(&mut self, n: u64) -> Duration {
+                Duration::from_millis(self.below(n))
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Outcome {
+            Delivered,
+            Transient,
+            Permanent,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Attempt {
+            flush: bool,
+            /// Equal for the attempts `Retry` made for one call.
+            call: usize,
+            started: Instant,
+            ended: Instant,
+            outcome: Outcome,
+        }
+
+        struct Random<const BATCHED: bool> {
+            rng: Rng,
+            flushes: usize,
+            trace: Vec<Attempt>,
+        }
+
+        impl<const BATCHED: bool> Random<BATCHED> {
+            fn attempt(&mut self, flush: bool, call: usize) -> TransportResult<()> {
+                let started = now();
+                // Mostly quick, at times longer than the window.
+                let spread = if self.rng.below(10) == 0 { 60 } else { 3 };
+                advance(self.rng.millis_below(spread));
+                let (outcome, result) = match self.rng.below(10) {
+                    0..=1 => (Outcome::Delivered, Ok(())),
+                    2..=3 => (Outcome::Permanent, Err(refused())),
+                    _ => (Outcome::Transient, Err(down())),
+                };
+                self.trace.push(Attempt {
+                    flush,
+                    call,
+                    started,
+                    ended: now(),
+                    outcome,
+                });
+                result
+            }
+        }
+
+        macro_rules! transport {
+            ($batched:literal) => {
+                impl Transport for Random<$batched> {
+                    const MEDIUM: Medium = Medium::Remote;
+                    const BATCHED: bool = $batched;
+
+                    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+                        self.attempt(false, entry.info.message.parse().unwrap())
+                    }
+
+                    async fn log_batch(
+                        &mut self,
+                        entries: Vec<FormattedEntry>,
+                    ) -> TransportResult<()> {
+                        self.attempt(false, entries[0].info.message.parse().unwrap())
+                    }
+
+                    async fn flush(&mut self) -> TransportResult<()> {
+                        self.attempt(true, self.flushes)
+                    }
+                }
+            };
+        }
+        transport!(true);
+        transport!(false);
+
+        async fn run<const BATCHED: bool>(seed: u64) -> Vec<Attempt>
+        where
+            Random<BATCHED>: Transport,
+        {
+            use_virtual_time();
+            let mut rng = Rng(seed);
+            let transport = Random::<BATCHED> {
+                rng: Rng(!seed),
+                flushes: 0,
+                trace: Vec::new(),
+            };
+            let mut t = Retry::new(transport, LIMIT)
+                .initial_delay(FIRST_DELAY)
+                .max_delay(MAX_DELAY);
+            let mut entries = (0..).map(|id: usize| entry(&id.to_string()));
+            for _ in 0..30 {
+                let result = match rng.below(3) {
+                    0 => t.log(entries.next().unwrap()).await,
+                    1 => {
+                        let len = 1 + rng.below(4) as usize;
+                        t.log_batch(entries.by_ref().take(len).collect()).await
+                    }
+                    _ => {
+                        t.inner.flushes += 1;
+                        t.flush().await
+                    }
+                };
+                let last = t.inner.trace.last().unwrap().outcome;
+                assert_eq!(result.is_ok(), last == Outcome::Delivered);
+                if rng.below(3) == 0 {
+                    advance(rng.millis_below(100));
+                }
+            }
+            t.inner.trace
+        }
+
+        /// When the outage that `failed` belongs to began. `earlier` holds the
+        /// attempts of the same kind before it, oldest first.
+        fn outage_start(earlier: &[Attempt], failed: Attempt) -> Instant {
+            let first_of_call = |a: Attempt| {
+                let same_call = earlier.iter().find(|e| e.call == a.call);
+                same_call.copied().unwrap_or(a).started
+            };
+            let mut start = failed;
+            for &previous in earlier.iter().rev() {
+                match previous.outcome {
+                    Outcome::Permanent => continue,
+                    Outcome::Delivered => break,
+                    Outcome::Transient => {
+                        let idle = first_of_call(start).saturating_duration_since(previous.ended);
+                        if idle > LIMIT {
+                            break;
+                        }
+                        start = previous;
+                    }
+                }
+            }
+            start.ended
+        }
+
+        /// The pause the rule asks for after the last of `attempts`, or `None`
+        /// if its call ends there.
+        fn expected_pause(attempts: &[Attempt]) -> Option<Duration> {
+            let (&last, earlier) = attempts.split_last().unwrap();
+            if last.outcome != Outcome::Transient {
+                return None;
+            }
+            let spent = last.ended - outage_start(earlier, last);
+            let left = LIMIT.checked_sub(spent).filter(|left| !left.is_zero())?;
+            let repeats = earlier.iter().filter(|a| a.call == last.call).count();
+            Some(
+                (FIRST_DELAY * 2u32.pow(repeats as u32))
+                    .min(MAX_DELAY)
+                    .min(left),
+            )
+        }
+
+        fn check(seed: u64, trace: &[Attempt]) {
+            for flush in [false, true] {
+                let attempts: Vec<_> = trace.iter().copied().filter(|a| a.flush == flush).collect();
+                for i in 0..attempts.len() {
+                    let next = attempts.get(i + 1).filter(|n| n.call == attempts[i].call);
+                    assert_eq!(
+                        next.map(|n| n.started - attempts[i].ended),
+                        expected_pause(&attempts[..=i]),
+                        "seed {seed}, attempt {i}: {:#?}",
+                        &attempts[i.saturating_sub(6)..=i],
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn random_sequences_follow_the_rule_on_both_executors() {
+            let runtime = current_thread_runtime();
+            for seed in 0..500 {
+                check(seed, &block_on(run::<true>(seed)));
+                check(seed, &block_on(run::<false>(seed)));
+                check(seed, &runtime.block_on(run::<true>(seed)));
+                check(seed, &runtime.block_on(run::<false>(seed)));
+            }
+        }
     }
 }

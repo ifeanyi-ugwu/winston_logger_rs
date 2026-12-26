@@ -203,12 +203,14 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 - **Errors go to an `on_error` hook**, defaulting to rate-limited stderr, and never
   through the logger. A failing console counts its own failure and does not report it.
 - **`Retry` is an opt-in wrapper** with a time limit per outage. The window opens at the
-  first failure and every call shares it. Once it is spent, each call makes one attempt
-  until one succeeds, so a full queue behind a dead endpoint does not hold `close` for
-  the limit once per entry. Writes and flushes have separate windows, because a write into
-  a buffer or a flush of an empty one returns `Ok` while the endpoint is down. A permanent
-  error is not retried and ends the outage: an endpoint that rejects an entry is reachable,
-  so the next transient failure gets a full window. The wait does not block
+  first failure and every call shares it. Once it is spent, each call makes one attempt,
+  so a full queue behind a dead endpoint does not hold `close` for the limit once per
+  entry. The outage ends when a call succeeds, or when no call is made for longer than the
+  limit after the last failure, a gap that a draining queue never leaves. Writes and
+  flushes have separate windows, because a write into a buffer or a flush of an empty one
+  returns `Ok` while the endpoint is down, so `close` waits for at most two windows. A
+  permanent error is never retried and does not change the outage: a transport may raise it
+  before any I/O, so it says nothing about the endpoint. The wait does not block
   the executor and needs no particular runtime. The worker is held during the wait, so
   under `Block` a producer waits for the rest of the window. Nothing checks for that pairing.
 - **`init_guarded` returns a `#[must_use]` guard** that flushes and closes on drop. A
