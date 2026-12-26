@@ -106,6 +106,10 @@ and goes out first once there is room. A crash before that loses it, although `l
 succeeded. An ingest through `ingest_handle` returns an error instead and holds none of
 the batch, though part of it may be in the files.
 
+An ingest through `ingest_handle` waits for the disk before it returns `Ok`, so that the
+caller can delete its copy. On a filesystem that rejects a sync it returns an error, after
+the entries have been appended.
+
 **Failures.** If a new file cannot be created, entries keep going to the current one,
 which grows past `max_size` for as long as that lasts. The rotation is tried again once a
 second. Problems with rotation, compression and retention are reported on stderr. A file that

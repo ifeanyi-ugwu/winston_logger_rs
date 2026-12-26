@@ -51,6 +51,10 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// succeeds. A crash before then loses it. An ingest handle instead returns an
 /// error and keeps none of the batch, part of which may be in the files.
 ///
+/// An ingest handle also waits for the disk before it returns `Ok`, for each
+/// batch and again wherever a batch is split between files, and returns an error
+/// if that fails.
+///
 /// A new file is started when the rendered date changes, when the entry would
 /// take a file that is not empty to `max_size`, or when the file was deleted or
 /// renamed. Outside Unix, a deletion or rename is noticed only while nothing is
@@ -207,7 +211,11 @@ impl ActiveFile {
         delivery: Delivery,
     ) -> std::io::Result<bool> {
         match delivery {
-            Delivery::Confirm => self.writer.append_all(chunk.as_bytes())?,
+            // Synced per chunk: `rotate` only reports a failed sync.
+            Delivery::Confirm => {
+                self.writer.append_all(chunk.as_bytes())?;
+                self.writer.sync()?;
+            }
             Delivery::Accept if *delivered => self.writer.defer(chunk.as_bytes()),
             Delivery::Accept => {
                 self.writer.append(chunk.as_bytes())?;
@@ -764,6 +772,44 @@ mod tests {
             contents.contains("ingested-2"),
             "missing second: {contents:?}"
         );
+    }
+
+    #[test]
+    fn ingest_syncs_before_returning() {
+        use winston_transport::Ingestible as _;
+
+        let temp_dir = setup_temp_dir();
+        let transport = DailyRotateFile::builder()
+            .filename(temp_dir.path().join("sync.log"))
+            .build()
+            .expect("build transport");
+        let handle = transport.ingest_handle();
+
+        let before = winston_file::syncs_on_this_thread();
+        futures::executor::block_on(handle.ingest(vec![LogInfo::new("info", "one")])).unwrap();
+
+        assert_eq!(winston_file::syncs_on_this_thread() - before, 1);
+    }
+
+    /// A sync per chunk and one per rotation. A single sync at the end would
+    /// leave the earlier files to `rotate`, which does not fail the call.
+    #[test]
+    fn ingest_syncs_each_file_of_a_split_batch() {
+        use winston_transport::Ingestible as _;
+
+        let temp_dir = setup_temp_dir();
+        let transport = DailyRotateFile::builder()
+            .filename(temp_dir.path().join("split.log"))
+            .max_size(0)
+            .build()
+            .expect("build transport");
+        let handle = transport.ingest_handle();
+        let batch = ["one", "two", "three"].map(|m| LogInfo::new("info", m));
+
+        let before = winston_file::syncs_on_this_thread();
+        futures::executor::block_on(handle.ingest(batch.into())).unwrap();
+
+        assert_eq!(winston_file::syncs_on_this_thread() - before, 5);
     }
 
     /// Verifies that `rotation_handle().list_rotated_files()` returns every

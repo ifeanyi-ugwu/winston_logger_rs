@@ -23,6 +23,7 @@ Releases before this file are recorded in the git tags and history.
 - `max_files` does not count empty files, and empty files of past dates are deleted.
 - Old files are also pruned at startup, not only on rotation.
 - Each write goes to the operating system before `log` returns, and `flush` and `close` wait for the disk.
+- An ingest handle waits for the disk before it returns `Ok`.
 - The minimum supported Rust version is 1.88.
 
 ### Fixed

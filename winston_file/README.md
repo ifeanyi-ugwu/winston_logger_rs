@@ -69,6 +69,10 @@ and goes out first once there is room. A crash before that loses it, although `l
 succeeded. An ingest through `ingest_handle` returns an error instead and holds none of
 the batch, though part of it may be in the file.
 
+An ingest through `ingest_handle` waits for the disk before it returns `Ok`, so that the
+caller can delete its copy. On a filesystem that rejects a sync it returns an error, after
+the entries have been appended.
+
 **A line cut short.** A crash can leave the file without a final newline. Opening it again
 ends that line in place and changes nothing else. Queries skip lines that are not
 entries. A drain saves them beside the renamed file, in `<renamed file>.torn` (or
