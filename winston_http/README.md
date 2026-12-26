@@ -28,19 +28,20 @@ use winston_http::{tokio_spawner, HttpTransport};
 use winston_transport::Retry;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let logger = Logger::builder()
         .spawner(tokio_spawner())
         .transport(Retry::new(
             HttpTransport::builder()
                 .url("http://localhost:8080/logs")
-                .build(),
+                .build()?,
             Duration::from_secs(30),
         ))
         .build();
 
     log!(logger, info, "service started", port = 8080);
     logger.close_async().await;
+    Ok(())
 }
 ```
 
@@ -78,6 +79,10 @@ The transport is `Medium::Remote`: when its queue is full, the newest entry is
 dropped instead of stalling the application.
 
 ## Errors
+
+`build` returns a `BuildError` when the URL is missing or does not parse, or when the
+`reqwest` client cannot be built from the `configure_client` settings; the client's
+error is its `source()`.
 
 An `Err` from a write means the transport kept nothing from that call, so repeating
 it is safe. It does not mean the endpoint stored nothing: when a request times out or

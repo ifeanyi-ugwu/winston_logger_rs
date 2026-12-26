@@ -25,7 +25,7 @@
 //!
 //! ```ignore
 //! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-//! logger.add_transport(HttpTransport::builder().url("https://...").build());
+//! logger.add_transport(HttpTransport::builder().url("https://...").build()?);
 //! ```
 //!
 //! A current-thread runtime runs a request only while its thread is driving the
@@ -327,8 +327,48 @@ pub struct HttpTransport {
     sender: Sender,
 }
 
+/// Why [`HttpTransportBuilder::build`] refused to build a transport.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// No URL was set.
+    MissingUrl,
+    /// The URL does not parse. The reason never repeats the URL.
+    InvalidUrl(String),
+    /// The `reqwest` client could not be built, for example from a setting made in
+    /// [`configure_client`](HttpTransportBuilder::configure_client).
+    Client(reqwest::Error),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildError::MissingUrl => f.write_str("the HTTP transport needs a URL"),
+            BuildError::InvalidUrl(reason) => {
+                write!(f, "the HTTP transport URL is invalid: {reason}")
+            }
+            BuildError::Client(_) => f.write_str("the HTTP client could not be built"),
+        }
+    }
+}
+
+impl Error for BuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            BuildError::Client(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 impl HttpTransport {
-    pub fn new(options: HttpTransportOptions) -> Self {
+    pub fn new(options: HttpTransportOptions) -> Result<Self, BuildError> {
+        if options.url.is_empty() {
+            return Err(BuildError::MissingUrl);
+        }
+        if let Err(e) = reqwest::Url::parse(&options.url) {
+            return Err(BuildError::InvalidUrl(e.to_string()));
+        }
         let mut client = ClientBuilder::new();
         if let Some(configure) = &options.configure_client {
             client = configure(client);
@@ -339,16 +379,16 @@ impl HttpTransport {
             .redirect(redirect::Policy::none())
             .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
             .build()
-            .expect("Failed to build HTTP client");
+            .map_err(|e| BuildError::Client(e.without_url()))?;
 
-        Self {
+        Ok(Self {
             sender: Sender {
                 client,
                 url: options.url,
                 headers: options.headers,
                 runtime: Arc::new(Mutex::new(Handle::try_current().ok())),
             },
-        }
+        })
     }
 
     pub fn builder() -> HttpTransportBuilder {
@@ -439,12 +479,12 @@ impl HttpTransportBuilder {
     /// HttpTransport::builder()
     ///     .url("https://logs.internal/ingest")
     ///     .configure_client(|client| client.add_root_certificate(ca.clone()))
-    ///     .build();
+    ///     .build()?;
     /// ```
     ///
     /// Redirects stay off and the timeout is the transport's, whatever `configure`
-    /// sets for them. [`build`](HttpTransportBuilder::build) panics if the
-    /// configured client cannot be built.
+    /// sets for them. [`build`](HttpTransportBuilder::build) returns
+    /// [`BuildError::Client`] if the configured client cannot be built.
     pub fn configure_client(
         mut self,
         configure: impl Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static,
@@ -453,10 +493,8 @@ impl HttpTransportBuilder {
         self
     }
 
-    pub fn build(self) -> HttpTransport {
-        if self.options.url.is_empty() {
-            panic!("URL is required for HTTP transport");
-        }
+    /// Builds the transport, or says why it cannot be built.
+    pub fn build(self) -> Result<HttpTransport, BuildError> {
         HttpTransport::new(self.options)
     }
 }
@@ -471,7 +509,7 @@ pub type TokioSpawner =
 ///
 /// ```ignore
 /// let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-/// logger.add_transport(HttpTransport::builder().url("https://...").build());
+/// logger.add_transport(HttpTransport::builder().url("https://...").build()?);
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
@@ -612,7 +650,7 @@ mod tests {
     async fn test_single_log_http_send() {
         let (port, seen) = scripted_server(vec![]);
 
-        let transport = HttpTransport::builder().url(&url_of(port)).build();
+        let transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
@@ -638,7 +676,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_is_one_post_carrying_every_entry() {
         let (port, seen) = scripted_server(vec![]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         transport
             .log_batch(vec![entry("a"), entry("b"), entry("c")])
@@ -662,7 +700,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_batch_is_delivered_once_when_retried() {
         let (port, seen) = scripted_server(vec![(503, vec![])]);
-        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build());
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
 
         transport
             .log_batch(vec![entry("a"), entry("b"), entry("c")])
@@ -677,7 +715,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_log_leaves_nothing_for_the_next_call() {
         let (port, seen) = scripted_server(vec![(503, vec![])]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         assert!(transport.log(entry("lost")).await.is_err());
         transport.log(entry("next")).await.expect("log");
@@ -695,7 +733,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .headers(headers)
-            .build();
+            .build()
+            .unwrap();
         let log = timestamp()
             .transform(LogInfo::new("info", "Test with custom headers"))
             .unwrap();
@@ -716,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn ingest_handle_posts_batch() {
         let (port, seen) = scripted_server(vec![]);
-        let transport = HttpTransport::builder().url(&url_of(port)).build();
+        let transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
         let handle = transport.ingest_handle();
 
         let a = LogInfo::new("info", "ingest a");
@@ -738,7 +777,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .headers(headers)
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport
             .log(entry("a"))
@@ -757,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_error_is_permanent_and_retry_does_not_repeat_it() {
         let (port, seen) = scripted_server(vec![(400, vec![]), (200, vec![])]);
-        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build());
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
 
         let err = transport.log(entry("a")).await.expect_err("400");
 
@@ -769,7 +809,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_error_is_transient() {
         let (port, _) = scripted_server(vec![(503, vec![])]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("503");
 
@@ -783,7 +823,7 @@ mod tests {
             (429, vec![("Retry-After", "7".to_string())]),
             (408, vec![]),
         ]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         let limited = transport.log(entry("a")).await.expect_err("429");
         let timed_out = transport.log(entry("a")).await.expect_err("408");
@@ -802,7 +842,7 @@ mod tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         let url = format!("http://user:pw@127.0.0.1:{port}/ingest?token=SECRET");
-        let mut transport = HttpTransport::builder().url(&url).build();
+        let mut transport = HttpTransport::builder().url(&url).build().unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("refused");
 
@@ -837,7 +877,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .timeout(Duration::from_millis(150))
-            .build();
+            .build()
+            .unwrap();
 
         let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
             .await
@@ -857,7 +898,8 @@ mod tests {
                 defaults.insert("x-from-client", "yes".parse().unwrap());
                 client.default_headers(defaults)
             })
-            .build();
+            .build()
+            .unwrap();
 
         transport.log(entry("a")).await.expect("log");
 
@@ -871,7 +913,8 @@ mod tests {
             .url(&url_of(port))
             .timeout(Duration::from_millis(150))
             .configure_client(|client| client.timeout(Duration::from_secs(3600)))
-            .build();
+            .build()
+            .unwrap();
 
         let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
             .await
@@ -886,7 +929,8 @@ mod tests {
         let (port, seen) = scripted_server(vec![]);
         let mut transport = HttpTransport::builder()
             .url(&format!("{}/a#frag", url_of(port)))
-            .build();
+            .build()
+            .unwrap();
 
         transport.log(entry("a")).await.expect("log");
 
@@ -899,7 +943,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("302");
 
@@ -919,7 +964,8 @@ mod tests {
             .url(&url_of(port))
             .headers(headers)
             .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("307");
 
@@ -937,7 +983,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url("http://127.0.0.1:1/?token=SECRET")
             .headers(headers)
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport
             .log(entry("a"))
@@ -952,7 +999,8 @@ mod tests {
     async fn a_url_without_a_host_is_permanent_and_names_no_url() {
         let mut transport = HttpTransport::builder()
             .url("mailto:ops@example.com?token=SECRET")
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("no host");
 
@@ -964,7 +1012,8 @@ mod tests {
     async fn an_unsupported_scheme_is_permanent_and_names_no_url() {
         let mut transport = HttpTransport::builder()
             .url("ftp://127.0.0.1/?token=SECRET")
-            .build();
+            .build()
+            .unwrap();
 
         let err = transport.log(entry("a")).await.expect_err("scheme");
 
@@ -975,7 +1024,7 @@ mod tests {
     #[test]
     fn a_runtime_found_by_the_first_write_serves_later_writes_from_any_executor() {
         let (port, seen) = scripted_server(vec![]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         runtime
@@ -995,7 +1044,7 @@ mod tests {
             .build()
             .unwrap();
         let mut transport =
-            bare.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+            bare.block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
 
         let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("panicked");
 
@@ -1006,7 +1055,7 @@ mod tests {
     #[test]
     fn a_write_with_no_runtime_is_a_permanent_error() {
         let (port, _) = scripted_server(vec![]);
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("no runtime");
 
@@ -1018,8 +1067,8 @@ mod tests {
     fn a_transport_built_in_a_runtime_sends_from_another_executor() {
         let (port, seen) = scripted_server(vec![]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let mut transport =
-            runtime.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+        let mut transport = runtime
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
 
         futures::executor::block_on(transport.log(entry("a"))).expect("log");
 
@@ -1029,7 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn retry_recovers_a_failed_write_on_the_tokio_spawner() {
         let (port, seen) = scripted_server(vec![(503, vec![]), (503, vec![])]);
-        let transport = retrying(HttpTransport::builder().url(&url_of(port)).build());
+        let transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
@@ -1045,8 +1094,8 @@ mod tests {
     fn a_write_after_its_runtime_shut_down_uses_the_runtime_that_is_running() {
         let (port, seen) = scripted_server(vec![]);
         let built_in = tokio::runtime::Runtime::new().unwrap();
-        let mut transport =
-            built_in.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+        let mut transport = built_in
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
         drop(built_in);
         let running = tokio::runtime::Runtime::new().unwrap();
 
@@ -1061,8 +1110,8 @@ mod tests {
     fn a_write_after_its_runtime_shut_down_with_none_running_is_permanent() {
         let (port, _) = scripted_server(vec![]);
         let built_in = tokio::runtime::Runtime::new().unwrap();
-        let mut transport =
-            built_in.block_on(async { HttpTransport::builder().url(&url_of(port)).build() });
+        let mut transport = built_in
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
         drop(built_in);
 
         let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("gone");
@@ -1093,7 +1142,7 @@ mod tests {
                 });
             }
         });
-        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
         let dropped = tokio::time::timeout(Duration::from_millis(300), transport.log(entry("a")));
         assert!(dropped.await.is_err(), "the server never answers");
@@ -1118,7 +1167,8 @@ mod tests {
         let mut transport = HttpTransport::builder()
             .url(&url_of(port))
             .headers(headers)
-            .build();
+            .build()
+            .unwrap();
 
         transport.log(entry("a")).await.expect("log");
 
@@ -1130,5 +1180,44 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(types, ["application/vnd.api+json"]);
+    }
+
+    #[test]
+    fn a_missing_url_is_a_build_error() {
+        let err = HttpTransport::builder().build().err().expect("no url");
+
+        assert!(matches!(err, BuildError::MissingUrl), "{err:?}");
+    }
+
+    #[test]
+    fn an_invalid_url_is_a_build_error_that_does_not_repeat_it() {
+        let err = HttpTransport::builder()
+            .url("//user:SECRET@")
+            .build()
+            .err()
+            .expect("relative url");
+
+        assert!(matches!(err, BuildError::InvalidUrl(_)), "{err:?}");
+        assert!(!format!("{err} {err:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_built_is_a_build_error_with_its_cause() {
+        let err = HttpTransport::builder()
+            .url("http://127.0.0.1:1/?token=SECRET")
+            .configure_client(|client| client.use_preconfigured_tls(0u8))
+            .build()
+            .err()
+            .expect("unusable tls config");
+
+        assert!(matches!(err, BuildError::Client(_)), "{err:?}");
+        assert!(err.source().is_some());
+        let mut text = format!("{err} {err:?}");
+        let mut source = err.source();
+        while let Some(e) = source {
+            text.push_str(&format!(" {e} {e:?}"));
+            source = e.source();
+        }
+        assert!(!text.contains("SECRET"), "{text}");
     }
 }
