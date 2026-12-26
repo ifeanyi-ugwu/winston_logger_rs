@@ -82,7 +82,9 @@ its own typed operation:
   independent of `HashMap` iteration order, `serde_json`'s `Map` backing, and
   the order a formatter wrote the meta fields — so re-reading a persisted entry
   and hashing it again yields the same key, which is exactly what a crash-retry
-  re-ship needs.
+  re-ship needs. Flat formats omit meta named `level` or `message`, so an entry
+  carrying it gets a different key in memory than when read back from a flat
+  file.
 
 ### Source-deletion is gated on a receipt
 
