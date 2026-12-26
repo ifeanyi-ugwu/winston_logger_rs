@@ -1,5 +1,6 @@
 mod common;
 
+use chrono::Utc;
 use common::{entry, gzip, line, messages, names, Capture};
 use futures::executor::block_on;
 use tempfile::TempDir;
@@ -138,6 +139,71 @@ fn archives_with_a_legacy_suffix_are_shipped_oldest_first() {
     .unwrap();
 
     assert_eq!(*target.0.lock().unwrap(), ["0", "1", "2", "3"]);
+}
+
+/// Whether `name` is `<base>.<date>` or `<base>_<n>.<date>`, plain or `.gz`.
+fn is_current_form(name: &str, date: &str) -> bool {
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    let Some(before_date) = name.strip_suffix(&format!(".{date}")) else {
+        return false;
+    };
+    let number = before_date.strip_prefix("app.log");
+    number.is_some_and(|number| {
+        number.is_empty()
+            || number
+                .strip_prefix('_')
+                .is_some_and(|n| !n.starts_with('0') && n.parse::<u32>().is_ok())
+    })
+}
+
+#[test]
+fn no_file_is_written_under_a_name_of_an_earlier_release() {
+    for pattern in ["%Y-%m-%d", "%Y.%m.%d", "%Y.%m.%d_%H", "%Y.%m.%d_%H-%M-%S"] {
+        let temp = TempDir::new().unwrap();
+        let today = || Utc::now().format(pattern).to_string();
+        let mut dates = vec!["2000.01.31".to_owned(), today()];
+        // An archive whose name is taken: earlier releases added a second number.
+        let taken = ["app.log.2000.01.31", "app.log.2000.01.31.gz"];
+        if pattern == "%Y.%m.%d" {
+            std::fs::write(temp.path().join(taken[0]), line("log")).unwrap();
+            gzip(&temp.path().join(taken[1]), &line("archive"));
+        }
+
+        // Three runs, each with rotations by size and compression.
+        for _ in 0..3 {
+            let mut transport = DailyRotateFile::builder()
+                .filename(temp.path().join("app.log"))
+                .date_pattern(pattern)
+                .utc(true)
+                .max_size(1)
+                .zipped_archive(true)
+                .build()
+                .unwrap();
+            for i in 0..4 {
+                dates.push(today());
+                block_on(transport.log(entry(&i.to_string()))).unwrap();
+                dates.push(today());
+            }
+            if pattern.ends_with("%S") {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                dates.push(today());
+                block_on(transport.log(entry("next date"))).unwrap();
+                dates.push(today());
+            }
+        }
+
+        let written = names(temp.path());
+        assert!(written.len() >= 12, "{written:?}");
+        assert!(written.iter().any(|name| name.ends_with(".gz")));
+        for name in &written {
+            let current = dates.iter().any(|date| is_current_form(name, date));
+            assert!(current, "{pattern}: {name}");
+        }
+    }
+
+    for old in ["app.log.2026.01_1.31", "app.log.2026.01.31_1.gz"] {
+        assert!(!is_current_form(old, "2026.01.31"), "{old}");
+    }
 }
 
 #[test]
