@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod fields;
 mod reentry;
 
@@ -290,10 +292,12 @@ impl SpanEvents {
 /// [`muted_spawner`]. Without it, a transport whose queue is full can wait for
 /// itself.
 ///
-/// For new code, prefer [`DirectLayer`] — it composes logform and transports
-/// without the Logger's background thread.
+/// Use this when the application also logs through the same [`Logger`], or needs
+/// levels and formats per transport, reconfiguration at runtime, or entries for
+/// spans opening and closing. [`DirectLayer`] has none of those and needs no
+/// logger. Both run one worker per queued transport.
 ///
-/// Span lifecycle events (open/close) are opt-in via [`with_span_events`](WinstonLayer::with_span_events).
+/// Span entries are opt-in via [`with_span_events`](WinstonLayer::with_span_events).
 pub struct WinstonLayer {
     logger: Arc<Logger>,
     span_events: SpanEvents,

@@ -21,3 +21,4 @@ winston_transport.workspace = true
 
 [dev-dependencies]
 log = "0.4"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
