@@ -449,9 +449,8 @@ pub(crate) struct Routing {
     /// Most permissive severity any route admits; `None` when nothing can be
     /// pre-filtered. Derived from the fields above.
     min_severity: Option<u8>,
-    /// Entries logged before any transport was admitted. Drained into the
-    /// routes the moment the first transport arrives.
-    pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+    /// Entries logged while there is no transport.
+    pub(crate) hold: Arc<Hold>,
     pub(crate) event_senders: EventSenders,
 }
 
@@ -461,7 +460,7 @@ impl Routing {
         global_format: Option<Arc<FormatPipeline>>,
         global_level: Option<String>,
         levels: Option<LoggerLevels>,
-        buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+        hold: Arc<Hold>,
         event_senders: EventSenders,
     ) -> Self {
         let route_levels: Vec<Option<&str>> = routes.iter().map(|r| r.level.as_deref()).collect();
@@ -493,7 +492,7 @@ impl Routing {
             global_level,
             levels,
             min_severity,
-            buffer,
+            hold,
             event_senders,
         }
     }
@@ -519,7 +518,7 @@ impl Routing {
             self.global_format.clone(),
             self.global_level.clone(),
             self.levels.clone(),
-            Arc::clone(&self.buffer),
+            Arc::clone(&self.hold),
             Arc::clone(&self.event_senders),
         )
     }
@@ -560,55 +559,40 @@ impl Routing {
         }
     }
 
-    /// Drain entries that were logged before any transport was admitted.
-    /// Called from the admin path after the first route is admitted.
-    pub(crate) fn drain_buffer_to_routes(&self) {
-        let buffered: Vec<Arc<LogInfo>> = {
-            let mut buf = self.buffer.lock().unwrap();
-            buf.drain(..).collect()
-        };
-        for entry in &buffered {
-            self.dispatch_entry(Arc::clone(entry));
+    /// Dispatch entries that [`Hold::release`] returned.
+    pub(crate) fn drain(&self, held: Vec<Arc<LogInfo>>) {
+        for entry in held {
+            self.dispatch_entry(entry);
         }
     }
 
-    /// Empty-message gate, no-transport buffering, dispatch. The full
-    /// `Logger::log` happy-path runs through here.
-    pub(crate) fn process_entry(&self, entry: Arc<LogInfo>) {
+    /// Empty-message gate, holding with no transport, dispatch. `Err` returns
+    /// the entry when this routing has no transport and a newer one does.
+    pub(crate) fn process_entry(&self, entry: Arc<LogInfo>) -> Result<(), Arc<LogInfo>> {
         if entry.message.is_empty() && entry.meta.is_empty() {
-            return;
+            return Ok(());
         }
-
         if self.routes.is_empty() {
-            self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
-            eprintln!(
-                "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
-                entry.message
-            );
-            return;
+            return self.hold.push(entry);
         }
-
         self.dispatch_entry(entry);
+        Ok(())
     }
 
-    /// Async twin of [`process_entry`](Routing::process_entry). The
-    /// `Logger::log_async` happy path runs through here.
+    /// Async twin of [`process_entry`](Routing::process_entry).
     #[cfg(feature = "async-log")]
-    pub(crate) async fn process_entry_async(&self, entry: Arc<LogInfo>) {
+    pub(crate) async fn process_entry_async(
+        &self,
+        entry: Arc<LogInfo>,
+    ) -> Result<(), Arc<LogInfo>> {
         if entry.message.is_empty() && entry.meta.is_empty() {
-            return;
+            return Ok(());
         }
-
         if self.routes.is_empty() {
-            self.buffer.lock().unwrap().push_back(Arc::clone(&entry));
-            eprintln!(
-                "[winston] Attempt to write logs with no transports, which can increase memory usage: {}",
-                entry.message
-            );
-            return;
+            return self.hold.push(entry);
         }
-
         self.dispatch_entry_async(entry).await;
+        Ok(())
     }
 
     /// Flush every route: resolves when each worker has written earlier
@@ -764,5 +748,96 @@ fn forget_stats(handles: &[TransportHandle], stats_map: &TransportStatsMap) {
     let mut map = stats_map.write().unwrap();
     for handle in handles {
         map.remove(handle);
+    }
+}
+
+pub(crate) const HOLD_CAPACITY: usize = 1024;
+
+/// Entries logged while the logger has no transport. The earliest
+/// [`HOLD_CAPACITY`] are kept, so that startup entries survive.
+///
+/// The phase and the published routing change in a fixed order, so that an
+/// entry is either held before the hold is emptied or sees the routing that has
+/// transports: [`open`](Hold::open) comes before publishing a routing without
+/// routes, [`release`](Hold::release) after publishing one with routes.
+#[derive(Default)]
+pub(crate) struct Hold(Mutex<HoldState>);
+
+#[derive(Default)]
+struct HoldState {
+    entries: VecDeque<Arc<LogInfo>>,
+    /// Entries refused since the hold was last emptied.
+    dropped: u64,
+    phase: Phase,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Holding,
+    Routed,
+    Closed,
+}
+
+impl Hold {
+    /// `Err` returns the entry when a routing with transports is published.
+    fn push(&self, entry: Arc<LogInfo>) -> Result<(), Arc<LogInfo>> {
+        let first;
+        {
+            let mut state = self.0.lock().unwrap();
+            match state.phase {
+                Phase::Routed => return Err(entry),
+                Phase::Closed => return Ok(()),
+                Phase::Holding => {}
+            }
+            first = state.entries.is_empty();
+            if state.entries.len() < HOLD_CAPACITY {
+                state.entries.push_back(entry);
+            } else {
+                state.dropped += 1;
+            }
+        }
+        if first {
+            eprintln!(
+                "[winston] no transport: holding up to {HOLD_CAPACITY} entries for the next one"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(&self) {
+        self.0.lock().unwrap().phase = Phase::Holding;
+    }
+
+    /// The held entries, for the routing just published.
+    pub(crate) fn release(&self) -> Vec<Arc<LogInfo>> {
+        let (held, dropped) = self.leave(Phase::Routed);
+        if dropped > 0 {
+            eprintln!("[winston] dropped {dropped} entries logged with no transport");
+        }
+        held
+    }
+
+    /// Discard what is held, and everything pushed from here on.
+    pub(crate) fn close(&self) {
+        let (held, dropped) = self.leave(Phase::Closed);
+        let lost = held.len() as u64 + dropped;
+        if lost > 0 {
+            eprintln!("[winston] closed with no transport: {lost} entries lost");
+        }
+    }
+
+    fn leave(&self, phase: Phase) -> (Vec<Arc<LogInfo>>, u64) {
+        let mut state = self.0.lock().unwrap();
+        state.phase = phase;
+        (
+            state.entries.drain(..).collect(),
+            std::mem::take(&mut state.dropped),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().unwrap().entries.len()
     }
 }
