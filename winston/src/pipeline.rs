@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
+    io::Write as _,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -100,7 +101,9 @@ impl TransportStatsInner {
         let op = op.as_str();
         // First failure, then once per 1000, so a dead sink does not flood stderr.
         if before == 0 || before / 1000 != n / 1000 {
-            eprintln!("[winston] transport {op} failed (failed_total: {n}): {err}");
+            report(format_args!(
+                "[winston] transport {op} failed (failed_total: {n}): {err}"
+            ));
         }
     }
 
@@ -751,6 +754,12 @@ fn forget_stats(handles: &[TransportHandle], stats_map: &TransportStatsMap) {
     }
 }
 
+/// Write to stderr. `eprintln!` panics once stderr's reader is gone, which
+/// would abandon the entries being handled.
+fn report(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 pub(crate) const HOLD_CAPACITY: usize = 1024;
 
 /// Entries logged while the logger has no transport. The earliest
@@ -798,9 +807,9 @@ impl Hold {
             }
         }
         if first {
-            eprintln!(
+            report(format_args!(
                 "[winston] no transport: holding up to {HOLD_CAPACITY} entries for the next one"
-            );
+            ));
         }
         Ok(())
     }
@@ -813,7 +822,9 @@ impl Hold {
     pub(crate) fn release(&self) -> Vec<Arc<LogInfo>> {
         let (held, dropped) = self.leave(Phase::Routed);
         if dropped > 0 {
-            eprintln!("[winston] dropped {dropped} entries logged with no transport");
+            report(format_args!(
+                "[winston] dropped {dropped} entries logged with no transport"
+            ));
         }
         held
     }
@@ -823,7 +834,9 @@ impl Hold {
         let (held, dropped) = self.leave(Phase::Closed);
         let lost = held.len() as u64 + dropped;
         if lost > 0 {
-            eprintln!("[winston] closed with no transport: {lost} entries lost");
+            report(format_args!(
+                "[winston] closed with no transport: {lost} entries lost"
+            ));
         }
     }
 
