@@ -71,8 +71,8 @@ In your own setup, point the URL at your collector.
 |---|---|
 | `url` | Endpoint. Required. |
 | `headers` | Extra request headers, such as an API key. |
-| `timeout` | Per-request timeout. Defaults to 10 seconds and applies to a supplied client too. |
-| `client` | A `reqwest::Client` to send with, for a private CA, a proxy or a shared pool. It is `reqwest` 0.12's type, so add that version to your dependencies. |
+| `timeout` | Per-request timeout. Defaults to 10 seconds. Keep it well below the `Retry` limit; see [Timeouts and Retry](#timeouts-and-retry). |
+| `configure_client` | A closure that adjusts the `reqwest::ClientBuilder`, for a private CA or a proxy. It is `reqwest` 0.12's type, so add that version to your dependencies. The transport applies it first, then turns redirects off and sets the timeout, so the closure cannot change either. |
 
 The transport is `Medium::Remote`: when its queue is full, the newest entry is
 dropped instead of stalling the application.
@@ -82,7 +82,8 @@ dropped instead of stalling the application.
 An `Err` from a write means the transport kept nothing from that call, so repeating
 it is safe. It does not mean the endpoint stored nothing: when a request times out or
 its answer is lost, the endpoint may have accepted it, and a repeat delivers the
-entry twice. Each entry carries an `_id` derived from its level, message and
+entry twice. A request in flight when its runtime shuts down is sent again on the
+runtime that is running, which can deliver it twice without any `Retry`. Each entry carries an `_id` derived from its level, message and
 fields, so every repeat of one entry has the same `_id` and a receiver can
 deduplicate on it. Two entries with identical level, message and fields share an
 `_id` as well. The transport sends no other identifier.
@@ -97,13 +98,32 @@ if let Some(http) = err.downcast_ref::<winston_http::HttpError>() {
 
 - A 3xx, and a 4xx other than 408 and 429, is permanent and `Retry` does not repeat
   it. Everything else is transient.
-- Redirects are not followed. A followed redirect turns the POST into a GET and
-  drops the body, so a 3xx is an error, and so is an answer from a different URL
-  than the one requested. Point the URL at the final address.
+- Redirects are never followed, whatever `configure_client` sets. A followed
+  redirect turns the POST into a GET and drops the body, so a 3xx is an error.
+  Point the URL at the final address.
 - `retry_after` holds a `Retry-After` given in seconds. `Retry` does not read it.
-- A failed write because no tokio runtime is running is permanent.
+- A write fails permanently when no tokio runtime is running, when the runtime it
+  used has shut down and none other is running, and when the runtime lacks its
+  time and IO drivers. Build runtimes with `enable_all`, which `#[tokio::main]`
+  does.
 - Error text never contains the URL, so a token in the query string does not reach
   error reporting.
+
+## Timeouts and Retry
+
+`Retry` bounds the waiting between attempts, not the attempts. Once its window is
+spent, each queued batch still gets one attempt of up to `timeout`, so closing the
+Logger against an endpoint that hangs takes up to the number of queued batches times
+`timeout`. Set `timeout` well below the `Retry` limit, and expect a longer
+`close` when the queue is full.
+
+## Runtimes
+
+- A current-thread runtime runs a request only while its thread is driving the
+  runtime. A write awaited while that thread is blocked, as with the synchronous
+  `Logger::close` and `Logger::flush`, or idle, never progresses, and the request
+  timeout cannot fire. Use `close_async` there, or a multi-thread runtime.
+- The runtime needs its time and IO drivers (`enable_all`).
 
 ## License
 
