@@ -189,6 +189,11 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 /// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
 /// the callback block until it delivers.
 ///
+/// [`level`](DirectLayerBuilder::level) limits this layer without affecting
+/// the rest of the subscriber. The cost is that `tracing` cannot skip verbose
+/// callsites on its behalf. To skip them for the whole subscriber, add a
+/// [`LevelFilter`] as a layer of its own.
+///
 /// # Example
 ///
 /// ```rust,no_run
@@ -211,7 +216,7 @@ impl tracing::field::Visit for FieldVisitor<'_> {
 pub struct DirectLayer {
     sink: Arc<Formatted<Fanout<FormattedEntry>>>,
     has_sinks: bool,
-    min_level: Option<LevelFilter>,
+    max_level: LevelFilter,
 }
 
 impl DirectLayer {
@@ -220,7 +225,7 @@ impl DirectLayer {
             spawn_fn,
             format: None,
             sinks: Vec::new(),
-            min_level: None,
+            max_level: LevelFilter::TRACE,
         }
     }
 
@@ -236,7 +241,7 @@ pub struct DirectLayerBuilder {
     spawn_fn: SpawnFn,
     format: Option<Arc<FormatPipeline>>,
     sinks: Vec<Arc<dyn Sink<FormattedEntry>>>,
-    min_level: Option<LevelFilter>,
+    max_level: LevelFilter,
 }
 
 impl DirectLayerBuilder {
@@ -275,13 +280,16 @@ impl DirectLayerBuilder {
         self
     }
 
-    /// Set the minimum log level. Events below this level are filtered out
-    /// before any format or sink runs.
+    /// Drop events more verbose than `level`. Every event passes by default.
     ///
-    /// Accepts the same strings as Winston: `"error"`, `"warn"`, `"info"`,
-    /// `"debug"`, `"trace"`.
-    pub fn level(mut self, level: impl AsRef<str>) -> Self {
-        self.min_level = parse_level_filter(level.as_ref());
+    /// The level applies to this layer alone: neighbouring layers still see
+    /// every event, and spans of any level still contribute their fields to
+    /// the events inside them.
+    ///
+    /// Takes a [`Level`] or a [`LevelFilter`]. Parse a configured name with
+    /// `"warn".parse::<LevelFilter>()`, which rejects unknown names.
+    pub fn level(mut self, level: impl Into<LevelFilter>) -> Self {
+        self.max_level = level.into();
         self
     }
 
@@ -289,19 +297,8 @@ impl DirectLayerBuilder {
         DirectLayer {
             has_sinks: !self.sinks.is_empty(),
             sink: Arc::new(Formatted::new(self.format, Fanout::new(self.sinks))),
-            min_level: self.min_level,
+            max_level: self.max_level,
         }
-    }
-}
-
-fn parse_level_filter(s: &str) -> Option<LevelFilter> {
-    match s {
-        "error" => Some(LevelFilter::ERROR),
-        "warn" => Some(LevelFilter::WARN),
-        "info" => Some(LevelFilter::INFO),
-        "debug" => Some(LevelFilter::DEBUG),
-        "trace" => Some(LevelFilter::TRACE),
-        _ => None,
     }
 }
 
@@ -317,18 +314,8 @@ where
         record_span(id, values, &ctx);
     }
 
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.min_level
-            .map(|min| *metadata.level() <= min)
-            .unwrap_or(true)
-    }
-
-    fn max_level_hint(&self) -> Option<LevelFilter> {
-        self.min_level
-    }
-
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if !self.has_sinks {
+        if !self.has_sinks || *event.metadata().level() > self.max_level {
             return;
         }
         let info = build_log_info(event, &ctx);
@@ -384,6 +371,12 @@ impl SpanEvents {
 ///
 /// Span fields are collected and merged into every event that fires within the span,
 /// with child span fields overriding parent fields, and event fields overriding both.
+///
+/// The logger's level is read for each entry, so a change made with
+/// [`Logger::configure`] applies from the next event. It limits this layer
+/// alone: neighbouring layers still see every event, and spans of any level
+/// still contribute their fields. To skip verbose callsites for the whole
+/// subscriber, add a [`LevelFilter`] as a layer of its own.
 ///
 /// For new code, prefer [`DirectLayer`] — it composes logform and transports
 /// without the Logger's background thread.
@@ -493,25 +486,6 @@ where
         record_span(id, values, &ctx);
     }
 
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.logger.is_level_enabled(map_level(metadata.level()))
-    }
-
-    fn max_level_hint(&self) -> Option<LevelFilter> {
-        for (level, filter) in [
-            (Level::TRACE, LevelFilter::TRACE),
-            (Level::DEBUG, LevelFilter::DEBUG),
-            (Level::INFO, LevelFilter::INFO),
-            (Level::WARN, LevelFilter::WARN),
-            (Level::ERROR, LevelFilter::ERROR),
-        ] {
-            if self.logger.is_level_enabled(map_level(&level)) {
-                return Some(filter);
-            }
-        }
-        Some(LevelFilter::OFF)
-    }
-
     fn on_close(&self, id: tracing::span::Id, ctx: Context<'_, S>) {
         if !self.span_events.close {
             return;
@@ -544,7 +518,13 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        self.logger.log(build_log_info(event, &ctx));
+        // Building the entry copies every field in scope, so check first.
+        if self
+            .logger
+            .is_level_enabled(map_level(event.metadata().level()))
+        {
+            self.logger.log(build_log_info(event, &ctx));
+        }
     }
 }
 
@@ -715,7 +695,7 @@ mod tests {
         let _guard = tracing_subscriber::registry()
             .with(
                 DirectLayer::builder(default_spawner())
-                    .level("warn")
+                    .level(LevelFilter::WARN)
                     .transport(transport)
                     .build(),
             )

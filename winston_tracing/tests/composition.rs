@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::Capture;
+use common::{Capture, Recorder};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 use winston::{default_spawner, Logger};
 use winston_tracing::{prelude::*, DirectLayer, SpanEvents};
@@ -76,4 +76,47 @@ fn a_layer_filtered_out_of_a_span_does_not_hide_it_from_its_neighbour() {
 
     assert!(!strict.meta().contains_key("id"));
     assert_eq!(open.meta()["id"], 7);
+}
+
+#[test]
+fn direct_level_leaves_other_layers_and_span_context_alone() {
+    let (capture, neighbour) = (Capture::default(), Recorder::default());
+    let layer = DirectLayer::builder(default_spawner())
+        .level(tracing::Level::ERROR)
+        .transport(capture.clone())
+        .build();
+    let _guard = tracing_subscriber::registry()
+        .with(layer.clone())
+        .with(neighbour.clone())
+        .set_default();
+
+    let span = tracing::info_span!("request", id = 7);
+    let _entered = span.enter();
+    tracing::debug!("detail");
+    tracing::error!("failed");
+    layer.flush();
+
+    assert_eq!(neighbour.seen(), ["span request", "detail", "failed"]);
+    assert_eq!(capture.messages(), ["failed"]);
+    assert_eq!(capture.meta()["id"], 7);
+}
+
+#[test]
+fn logger_level_leaves_other_layers_and_span_context_alone() {
+    let (capture, neighbour) = (Capture::default(), Recorder::default());
+    let logger = logger(&capture, "error");
+    let _guard = tracing_subscriber::registry()
+        .with(Arc::clone(&logger).layer())
+        .with(neighbour.clone())
+        .set_default();
+
+    let span = tracing::info_span!("request", id = 7);
+    let _entered = span.enter();
+    tracing::debug!("detail");
+    tracing::error!("failed");
+    logger.flush().unwrap();
+
+    assert_eq!(neighbour.seen(), ["span request", "detail", "failed"]);
+    assert_eq!(capture.messages(), ["failed"]);
+    assert_eq!(capture.meta()["id"], 7);
 }
