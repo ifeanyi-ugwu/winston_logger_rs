@@ -159,6 +159,12 @@ enum Offer<'a> { Accepted, Filtered, Dropped, Closed, Pending(Box<dyn Pending + 
 trait Pending { fn block(self: Box<Self>); fn wait<'a>(self: Box<Self>) -> BoxFuture<'a, ()> where Self: 'a; }
 ```
 
+`flush` and `close` never park the calling thread. `Queued` puts its flush and close
+messages in the mailbox without waiting for room, so both finish when the worker shares the
+caller's thread, and a full queue does not delay its siblings' flush. The mailbox exceeds
+its capacity by at most one message per waiting caller, and a flush that a caller gave up on
+is removed by the next one.
+
 `Pending` lets one dispatch function serve `log` and `log_async`. It allocates only when a
 queue is saturated, and dispatch is two-phase: offer to every sink, then wait on the
 pending ones, so a slow `Block` sink does not delay the others.

@@ -72,6 +72,13 @@ the transport has flushed; `close()` does that and shuts the workers down. Call 
 of them before the process exits, or queued entries are lost. `winston::init_guarded`
 returns a guard that closes the global logger when it drops.
 
+**Async runtimes.** `flush` and `close` block the calling thread, and so do
+`remove_transport`, `configure` when it replaces transports, and dropping the last
+handle of an open logger. `flush_async` and `close_async` yield instead, also while a
+queue is full, so they finish on a current-thread runtime that runs the workers. Await
+`close_async` before the last handle drops. The default spawner gives each worker its
+own thread; `Logger::builder().spawner(..)` puts workers on a runtime.
+
 **Console is direct.** `stdout()` and `stderr()` write on the calling thread, so the
 line is out before `log` returns.
 

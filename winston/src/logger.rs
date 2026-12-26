@@ -532,8 +532,12 @@ impl Logger {
 
     /// Synchronous flush: block until every transport has written the entries
     /// accepted so far and flushed. Returns `Ok` immediately if the Logger is
-    /// already closed. Blocks the calling thread, so on an async runtime use
-    /// [`flush_async`](Logger::flush_async).
+    /// already closed.
+    ///
+    /// Blocks the calling thread until the workers finish, so on an async
+    /// runtime use [`flush_async`](Logger::flush_async). It never returns on a
+    /// thread that a worker needs, such as a current-thread runtime that runs
+    /// the workers. Do not call it from a transport.
     pub fn flush(&self) -> Result<(), String> {
         self.core.flush();
         Ok(())
@@ -541,6 +545,14 @@ impl Logger {
 
     /// Async twin of [`flush`](Logger::flush): yields the task while the
     /// transports drain.
+    ///
+    /// It does not park the calling thread, even when a transport's queue is
+    /// full, so it finishes on a current-thread runtime that also runs the
+    /// workers. It takes as long as the transports take: a transport whose
+    /// `log` or `flush` never returns holds it up. A sink added with
+    /// [`from_sink`](LoggerTransport::from_sink) does its flush on the calling
+    /// thread. Dropping the future stops the wait; entries already queued are
+    /// still written.
     pub async fn flush_async(&self) {
         self.core.flush_async().await;
     }
@@ -548,11 +560,18 @@ impl Logger {
     /// Sync teardown: flush, then close every transport. Each worker runs the
     /// transport's `close` (its final durable flush) before exiting. Entries
     /// logged afterwards are discarded.
+    ///
+    /// Blocks the calling thread, with the limits of [`flush`](Logger::flush).
     pub fn close(&self) {
         self.core.close();
     }
 
-    /// Async twin of [`close`](Logger::close).
+    /// Async twin of [`close`](Logger::close). Like
+    /// [`flush_async`](Logger::flush_async) it does not park the calling thread.
+    ///
+    /// Await it to the end before the last handle drops when the workers run on
+    /// the current thread: dropping the last handle of an open logger closes it
+    /// synchronously.
     pub async fn close_async(&self) {
         self.core.close_async().await;
     }
@@ -602,10 +621,15 @@ impl Logger {
         self.core.subscribe_backpressure()
     }
 
+    /// Close one transport and stop sending to it. Returns `false` if `handle`
+    /// is not registered. Blocks like [`close`](Logger::close).
     pub fn remove_transport(&self, handle: TransportHandle) -> bool {
         self.core.remove_transport(handle)
     }
 
+    /// Replace the options that `new_options` sets and keep the rest. `None`
+    /// removes every transport and keeps the format and levels. Closing the
+    /// replaced transports blocks like [`close`](Logger::close).
     pub fn configure(&self, new_options: Option<LoggerOptions>) {
         self.core.configure(new_options);
     }

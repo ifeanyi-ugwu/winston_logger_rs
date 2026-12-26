@@ -70,6 +70,11 @@ impl SlotMessage {
     pub(crate) fn is_droppable(&self) -> bool {
         matches!(self, SlotMessage::Entry(_))
     }
+
+    /// A flush whose caller stopped waiting for it.
+    fn is_abandoned(&self) -> bool {
+        matches!(self, SlotMessage::Flush(ack) if ack.is_canceled())
+    }
 }
 
 /// The worker: owns the transport and drains the mailbox in order, one entry
@@ -162,8 +167,9 @@ struct QueuedInner {
 /// task that owns the transport.
 ///
 /// A full mailbox applies the [`OverflowPolicy`]: `Block` returns
-/// [`Offer::Pending`], the drop policies discard an entry. Cloning shares the
-/// queue.
+/// [`Offer::Pending`], the drop policies discard an entry. `flush` and
+/// `close` never wait for room in the mailbox and never park the thread. Cloning
+/// shares the queue.
 #[derive(Clone)]
 pub struct Queued {
     inner: Arc<QueuedInner>,
@@ -282,13 +288,12 @@ impl Sink<FormattedEntry> for Queued {
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
-            // Blocking rather than `try_push`, so the barrier lands even when
-            // the mailbox is full. A closing queue takes it too, so this waits
-            // for the close.
+            // A closing queue takes the barrier too, so this waits for the
+            // close.
             if self
                 .inner
                 .mailbox_tx
-                .push_barrier_blocking(SlotMessage::Flush(tx))
+                .push_barrier(SlotMessage::Flush(tx), SlotMessage::is_abandoned)
                 .is_ok()
             {
                 let _ = rx.await;
@@ -299,7 +304,7 @@ impl Sink<FormattedEntry> for Queued {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.flush().await;
-            let _ = self.inner.mailbox_tx.push_last_blocking(SlotMessage::Close);
+            let _ = self.inner.mailbox_tx.push_last(SlotMessage::Close);
             let done = self.inner.worker_done.lock().take();
             if let Some(done) = done {
                 let _ = done.await;
