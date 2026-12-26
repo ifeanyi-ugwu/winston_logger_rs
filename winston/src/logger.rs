@@ -252,6 +252,23 @@ impl Core {
         .await
     }
 
+    fn refuse_query(&self) -> Vec<TransportQueryResult> {
+        let refused = TransportError::permanent(std::io::Error::other(
+            "query_blocking called while delivering an entry, where waiting can deadlock; \
+             await query instead",
+        ));
+        self.routing
+            .load()
+            .routes
+            .iter()
+            .filter(|route| route.query_handle.is_some())
+            .map(|route| TransportQueryResult {
+                handle: route.handle,
+                result: Err(refused.clone()),
+            })
+            .collect()
+    }
+
     async fn query_one(
         &self,
         handle: &dyn DynQueryHandle,
@@ -632,10 +649,16 @@ impl Logger {
         self.core.query(options).await
     }
 
-    /// Blocking [`query`](Logger::query) for synchronous callers. A transport
-    /// awaits [`query`](Logger::query) instead: on the built-in spawners this
-    /// panics when called from a worker.
+    /// Blocking [`query`](Logger::query) for synchronous callers.
+    ///
+    /// Called by a transport or a writer while it delivers an entry (see
+    /// [`is_delivering`](crate::is_delivering)), it asks nothing and returns a
+    /// [permanent](TransportError::is_permanent) error per queryable transport. A
+    /// transport awaits [`query`](Logger::query) instead.
     pub fn query_blocking(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
+        if is_delivering() {
+            return self.core.refuse_query();
+        }
         futures::executor::block_on(self.query(options))
     }
 
