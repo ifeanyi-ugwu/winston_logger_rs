@@ -10,6 +10,9 @@ authors = ["ifeanyi ugwu"]
 keywords = ["winston", "logger", "logging"]
 categories = ["development-tools::debugging"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 arc-swap = "1.7"
 chrono = "0.4.38"

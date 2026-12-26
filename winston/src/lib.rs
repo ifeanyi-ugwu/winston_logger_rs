@@ -1,3 +1,4 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! A logger that sends each entry to several independent transports. Each can have
 //! its own level, format and queue.
 //!
