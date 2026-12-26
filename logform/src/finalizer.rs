@@ -9,11 +9,19 @@ use std::sync::Arc;
 /// of `info`.
 #[derive(Debug, Clone)]
 pub struct FormattedEntry {
+    /// The entry after the transforms ran. A [`Finalizer`] only borrows it, so
+    /// rendering leaves it unchanged. Structured transports read this.
     pub info: LogInfo,
+    /// The terminal format's string, without a line ending: file and writer
+    /// transports add it. `None` when the pipeline has no terminal format or its
+    /// [`Finalizer`] returned `None`.
     pub rendered: Option<String>,
 }
 
 impl FormattedEntry {
+    /// Pairs the parts as given and renders nothing. Use it in a terminal format
+    /// that implements [`Format`] directly, or to build input for a transport test.
+    /// Pass `None` for an entry with no string form.
     pub fn new(info: LogInfo, rendered: Option<String>) -> Self {
         Self { info, rendered }
     }
@@ -46,6 +54,9 @@ impl fmt::Display for FormattedEntry {
 /// [`printf`](crate::printf), [`logstash`](crate::logstash),
 /// [`pretty_print`](crate::pretty_print), and [`cli`](crate::cli).
 pub trait Finalizer: Send + Sync {
+    /// The text of one entry, without a line ending, which the transport adds.
+    /// `None` means the entry has no string form; it is still delivered. Changes to
+    /// the entry itself belong in a transform.
     fn finalize(&self, info: &LogInfo) -> Option<String>;
 }
 
@@ -128,6 +139,9 @@ impl FormatPipeline {
 /// [`FinalizeExt::into_pipeline`]; Rust coherence forbids blanketing this over
 /// both output types.
 pub trait IntoFormatPipeline {
+    /// A [`FormatPipeline`] is returned unchanged. Any other value becomes the
+    /// terminal format of a pipeline with no transform stage, even a chain such as
+    /// `timestamp().chain(json())`; see [`FinalizeExt`] for what that costs.
     fn into_format_pipeline(self) -> FormatPipeline;
 }
 
