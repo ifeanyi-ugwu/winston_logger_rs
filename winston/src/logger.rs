@@ -20,10 +20,6 @@ use std::{
 };
 use winston_transport::{DynQueryHandle, LogQuery, Transport, TransportError};
 
-const FLUSH_WHILE_DELIVERING: &str = "flush called by a transport or a writer while it \
-     delivers an entry, where waiting can deadlock; await flush_async on the logger it \
-     forwards to";
-
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -44,6 +40,28 @@ pub struct TransportQueryResult {
     /// failure does not discard the others' results.
     pub result: Result<Vec<LogInfo>, TransportError>,
 }
+
+/// Why [`Logger::flush`] did not flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FlushError {
+    /// The call came from a thread that is delivering an entry (see
+    /// [`is_delivering`](crate::is_delivering)), where waiting can deadlock. Nothing was flushed.
+    Delivering,
+}
+
+impl std::fmt::Display for FlushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlushError::Delivering => f.write_str(
+                "flush called while delivering an entry, where waiting can deadlock; \
+                 await flush_async on the logger the transport forwards to",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FlushError {}
 
 pub struct TransportBuilder<'a> {
     logger: &'a Logger,
@@ -191,12 +209,12 @@ impl Core {
         self.routing.load_full().process_entry(Arc::new(entry));
     }
 
-    fn flush(&self) -> Result<(), String> {
+    fn flush(&self) -> Result<(), FlushError> {
         if self.is_closed() {
             return Ok(());
         }
         if is_delivering() {
-            return Err(FLUSH_WHILE_DELIVERING.to_string());
+            return Err(FlushError::Delivering);
         }
         self.routing.load_full().flush_all_sync();
         Ok(())
@@ -598,7 +616,7 @@ impl Logger {
     /// logger from the one that feeds it. A transport that forwards to another
     /// logger awaits [`flush_async`](Logger::flush_async) on that logger instead.
     /// Awaiting it on the logger that feeds the transport never finishes.
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), FlushError> {
         self.core.flush()
     }
 

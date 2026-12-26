@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use winston::{
-    default_spawner, single_threaded_spawner, Logger, LoggerTransport, SpawnFn, TransportHandle,
-    WriteSink,
+    default_spawner, single_threaded_spawner, FlushError, Logger, LoggerTransport, SpawnFn,
+    TransportHandle, WriteSink,
 };
 use winston_transport::{Medium, Transport, TransportResult};
 
@@ -200,8 +200,7 @@ fn flush_is_refused(spawner: SpawnFn) {
         setup.logger.close();
         let seen = setup.seen.map(|seen| seen.lock().unwrap().clone());
         assert_eq!(seen, [ENTRIES, ENTRIES]);
-        let error = result.expect("flush returned").unwrap_err();
-        assert!(error.contains("flush_async"), "{error}");
+        assert_eq!(result.expect("flush returned"), Err(FlushError::Delivering));
     });
 }
 

@@ -128,7 +128,8 @@ pub fn configure(new_options: Option<crate::LoggerOptions>) {
     global_logger().configure(new_options);
 }
 
-pub fn flush() -> Result<(), String> {
+/// See [`Logger::flush`](crate::Logger::flush).
+pub fn flush() -> Result<(), crate::FlushError> {
     global_logger().flush()
 }
 

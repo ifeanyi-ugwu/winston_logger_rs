@@ -26,7 +26,7 @@ pub use global::{
 // Re-exported so `create_async_level_macros!` can name-concat via `$crate::paste`
 // in downstream crates.
 pub use logform as format;
-pub use logger::{Logger, TransportHandle, TransportQueryResult};
+pub use logger::{FlushError, Logger, TransportHandle, TransportQueryResult};
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
 #[cfg(feature = "async-log")]
