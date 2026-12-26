@@ -60,8 +60,15 @@ fn is_permanent_status(status: u16) -> bool {
 pub struct HttpTransportOptions {
     pub url: String,
     pub headers: Option<HashMap<String, String>>,
-    /// Per-request timeout. Defaults to 10 seconds.
+    /// Per-request timeout. Defaults to 10 seconds. It is applied to each
+    /// request, so it also bounds a supplied [`client`](HttpTransportOptions::client).
     pub timeout: Option<Duration>,
+    /// A client to send with, for a private CA, a proxy or a connection pool
+    /// shared with other code. The type is `reqwest` 0.12's, so the caller needs
+    /// that version. A client that follows redirects is safe to use: the
+    /// transport reports an answer from a different URL as a permanent error.
+    /// Without one the transport builds its own, which does not follow redirects.
+    pub client: Option<Client>,
 }
 
 /// What a request needs, cheap to clone into a spawned task or an ingest handle.
@@ -70,6 +77,7 @@ struct Sender {
     client: Client,
     url: String,
     headers: Option<HashMap<String, String>>,
+    timeout: Option<Duration>,
 }
 
 impl Sender {
@@ -86,7 +94,11 @@ impl Sender {
         }
         .map_err(TransportError::permanent)?;
 
-        let mut request = self.client.post(&self.url).body(body);
+        let mut request = self
+            .client
+            .post(&self.url)
+            .body(body)
+            .timeout(self.timeout.unwrap_or(DEFAULT_TIMEOUT));
         if let Some(headers) = &self.headers {
             for (key, value) in headers {
                 request = request.header(key, value);
@@ -134,16 +146,19 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new(options: HttpTransportOptions) -> Self {
-        let client = Client::builder()
-            .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
-            .build()
-            .expect("Failed to build HTTP client");
+        let client = options.client.unwrap_or_else(|| {
+            Client::builder()
+                .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
+                .build()
+                .expect("Failed to build HTTP client")
+        });
 
         Self {
             sender: Sender {
                 client,
                 url: options.url,
                 headers: options.headers,
+                timeout: options.timeout,
             },
         }
     }
@@ -210,6 +225,7 @@ impl HttpTransportBuilder {
                 url: String::new(),
                 headers: None,
                 timeout: None,
+                client: None,
             },
         }
     }
@@ -226,6 +242,12 @@ impl HttpTransportBuilder {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.options.timeout = Some(timeout);
+        self
+    }
+
+    /// Send with `client` instead of a transport-built one.
+    pub fn client(mut self, client: Client) -> Self {
+        self.options.client = Some(client);
         self
     }
 
@@ -544,6 +566,46 @@ mod tests {
             limited.downcast_ref::<HttpError>().unwrap().retry_after,
             Some(Duration::from_secs(7))
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_answers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                keep.lock().unwrap().push(stream);
+            }
+        });
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .timeout(Duration::from_millis(150))
+            .build();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
+            .await
+            .expect("the transport bounded its own request")
+            .expect_err("timeout");
+
+        assert!(!err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_supplied_client_is_used() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut defaults = reqwest::header::HeaderMap::new();
+        defaults.insert("x-from-client", "yes".parse().unwrap());
+        let client = Client::builder().default_headers(defaults).build().unwrap();
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .client(client)
+            .build();
+
+        transport.log(entry("a")).await.expect("log");
+
+        assert_eq!(seen.lock().unwrap()[0].headers["x-from-client"], "yes");
     }
 
     #[tokio::test]
