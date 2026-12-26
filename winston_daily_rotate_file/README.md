@@ -63,8 +63,9 @@ fn main() {
 
 `build` returns an error if the file cannot be created or the date pattern is not
 usable. Files are ordered by the date in their name, so what the pattern renders must be
-readable back as a date: include the year, use `%p` with a 12-hour `%I`, and use `%Z`
-only with `utc(true)`. It cannot contain a path separator.
+readable back as a date: include the year and every unit from there down to the smallest
+one, use `%p` with a 12-hour `%I`, and use `%Z` only with `utc(true)`. It cannot contain a
+path separator.
 
 ## What to know before you adopt it
 

@@ -4,7 +4,9 @@ use std::io::{self, ErrorKind};
 use std::path::{is_separator, Path, PathBuf};
 
 use chrono::format::{parse, Parsed, StrftimeItems};
-use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday,
+};
 
 use crate::daily_rotate_file::DailyRotateFileOptions;
 
@@ -51,20 +53,40 @@ impl FileNames {
             date_pattern: options.date_pattern.clone(),
             utc: options.utc,
         };
-        let recognised = names
-            .try_date(&Utc::now())
-            .filter(|date| !date.contains(is_separator))
-            .and_then(|date| names.parse(&names.name(&date, 0)));
-        if recognised.is_none() {
+        if !names.pattern_orders_files() {
             return Err(invalid(format!(
                 "date pattern {:?} cannot be used: files are ordered by the date in their \
                  name, so what the pattern renders must be readable back as a date. It has to \
-                 include the year, use %p with a 12-hour %I and %Z only with UTC dates, and \
-                 contain no path separator",
+                 include the year and every unit from there down to its smallest one, use %p \
+                 with a 12-hour %I and %Z only with UTC dates, and contain no path separator",
                 options.date_pattern
             )));
         }
         Ok(names)
+    }
+
+    /// Whether every date the pattern renders reads back, in the order of time.
+    ///
+    /// The dates tried are fixed, so that a pattern which works only in the
+    /// morning or on the first of a month is refused at any time.
+    fn pattern_orders_files(&self) -> bool {
+        // Local dates are tried away from UTC, whose name is the only one that
+        // reads back. The machine may be in UTC now and in another zone later.
+        let Some(offset) = FixedOffset::east_opt(3600) else {
+            return false;
+        };
+        let mut latest = NaiveDateTime::MIN;
+        samples().all(|sample| {
+            let date = self
+                .render(&sample, &offset)
+                .filter(|text| !text.contains(is_separator))
+                .and_then(|text| self.parse(&self.name(&text, 0)))
+                .filter(|name| !name.compressed)
+                .map(|name| name.date);
+            let in_order = date.is_some_and(|date| date >= latest);
+            latest = date.unwrap_or(latest);
+            in_order
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -73,15 +95,12 @@ impl FileNames {
 
     /// `now` rendered with the date pattern, which `new` has checked.
     pub fn date(&self, now: &DateTime<Utc>) -> String {
-        self.try_date(now).unwrap_or_default()
-    }
-
-    fn try_date(&self, now: &DateTime<Utc>) -> Option<String> {
-        if self.utc {
+        let date = if self.utc {
             format(now, &self.date_pattern)
         } else {
             format(&now.with_timezone(&Local), &self.date_pattern)
-        }
+        };
+        date.unwrap_or_default()
     }
 
     pub fn name(&self, date: &str, index: u64) -> String {
@@ -136,16 +155,19 @@ impl FileNames {
         parse(&mut parsed, text, StrftimeItems::new(&self.date_pattern)).ok()?;
         let offset = FixedOffset::east_opt(parsed.offset().unwrap_or(0))?;
         candidates(&parsed, &offset).into_iter().find(|candidate| {
-            let rendered = if self.utc {
-                format(&candidate.and_utc(), &self.date_pattern)
-            } else {
-                offset
-                    .from_local_datetime(candidate)
-                    .single()
-                    .and_then(|date| format(&date, &self.date_pattern))
-            };
+            let rendered = self.render(candidate, &offset);
             rendered.as_deref() == Some(text)
         })
+    }
+
+    /// `offset` is that of a local date, and unused for UTC ones.
+    fn render(&self, date: &NaiveDateTime, offset: &FixedOffset) -> Option<String> {
+        if self.utc {
+            format(&date.and_utc(), &self.date_pattern)
+        } else {
+            let date = offset.from_local_datetime(date).single()?;
+            format(&date, &self.date_pattern)
+        }
     }
 
     /// Every generated file in the directory, in no particular order.
@@ -163,6 +185,24 @@ impl FileNames {
         }
         Ok(found)
     }
+}
+
+/// Dates that cover every month, half of the day and digit count, in order.
+fn samples() -> impl Iterator<Item = NaiveDateTime> {
+    const DAYS: [u32; 5] = [1, 2, 11, 13, 28];
+    const TIMES: [(u32, u32, u32); 4] = [(0, 0, 0), (3, 4, 5), (12, 34, 56), (23, 59, 58)];
+    let months = [2023, 2024]
+        .into_iter()
+        .flat_map(|year| (1..=12).map(move |month| (year, month)));
+    let days = months.flat_map(|(year, month)| {
+        DAYS.into_iter()
+            .filter_map(move |day| NaiveDate::from_ymd_opt(year, month, day))
+    });
+    days.flat_map(|day| {
+        TIMES
+            .into_iter()
+            .filter_map(move |(h, m, s)| day.and_hms_milli_opt(h, m, s, 123))
+    })
 }
 
 fn parse_index(text: &str) -> Option<u64> {
@@ -226,4 +266,75 @@ where
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn try_names(base: &str, pattern: &str, utc: bool) -> io::Result<FileNames> {
+        FileNames::new(&DailyRotateFileOptions {
+            filename: Path::new("/logs").join(base),
+            date_pattern: pattern.to_owned(),
+            max_files: None,
+            max_size: None,
+            dirname: None,
+            zipped_archive: false,
+            utc,
+        })
+    }
+
+    const PATTERNS: [&str; 7] = [
+        "%Y-%m-%d",
+        "%Y%m%d",
+        "%Y.%m.%d",
+        "%Y.%m.%d_%H",
+        "%Y-%m-%d_%H",
+        "%Y.%m",
+        "%Y_%m_%d",
+    ];
+
+    #[test]
+    fn a_date_pattern_is_judged_the_same_at_any_time() {
+        for utc in [true, false] {
+            for pattern in [
+                "%Y-%m-%d_%p",
+                "%Y-%m-%d_%I",
+                "%Y-%m-%d_%M",
+                "%Y-%m-%d_%S",
+                "%Y-%d",
+                "%-d%m%Y",
+                "%Y%-m%-d",
+                "%m-%d",
+                "%H",
+                "%A",
+                "%Q",
+                "%Y/%m/%d",
+                "%Y-%m-%d.gz",
+                "",
+            ] {
+                assert!(try_names("app.log", pattern, utc).is_err(), "{pattern:?}");
+            }
+            for pattern in PATTERNS.into_iter().chain([
+                "%Y",
+                "%y%m%d",
+                "%Y-W%U",
+                "%G-W%V",
+                "%Y-%j",
+                "%d-%m-%Y",
+                "%-d-%-m-%Y",
+                "%d%b%Y",
+                "%a %Y-%m-%d",
+                "%Y-%m-%d_%I%p",
+                "%Y-%m-%d_%H-%M-%S",
+                "%Y-%m-%dT%H:%M:%S%.3f",
+                "%Y-%m-%d%z",
+                "%s",
+            ]) {
+                assert!(try_names("app.log", pattern, utc).is_ok(), "{pattern:?}");
+            }
+            // The name of the zone cannot be read back, and only UTC is known.
+            assert_eq!(try_names("app.log", "%Y-%m-%d %Z", utc).is_ok(), utc);
+        }
+    }
 }
