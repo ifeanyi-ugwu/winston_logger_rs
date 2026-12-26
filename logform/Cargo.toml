@@ -2,6 +2,7 @@
 name = "logform"
 version = "0.8.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "logform for rust"
 license = "MIT"
 documentation = "https://docs.rs/logform"
