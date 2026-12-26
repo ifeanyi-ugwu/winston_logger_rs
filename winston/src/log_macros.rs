@@ -20,6 +20,8 @@ macro_rules! __name {
 /// a metadata expression, a message that is a bare variable is read as the level
 /// of an explicit logger, so write `log!(@global, info, msg, fields)`.
 ///
+/// A trailing comma is accepted.
+///
 /// A raw identifier drops its `r#` in the level and in a key, so `r#type = 1`
 /// sets the key `type`.
 ///
@@ -28,7 +30,7 @@ macro_rules! __name {
 #[macro_export]
 macro_rules! log {
     // `@` starts no expression, so this arm cannot capture an explicit logger.
-    (@global, $level:ident, $message:expr, $meta:expr) => {{
+    (@global, $level:ident, $message:expr, $meta:expr $(,)?) => {{
         if $crate::is_level_enabled($crate::__name!($level)) {
             let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
@@ -55,7 +57,7 @@ macro_rules! log {
     }};
 
     // Third case: With logger and metadata as an expression (e.g., meta!(key1 = value1, key2 = value2))
-    ($logger:expr, $level:ident, $message:expr, $meta:expr) => {{
+    ($logger:expr, $level:ident, $message:expr, $meta:expr $(,)?) => {{
         if $logger.is_level_enabled($crate::__name!($level)) {
             let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
@@ -64,7 +66,7 @@ macro_rules! log {
     }};
 
     // Fourth case: No logger and with metadata as an expression (e.g., meta!(key1 = value1, key2 = value2))
-    ($level:ident, $message:expr, $meta:expr) => {{
+    ($level:ident, $message:expr, $meta:expr $(,)?) => {{
         if $crate::is_level_enabled($crate::__name!($level)) {
             let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
             let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
@@ -106,7 +108,7 @@ macro_rules! log {
 #[macro_export]
 macro_rules! log_async {
     // `@` starts no expression, so this arm cannot capture an explicit logger.
-    (@global, $level:ident, $message:expr, $meta:expr) => {{
+    (@global, $level:ident, $message:expr, $meta:expr $(,)?) => {{
         async {
             if $crate::is_level_enabled($crate::__name!($level)) {
                 let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
@@ -139,7 +141,7 @@ macro_rules! log_async {
     }};
 
     // Explicit logger, metadata as an expression (e.g. `meta!(...)`).
-    ($logger:expr, $level:ident, $message:expr, $meta:expr) => {{
+    ($logger:expr, $level:ident, $message:expr, $meta:expr $(,)?) => {{
         async {
             if $logger.is_level_enabled($crate::__name!($level)) {
                 let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
@@ -150,7 +152,7 @@ macro_rules! log_async {
     }};
 
     // Global logger, metadata as an expression.
-    ($level:ident, $message:expr, $meta:expr) => {{
+    ($level:ident, $message:expr, $meta:expr $(,)?) => {{
         async {
             if $crate::is_level_enabled($crate::__name!($level)) {
                 let entry = $crate::format::LogInfo::new($crate::__name!($level), $message);
