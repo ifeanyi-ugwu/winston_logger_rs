@@ -511,7 +511,7 @@ impl Routing {
     /// Cheap check for the caller's hot path: can any route admit `level`?
     /// A level no route admits is discarded before an entry is built.
     pub(crate) fn is_level_enabled(&self, level: &str) -> bool {
-        admits(self.min_severity, self.levels.get_severity(level))
+        admits(self.min_severity, self.levels.severity_of_entry(level))
     }
 
     /// Report an empty table, or a logger level the table lacks. An unset level
@@ -566,7 +566,7 @@ impl Routing {
     /// filter) is evaluated a single time and every route observes the same
     /// result. `None` when a global transform drops the entry.
     fn stage(&self, entry: Arc<LogInfo>) -> Option<Staged> {
-        let severity = self.levels.get_severity(&entry.level);
+        let severity = self.levels.severity_of_entry(&entry.level);
         let enriched = match &self.global_format {
             Some(gf) => Arc::new(gf.transform(Arc::unwrap_or_clone(entry))?),
             None => entry,
@@ -764,7 +764,7 @@ fn forget_stats(handles: &[TransportHandle], stats_map: &TransportStatsMap) {
 
 /// Write to stderr. `eprintln!` panics once stderr's reader is gone, which
 /// would abandon the entries being handled.
-fn report(message: std::fmt::Arguments<'_>) {
+pub(crate) fn report(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 

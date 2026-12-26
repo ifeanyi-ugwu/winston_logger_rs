@@ -43,6 +43,22 @@ fn admitted<'a>(
     delivered
 }
 
+fn custom_logger() -> Logger {
+    Logger::builder()
+        .levels(custom())
+        .transport(MockTransport::new())
+        .build()
+}
+
+/// The stderr lines that report `name` as missing from the table.
+fn reports_of(stderr: &str, name: &str) -> usize {
+    stderr
+        .matches(&format!(
+            "level {name:?} is not in the level table; entries"
+        ))
+        .count()
+}
+
 const CUSTOM: &[&str] = &["critical", "normal", "info"];
 const STANDARD: &[&str] = &["error", "warn", "info", "debug"];
 
@@ -217,4 +233,92 @@ fn an_empty_table_is_reported_without_a_level() {
         "{stderr}"
     );
     assert!(!stderr.contains("transport level"), "{stderr}");
+}
+
+#[test]
+fn an_unknown_entry_level_is_reported_once_however_it_is_logged() {
+    let case = "an_unknown_entry_level_is_reported_once_however_it_is_logged";
+    let stderr = stderr_of(case, || {
+        let logger = custom_logger();
+        for _ in 0..3 {
+            logger.log(LogInfo::new("info", "direct"));
+            winston::log!(logger, debug, "macro");
+            logger.log_lazy("trace", || unreachable!("the level is off"));
+        }
+        let child = logger.child(Default::default());
+        logger.add_transport(MockTransport::new());
+        child.log(LogInfo::new("info", "from a child"));
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| logger.log(LogInfo::new("warn", "racing")));
+            }
+        });
+    });
+    for name in ["info", "debug", "trace", "warn"] {
+        assert_eq!(reports_of(&stderr, name), 1, "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_new_table_reports_again_and_known_or_empty_ones_do_not() {
+    let case = "a_new_table_reports_again_and_known_or_empty_ones_do_not";
+    let stderr = stderr_of(case, || {
+        let logger = custom_logger();
+        logger.configure(LoggerOptions::new().level("critical"));
+        logger.log(LogInfo::new("normal", "known and filtered out"));
+        logger.log(LogInfo::new("info", "unknown"));
+        logger.configure(LoggerOptions::new().levels(custom()));
+        logger.log(LogInfo::new("info", "unknown to the new table"));
+        logger.configure(LoggerOptions::new().levels(HashMap::new()));
+        logger.log(LogInfo::new("warn", "nothing is logged"));
+    });
+    assert_eq!(reports_of(&stderr, "info"), 2, "{stderr}");
+    assert_eq!(reports_of(&stderr, "normal"), 0, "{stderr}");
+    assert_eq!(reports_of(&stderr, "warn"), 0, "{stderr}");
+}
+
+#[test]
+fn reported_names_are_bounded_and_escaped() {
+    let stderr = stderr_of("reported_names_are_bounded_and_escaped", || {
+        let logger = custom_logger();
+        logger.is_level_enabled("forged\n[winston] line");
+        logger.is_level_enabled(&"é".repeat(100));
+        for i in 0..40 {
+            logger.is_level_enabled(&format!("level-{i}"));
+        }
+    });
+    assert_eq!(
+        stderr.matches("entries at it are dropped").count(),
+        16,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("no others are reported").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(r"forged\n[winston] line"), "{stderr}");
+    assert!(!stderr.contains(&"é".repeat(33)), "{stderr}");
+}
+
+#[cfg(feature = "async-log")]
+#[test]
+fn log_async_reports_an_unknown_entry_level() {
+    let stderr = stderr_of("log_async_reports_an_unknown_entry_level", || {
+        let logger = custom_logger();
+        futures::executor::block_on(logger.log_async(LogInfo::new("info", "async")));
+    });
+    assert_eq!(reports_of(&stderr, "info"), 1, "{stderr}");
+}
+
+#[cfg(feature = "log-backend")]
+#[test]
+fn the_log_backend_reports_an_unknown_entry_level() {
+    let stderr = stderr_of("the_log_backend_reports_an_unknown_entry_level", || {
+        winston::init(custom_logger());
+        winston::register_with_log().unwrap();
+        log::info!("from the log crate");
+        log::info!("again");
+    });
+    assert_eq!(reports_of(&stderr, "info"), 1, "{stderr}");
 }

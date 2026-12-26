@@ -614,6 +614,11 @@ impl Logger {
         entry
     }
 
+    /// Whether any transport takes an entry at `level`.
+    ///
+    /// A name the level table lacks is never enabled, and the first time one is
+    /// asked about or logged it is reported on stderr, for up to 16 names per
+    /// table.
     pub fn is_level_enabled(&self, level: &str) -> bool {
         self.core.routing.load().is_level_enabled(level)
     }

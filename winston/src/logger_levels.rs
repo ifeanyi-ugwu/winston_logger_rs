@@ -1,15 +1,21 @@
+use crate::pipeline::report;
 use std::collections::hash_map::Iter;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct LoggerLevels {
     levels: HashMap<String, u8>,
+    /// Shared by clones, so the names reported last as long as the table does.
+    unknown: Arc<UnknownLevels>,
 }
 
 impl LoggerLevels {
     pub fn new<K: Into<String>>(levels: impl IntoIterator<Item = (K, u8)>) -> Self {
         LoggerLevels {
             levels: levels.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            unknown: Arc::default(),
         }
     }
 
@@ -29,6 +35,17 @@ impl LoggerLevels {
                 .max_by_key(|(name, severity)| (**severity, name.as_str()))
                 .map(|(name, severity)| (name.as_str(), *severity))
         })
+    }
+
+    /// The severity of a level something is logged at, reporting a name the
+    /// table lacks.
+    pub(crate) fn severity_of_entry(&self, level: &str) -> Option<u8> {
+        let severity = self.get_severity(level);
+        // An empty table is reported when it is set.
+        if severity.is_none() && !self.levels.is_empty() {
+            self.unknown.report(level);
+        }
+        severity
     }
 
     /*/// Returns an iterator over (level_name, severity) pairs.
@@ -70,5 +87,51 @@ impl Default for LoggerLevels {
 impl From<LoggerLevels> for HashMap<String, u8> {
     fn from(logger_levels: LoggerLevels) -> Self {
         logger_levels.levels
+    }
+}
+
+/// Entry levels reported as missing from a table. Names come from callers and
+/// can be built at run time, so both their number and their length are bounded.
+#[derive(Debug, Default)]
+struct UnknownLevels {
+    /// Filled in order; a slot never changes once set, so reading takes no lock.
+    names: [OnceLock<Box<str>>; UnknownLevels::MAX],
+    overflowed: AtomicBool,
+}
+
+impl UnknownLevels {
+    const MAX: usize = 16;
+    const MAX_LEN: usize = 64;
+
+    #[cold]
+    fn report(&self, level: &str) {
+        let mut end = level.len().min(Self::MAX_LEN);
+        while !level.is_char_boundary(end) {
+            end -= 1;
+        }
+        let name = &level[..end];
+        for slot in &self.names {
+            let mut added = false;
+            let known = slot.get_or_init(|| {
+                added = true;
+                name.into()
+            });
+            if added {
+                report(format_args!(
+                    "[winston] level {name:?} is not in the level table; entries at it are dropped"
+                ));
+                return;
+            }
+            if **known == *name {
+                return;
+            }
+        }
+        if !self.overflowed.load(Ordering::Relaxed)
+            && !self.overflowed.swap(true, Ordering::Relaxed)
+        {
+            report(format_args!(
+                "[winston] more levels are not in the level table; no others are reported"
+            ));
+        }
     }
 }
