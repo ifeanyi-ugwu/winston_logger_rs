@@ -28,6 +28,7 @@ Releases before this file are recorded in the git tags and history.
 - Events emitted by a transport while it writes are no longer logged again, which could loop or deadlock.
 - Two of these layers in one registry no longer panic when a span is created.
 - An event field named `file`, `line` or `target` is no longer overwritten by the source location.
+- A span field named `target`, `module_path`, `file` or `line` is no longer reported as the source location of events and spans inside that span.
 - A span field named `message` no longer becomes the message of an event that has none, and one named `level` no longer replaces the level in flat output.
 - NaN and infinite values are stored as text instead of 0.
 - Events bridged from the `log` crate keep their own target and location.

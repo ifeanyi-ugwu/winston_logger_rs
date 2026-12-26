@@ -1,5 +1,29 @@
+/// Logs one entry at `level`, to the global logger or to a logger given first.
+///
+/// - `log!(info, message)`
+/// - `log!(info, message, key = value, ...)`
+/// - `log!(@global, info, message, metadata)`
+/// - `log!(logger, info, message)`
+/// - `log!(logger, info, message, key = value, ...)`
+/// - `log!(logger, info, message, metadata)`
+///
+/// `metadata` is an expression such as `meta!(...)`. With the global logger and
+/// a metadata expression, a message that is a bare variable is read as the level
+/// of an explicit logger, so write `log!(@global, info, msg, fields)`.
+///
+/// # Panics
+/// The global logger forms panic if the global logger is not initialized.
 #[macro_export]
 macro_rules! log {
+    // `@` starts no expression, so this arm cannot capture an explicit logger.
+    (@global, $level:ident, $message:expr, $meta:expr) => {{
+        if $crate::is_level_enabled(stringify!($level)) {
+            let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+            let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
+            $crate::log(entry);
+        }
+    }};
+
     // First case: No logger, simple logging
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         if $crate::is_level_enabled(stringify!($level)) {
@@ -53,6 +77,10 @@ macro_rules! log {
 /// }
 /// ```
 ///
+/// With the global logger and a metadata expression, a message that is a bare
+/// variable is read as the level of an explicit logger, so write
+/// `log_async!(@global, info, msg, fields)`.
+///
 /// The level-gate is lazy (nothing is built when the level is off). While a
 /// `Block` transport is full the future holds the entry, and dropping the future
 /// then loses it for that transport. Opt-in behind the `async-log` feature; see
@@ -65,6 +93,17 @@ macro_rules! log {
 #[cfg(feature = "async-log")]
 #[macro_export]
 macro_rules! log_async {
+    // `@` starts no expression, so this arm cannot capture an explicit logger.
+    (@global, $level:ident, $message:expr, $meta:expr) => {{
+        async {
+            if $crate::is_level_enabled(stringify!($level)) {
+                let entry = $crate::format::LogInfo::new(stringify!($level), $message);
+                let entry = $meta.into_iter().fold(entry, |acc, (key, value)| acc.with_meta(key, value));
+                $crate::log_async(entry).await;
+            }
+        }
+    }};
+
     // Global logger, key-value metadata.
     ($level:ident, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         async {
@@ -115,7 +154,7 @@ macro_rules! meta {
     ($($key:ident = $value:expr),+ $(,)?) => {{
         vec![
             $(
-                (stringify!($key), serde_json::to_value($value).unwrap())
+                (stringify!($key), $crate::serde_json::to_value($value).unwrap())
             ),+
         ]
     }}
@@ -126,13 +165,13 @@ macro_rules! create_log_methods {
     ($($level:ident),*) => {
         pub trait LoggerMethods {
             $(
-                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, serde_json::Value)>>);
+                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>);
             )*
         }
 
         impl LoggerMethods for $crate::Logger {
             $(
-                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, serde_json::Value)>>) {
+                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>) {
                     if self.is_level_enabled(stringify!($level)) {
                         let mut entry = $crate::format::LogInfo::new(stringify!($level), message);
                         if let Some(meta) = metadata {
@@ -176,7 +215,7 @@ macro_rules! create_async_log_methods {
                     async fn [<$level _async>](
                         &self,
                         message: &str,
-                        metadata: Option<Vec<(&'static str, serde_json::Value)>>,
+                        metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>,
                     );
                 )*
             }
@@ -186,7 +225,7 @@ macro_rules! create_async_log_methods {
                     async fn [<$level _async>](
                         &self,
                         message: &str,
-                        metadata: Option<Vec<(&'static str, serde_json::Value)>>,
+                        metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>,
                     ) {
                         if self.is_level_enabled(stringify!($level)) {
                             let mut entry =
@@ -263,15 +302,17 @@ macro_rules! create_level_macros {
 /// [`log_async!`]. Each generated macro expands to an `async {}` block —
 /// call it with `.await`. Opt-in behind the `async-log` feature.
 ///
-/// The global logger takes metadata only in the `@global` form.
+/// The global logger takes metadata directly when the message is a literal, and
+/// needs `@global` when the message is any other expression.
 ///
 /// ```no_run
 /// winston::create_async_level_macros!(error, warn, info, debug, trace);
 ///
-/// async fn run(logger: winston::Logger, region: &str) {
+/// async fn run(logger: winston::Logger, region: &str, status: String) {
 ///     info_async!(logger, "ready").await;
 ///     warn_async!("degraded").await; // global logger
-///     warn_async!(@global, "degraded", winston::meta!(region = region)).await;
+///     warn_async!("degraded", winston::meta!(region = region)).await;
+///     warn_async!(@global, status, winston::meta!(region = region)).await;
 /// }
 /// # fn main() {}
 /// ```
@@ -283,6 +324,11 @@ macro_rules! create_async_level_macros {
             $crate::paste::paste! {
                 #[macro_export]
                 macro_rules! [<$level _async>] {
+                    // Global logger, literal message and metadata. Precedes the
+                    // explicit logger arms, which match the same two tokens.
+                    ($message:literal, $meta:expr) => {
+                        $crate::log_async!($level, $message, $meta)
+                    };
                     // Explicit logger, no metadata.
                     ($logger:expr, $message:expr) => {
                         $crate::log_async!($logger, $level, $message)

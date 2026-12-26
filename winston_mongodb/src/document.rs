@@ -5,7 +5,8 @@
 //! document the driver cannot deserialize. `_id` is moved aside too: it belongs
 //! to the document, and an entry queried with `fields` naming it carries the one
 //! it was stored under, which the server rejects or which collides with a content
-//! id.
+//! id. A key moved aside takes the prefix again while the metadata already has
+//! the name, so the existing key keeps its value and the name filters refer to.
 //!
 //! BSON has no integer wider than `i64`. A larger one, such as a hash or a trace
 //! id, is stored as a `Decimal128`, which holds every `u64` exactly and which
@@ -122,6 +123,16 @@ fn rfc3339(value: &str) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
+/// Stores `value` as `prefix` and `name`, repeating the prefix until no other
+/// metadata has that key.
+fn set_aside(meta: &mut HashMap<String, Value>, prefix: &str, name: &str, value: Value) {
+    let mut key = format!("{prefix}{name}");
+    while meta.contains_key(&key) {
+        key.insert_str(0, prefix);
+    }
+    meta.insert(key, value);
+}
+
 /// The entry's own RFC 3339 `timestamp` becomes the document's date. Any other
 /// `timestamp` is kept as `original_timestamp` and the date is `now`.
 fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
@@ -132,14 +143,14 @@ fn to_fields(info: LogInfo, now: DateTime<Utc>) -> Fields {
         .collect();
     let timestamp = match meta.remove("timestamp") {
         Some(own) => own.as_str().and_then(rfc3339).unwrap_or_else(|| {
-            meta.insert("original_timestamp".to_string(), own);
+            set_aside(&mut meta, "original_", "timestamp", own);
             now
         }),
         None => now,
     };
     for key in ["_id", "level", "message"] {
         if let Some(value) = meta.remove(key) {
-            meta.insert(format!("meta_{key}"), value);
+            set_aside(&mut meta, "meta_", key, value);
         }
     }
     Fields {
@@ -161,6 +172,8 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
     let mut level = None;
     let mut message = None;
     let mut meta = Document::new();
+    // Placed after the loop: a later element may hold the name they move to.
+    let mut repeated = Vec::new();
 
     for element in raw.iter() {
         let (key, value) = element.map_err(TransportError::other)?;
@@ -170,9 +183,7 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
             ("timestamp", value) => own_timestamp = Some(value),
             ("level", Bson::String(text)) if level.is_none() => level = Some(text),
             ("message", Bson::String(text)) if message.is_none() => message = Some(text),
-            (key @ ("level" | "message"), value) => {
-                meta.insert(format!("meta_{key}"), value);
-            }
+            (key @ ("level" | "message"), value) => repeated.push((key, value)),
             (key, value) => {
                 meta.insert(key, value);
             }
@@ -181,15 +192,13 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
 
     let missing = |name: &str| TransportError::from(format!("stored entry has no `{name}`"));
     let mut timestamp = date.ok_or_else(|| missing("timestamp"))?;
-    match own_timestamp {
+    let original_timestamp = match own_timestamp {
         Some(Bson::String(own)) if rfc3339(&own).is_some() => {
             timestamp = rfc3339(&own).unwrap_or(timestamp);
+            None
         }
-        Some(own) => {
-            meta.insert("original_timestamp", own);
-        }
-        None => {}
-    }
+        own => own,
+    };
     if !projected {
         level.as_ref().ok_or_else(|| missing("level"))?;
         message.as_ref().ok_or_else(|| missing("message"))?;
@@ -199,6 +208,12 @@ pub(crate) fn to_entry(raw: &RawDocument, projected: bool) -> TransportResult<Lo
         .into_iter()
         .map(|(key, value)| Ok((key, to_json(value)?)))
         .collect::<TransportResult<HashMap<_, _>>>()?;
+    for (name, value) in repeated {
+        set_aside(&mut meta, "meta_", name, to_json(value)?);
+    }
+    if let Some(own) = original_timestamp {
+        set_aside(&mut meta, "original_", "timestamp", to_json(own)?);
+    }
     meta.insert("timestamp".to_string(), Value::from(timestamp.to_rfc3339()));
     Ok(LogInfo::from_parts(
         level.unwrap_or_default(),
@@ -309,6 +324,75 @@ mod tests {
             Some(&json!("2020-01-01T00:00:00+00:00"))
         );
         assert_eq!(info.meta.get("meta_message"), Some(&json!("inner")));
+    }
+
+    #[test]
+    fn metadata_already_under_the_moved_name_is_kept() {
+        let fields = to_fields(
+            entry(&[
+                ("_id", json!("abc")),
+                ("meta__id", json!("kept id")),
+                ("level", json!(3)),
+                ("meta_level", json!("kept level")),
+                ("meta_meta_level", json!("kept too")),
+                ("message", json!("inner")),
+                ("meta_message", json!("kept message")),
+                ("timestamp", json!("01/02/2020 10:00")),
+                ("original_timestamp", json!("kept time")),
+            ]),
+            now(),
+        );
+
+        let expected: HashMap<String, Value> = [
+            ("meta__id", json!("kept id")),
+            ("meta_meta__id", json!("abc")),
+            ("meta_level", json!("kept level")),
+            ("meta_meta_level", json!("kept too")),
+            ("meta_meta_meta_level", json!(3)),
+            ("meta_message", json!("kept message")),
+            ("meta_meta_message", json!("inner")),
+            ("original_timestamp", json!("kept time")),
+            ("original_original_timestamp", json!("01/02/2020 10:00")),
+        ]
+        .map(|(key, value)| (key.to_string(), value))
+        .into();
+        assert_eq!(fields.meta, expected);
+    }
+
+    #[test]
+    fn a_name_held_twice_does_not_replace_other_metadata() {
+        for plain_first in [true, false] {
+            let mut raw = RawDocumentBuf::new();
+            raw.append("timestamp", bson::DateTime::from_chrono(now()));
+            raw.append("level", "info");
+            raw.append("message", "hi");
+            if plain_first {
+                raw.append("meta_message", "kept");
+                raw.append("original_timestamp", "kept time");
+            }
+            raw.append("message", "inner");
+            raw.append("timestamp", "01/02/2020 10:00");
+            if !plain_first {
+                raw.append("meta_message", "kept");
+                raw.append("original_timestamp", "kept time");
+            }
+
+            let info = to_entry(&raw, false).unwrap();
+
+            assert_eq!(info.message, "hi");
+            for (key, value) in [
+                ("meta_message", "kept"),
+                ("meta_meta_message", "inner"),
+                ("original_timestamp", "kept time"),
+                ("original_original_timestamp", "01/02/2020 10:00"),
+            ] {
+                assert_eq!(
+                    info.meta.get(key),
+                    Some(&json!(value)),
+                    "{key}, plain first: {plain_first}"
+                );
+            }
+        }
     }
 
     #[test]

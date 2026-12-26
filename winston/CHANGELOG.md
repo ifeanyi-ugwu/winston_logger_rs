@@ -19,7 +19,8 @@ Releases before this file are recorded in the git tags and history.
 - `flush_async`, `close_async` and `init_guarded`.
 - The `async-log` feature, with `log_async` and async logging macros.
 - `LoggerBuilder::spawner` and `Logger::new_with_spawner` to choose where workers run, with `default_spawner`, `single_threaded_spawner` and `pooled_spawner`.
-- `is_delivering`, the `Sink` trait and the `Queued`, `Fanout`, `Formatted` and `WriteSink` sinks.
+- `is_delivering`, the `Sink` trait with its `Offer`, `Pending` and `Settled` types, and the `Queued`, `Fanout`, `Formatted` and `WriteSink` sinks.
+- `log!(@global, level, message, metadata)`, which logs to the global logger when the message is a variable.
 
 ### Changed
 
@@ -45,6 +46,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Fixed
 
+- `meta!` and `create_log_methods!` no longer require the caller to depend on `serde_json`.
 - An entry at a level the level table lacks was dropped with no message. Each such name is now reported on stderr once, for up to 16 names per table. To silence one, add it to the table as less severe than the level in force.
 - A level table without the level in force no longer discards every entry. A level name the table lacks, for the logger or a transport, is reported on stderr and counts as unset. The logger then uses `info` if the table has it, and its least severe level if not.
 - Entries held while there is no transport are delivered when one is added, without waiting for another `log` or `flush` call.

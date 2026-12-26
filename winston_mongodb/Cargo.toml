@@ -7,7 +7,7 @@ description = "winston-mongodb for rust"
 license = "MIT"
 authors = ["ifeanyi ugwu"]
 keywords = ["winston", "logger", "logging"]
-repository = "https://github.com/ifeanyi-ugwu/winston_mongodb_rs"
+repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
 
 [dependencies]
 chrono = { version = "0.4.39", features = ["serde"] }

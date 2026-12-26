@@ -601,3 +601,28 @@ mod unix {
         assert_eq!(mode & 0o777, 0o600);
     }
 }
+
+#[test]
+fn shipping_leaves_the_empty_file_of_another_transport_alone() {
+    let temp = TempDir::new().unwrap();
+    let build = || {
+        DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .build()
+            .unwrap()
+    };
+    let mut first = build();
+    let second = build();
+    let of_first = temp.path().join(today("app.log"));
+    let old = temp.path().join("app.log.2000-01-01");
+    std::fs::write(&old, "").unwrap();
+
+    let rotation = second.rotation_handle();
+    block_on(ship_rotated_files(&rotation, &Capture::default(), 10)).unwrap();
+
+    assert!(of_first.exists(), "{:?}", names(temp.path()));
+    assert!(!old.exists(), "an empty file of a past date stayed");
+    assert!(!rotation.list_rotated_files().unwrap().contains(&of_first));
+    block_on(first.log(entry("first"))).unwrap();
+    assert_eq!(messages(&of_first), ["first"]);
+}

@@ -115,13 +115,20 @@ use crate::{DynIngestHandle, DynQuerySource, TransportError, TransportResult};
 /// turns at-least-once delivery into effectively exactly-once *for an
 /// idempotent target* (one that upserts on this key).
 ///
-/// It's `sha256` of a *canonical* JSON serialization of the entry: an object
-/// `{"level": ..., "message": ..., ...meta}` with **all keys sorted
-/// recursively**. The recursive sort means the id doesn't depend on
-/// `HashMap` iteration order, `serde_json`'s `Map` backing, or which order a
-/// formatter happened to write the meta fields — re-reading a persisted entry
-/// (e.g. a JSON line from a rotated file) and hashing it again yields the same
-/// id, which is exactly what a re-ship after a crash needs.
+/// It's `sha256` of a *canonical* JSON serialization of the entry: its level,
+/// message and meta, with **all keys sorted recursively**. Meta named `level`
+/// or `message` counts separately and never replaces the entry's own fields.
+///
+/// The recursive sort means the id doesn't depend on `HashMap` iteration order,
+/// `serde_json`'s `Map` backing, or which order a formatter happened to write
+/// the meta fields — re-reading a persisted entry (e.g. a JSON line from a
+/// rotated file) and hashing it again yields the same id, which is exactly what
+/// a re-ship after a crash needs.
+///
+/// Flat formats such as `logform::json()` omit meta named `level` or
+/// `message`. An entry carrying it gets a different id in memory than when read
+/// back from such a file, so a target can end up holding both. Reading the same
+/// line again yields the same id.
 ///
 /// Returned as a 64-char lowercase hex string, suitable as a MongoDB `_id` or
 /// an HTTP idempotency key.
@@ -135,10 +142,21 @@ pub fn content_id(info: &LogInfo) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("level".to_string(), Value::String(info.level.clone()));
     obj.insert("message".to_string(), Value::String(info.message.clone()));
-    for (k, v) in &info.meta {
+    for (k, v) in info.extra_meta() {
         obj.insert(k.to_string(), v.clone());
     }
-    let canonical = canonicalize(&Value::Object(obj));
+    // A target may store metadata named like a field under another name, so it
+    // counts toward the id. An array never equals the plain object form, so no
+    // key a caller chooses can collide with it.
+    let shadowed: serde_json::Map<String, Value> = ["level", "message"]
+        .into_iter()
+        .filter_map(|name| Some((name.to_string(), info.meta.get(name)?.clone())))
+        .collect();
+    let mut hashed = Value::Object(obj);
+    if !shadowed.is_empty() {
+        hashed = Value::Array(vec![hashed, Value::Object(shadowed)]);
+    }
+    let canonical = canonicalize(&hashed);
     // `serde_json::to_string` on a value we built in sorted order preserves
     // that order regardless of the `Map` backing.
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -517,6 +535,40 @@ mod tests {
         // A different message → different id.
         let c = LogInfo::new("info", "goodbye");
         assert_ne!(content_id(&a), content_id(&c));
+    }
+
+    #[test]
+    fn metadata_named_like_a_field_does_not_replace_it_in_the_id() {
+        let first = LogInfo::new("info", "first").with_meta("message", "x");
+        let second = LogInfo::new("info", "second").with_meta("message", "x");
+        assert_ne!(content_id(&first), content_id(&second), "message");
+
+        let info = LogInfo::new("info", "m").with_meta("level", "x");
+        let error = LogInfo::new("error", "m").with_meta("level", "x");
+        assert_ne!(content_id(&info), content_id(&error), "level");
+    }
+
+    #[test]
+    fn entries_differing_only_in_metadata_named_like_a_field_have_different_ids() {
+        let base = LogInfo::new("info", "m");
+        for name in ["level", "message"] {
+            let one = base.clone().with_meta(name, 1);
+            let two = base.clone().with_meta(name, 2);
+            assert_ne!(content_id(&one), content_id(&two), "{name}");
+        }
+        let echoed = base.clone().with_meta("level", "info");
+        assert_ne!(content_id(&echoed), content_id(&base));
+    }
+
+    #[test]
+    fn the_id_of_an_entry_is_fixed() {
+        let entry =
+            LogInfo::new("info", "hello").with_meta("a", serde_json::json!({"y": 2, "x": 1}));
+        // Targets already hold entries under their ids.
+        assert_eq!(
+            content_id(&entry),
+            "5acc45606b7bd2de4309c83d5d4b00f39fa6f9941fc597e1f663fcc0bc112580"
+        );
     }
 
     #[test]

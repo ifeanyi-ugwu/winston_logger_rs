@@ -224,12 +224,9 @@ impl<'a> From<&'a serde_json::Value> for ValueRef<'a> {
 }
 
 pub(crate) fn from_json_number(n: &serde_json::Number) -> Number {
-    if let Some(i) = n.as_i64() {
-        i.into()
-    } else if let Some(u) = n.as_u64() {
-        u.into()
-    } else {
-        n.as_f64().unwrap_or(f64::NAN).into()
+    match n.as_i128() {
+        Some(int) => int.into(),
+        None => n.as_f64().unwrap_or(f64::NAN).into(),
     }
 }
 

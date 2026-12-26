@@ -99,6 +99,8 @@ line:
 - Braces inside a bare value are part of it when they balance
   (`path: /users/{id}`, `dir: ${HOME}`). A lone `}` ends the block early:
   `m {a: x}, b: 2}` has no block.
+- Balanced brackets inside a bare array item are part of it (`[a[1], 2]` has
+  two items). A bare value directly under a key ends at the first comma.
 - Past 32 braces on a line, only the first 16, the last 16 and the brace
   closed by the last `}` are tried.
 - A line that is a whole JSON value but not an object, such as `[1]` or
@@ -262,6 +264,9 @@ let padder = pad_levels().with_levels(["info", "error"]).with_filler("-");
 let out = padder.transform(LogInfo::new("info", "ready")).unwrap();
 assert_eq!(out.message, "--ready");
 ```
+
+`with_levels` sets the column width, taken from its longest level. A level
+outside the set is padded to that width, with at least one filler character.
 
 `cli()` combines the padder and the colorizer and is configured with
 `with_levels`, `with_filler`, `with_colors`, `with_all`, `with_level` and

@@ -95,3 +95,23 @@ fn a_year_rfc_3339_cannot_write_does_not_serialize() {
 fn a_non_finite_float_does_not_serialize() {
     assert!(serde_json::to_string(&field("a").eq(f64::INFINITY)).is_err());
 }
+
+/// Can only fail with serde_json's `arbitrary_precision` feature on:
+/// `cargo test -p record_filter --features serde_json/arbitrary_precision`.
+#[test]
+fn a_number_reads_the_same_in_a_filter_and_a_record() {
+    for digits in [
+        "18446744073709551615",
+        "18446744073709551617",
+        "-9223372036854775809",
+        "170141183460469231731687303715884105727",
+        "170141183460469231731687303715884105728",
+        "1.5",
+    ] {
+        let text = format!(r#"{{"a":{digits}}}"#);
+        let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parse(&text).matches(&record), "{digits}");
+        let from_value: Filter = serde_json::from_value(record.clone()).unwrap();
+        assert!(from_value.matches(&record), "{digits} through a Value");
+    }
+}

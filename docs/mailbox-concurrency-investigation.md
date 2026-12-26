@@ -113,56 +113,40 @@ Two layers ride on the same dispatch. Only one is exact.
   mutex (`winston/src/mailbox.rs:88`, `:122`). Messages are never lost,
   duplicated, or reordered within a slot regardless of producer count. This is
   what makes the MPSC use sound.
-- **Layer B — the `BackpressureEvent` edge.** The `was_saturated` swap plus
-  `emit_event` runs *without* the queue lock (`winston/src/pipeline.rs:575`,
-  `:584`). This is deliberately approximate, and the slot doc says so
-  (`winston/src/pipeline.rs:303-307`).
+- **Layer B — the `BackpressureEvent` edge.** The `was_saturated` flag is not
+  updated atomically with the push or the pop (`winston/src/queued.rs`). A
+  separate `edge` lock orders the changes of the flag with the sends of their
+  events.
 
-`BackpressureEvent` is **edge-triggered** — it fires only on the empty↔full
-transition, not per entry — using the previous value returned by the swap:
+`BackpressureEvent` is **edge-triggered**: it is sent when an offer finds the
+mailbox in a different state from the one last announced, not per entry. An
+offer that finds the flag already matching returns after one relaxed load. On a
+mismatch it takes `edge`, swaps the flag, and sends the event while still
+holding the lock:
 
 ```text
-swap(true)  returns false  →  this caller flipped it, owns the edge  →  emit Saturated
-swap(true)  returns true   →  someone already flipped it             →  stay silent
-swap(false) returns true   →  this caller cleared it                 →  emit Recovered
+swap(true)  returns false  →  emit Saturated
+swap(false) returns true   →  emit Recovered
+otherwise                  →  another producer made the change; stay silent
 ```
 
-Because the swap+emit is not atomic with the push/pop, concurrent producers can
-emit a **bounded duplicate**. With capacity 1:
+Events therefore alternate, and the last one sent matches the flag. They can
+still trail the queue. With capacity 1:
 
 ```text
 was_saturated=false, queue=[x] (full)
 
-T1: try_push -> FULL          (both observe full,
-T2: try_push -> FULL           neither has swapped yet)
-
-T1: swap(true)->false  ───────────────────────►  emit Saturated (A)   was_saturated=true
+T1: try_push -> FULL          (T1 is delayed before marking)
         -- consumer pops -->  queue=[]
-T3: try_push OK -> [x]  swap(false)->true ─────►  emit Recovered       was_saturated=false
-T2: swap(true)->false  ───────────────────────►  emit Saturated (B)   was_saturated=true
-
-Emitted: Saturated(A), Recovered, Saturated(B).
+T1: swap(true)->false  ───►  emit Saturated    (the queue has room)
+T2: try_push OK -> [y]
+    swap(false)->true  ───►  emit Recovered    (the next entry that finds room)
 ```
 
-`Saturated(B)` is a redundant re-announcement, but it is not *wrong*: the queue
-genuinely is full again at the end. The count of such stragglers is bounded by
-how many producers were mid-`try_push` across the edge — i.e. by concurrent
-producer count, never unbounded. Two guarantees survive the race:
-
-1. **No transition is ever missed** — if any dispatch meets a full mailbox, at
-   least one producer wins `swap(true)->false` and emits `Saturated`.
-2. **No unbounded spam** — the bit still dedups the common case; only straddling
-   producers leak an extra event.
-
-This is correct by design: `BackpressureEvent` is an *advisory* signal (a
-subscriber reacting to a duplicate `Saturated` just throttles once more than
-necessary). Exact numbers are `TransportStats`' job —
-`dispatched_total` / `dropped_total` use precise atomic `fetch_add`
-(`winston/src/pipeline.rs:561`, `:593`, `:598-599`). The split is intentional:
-precise counters via atomics, cheap advisory edges via the unlocked swap, so the
-hot path takes no extra lock merely to *maybe* emit an event. Making it exact
-would mean holding the queue mutex across `emit_event` (a channel send) on the
-hot path — cost for no real benefit.
+`BackpressureEvent` is an *advisory* signal, and exact numbers are
+`TransportStats`' job. Making the event atomic with the push would mean holding
+the queue mutex across `emit_event` (a channel send). The `edge` lock is taken
+only on a change, and the queue mutex is never held with it.
 
 ## Open — the async producer path (`send` / `producer_waker`) is half-built
 

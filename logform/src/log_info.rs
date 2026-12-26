@@ -220,8 +220,10 @@ impl fmt::Display for LogInfo {
 /// - A valid JSON object is read as JSON, keeping the order of its top-level
 ///   keys.
 /// - In any other block, `{...}` and `[...]` values are read up to 16 levels
-///   deep. One nested further is bare text unless it is valid JSON, and a
-///   `[...]` past the limit can turn the arrays around it into bare text too.
+///   deep. One nested further is bare text unless it is valid JSON.
+/// - Balanced brackets inside a bare array item belong to the item
+///   (`[a[1], 2]` has two). A bare value directly under a key ends at the
+///   first comma, inside brackets or not.
 /// - A damaged pair never discards the block. A trailing comma is ignored, an
 ///   empty value is the empty string, a pair without a colon is dropped, and a
 ///   value that is not followed by `,` or `}` is read again as bare text, as
@@ -442,6 +444,43 @@ mod display_tests {
             .map(|(input, _)| input.to_string())
             .collect();
         assert!(failures.is_empty(), "misread: {failures:#?}");
+    }
+
+    #[test]
+    fn balanced_brackets_inside_a_bare_array_item_belong_to_the_item() {
+        let cases: Vec<(&str, Vec<(String, Value)>)> = vec![
+            ("[I] m {x: [a[1], 2]}", pairs(&[("x", json!(["a[1]", 2]))])),
+            ("[I] m {x: [a[1], 2]", pairs(&[("x", json!(["a[1]", 2]))])),
+            (
+                "[I] m {x: [f(a[i][j]), {n: 1}, 3], y: 4}",
+                pairs(&[("x", json!(["f(a[i][j])", {"n": 1}, 3])), ("y", json!(4))]),
+            ),
+            (
+                "[I] m {x: [a [1, 2] b, 3]}",
+                pairs(&[("x", json!(["a [1, 2] b", 3]))]),
+            ),
+            (
+                "[I] m {x: [[1, 2] z, 3], y: 4}",
+                pairs(&[("x", json!(["[1, 2] z", 3])), ("y", json!(4))]),
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter(|(input, expected)| meta_of(input) != ("m".into(), expected.clone()))
+            .map(|(input, _)| format!("{input} -> {:?}", meta_of(input)))
+            .collect();
+        assert!(failures.is_empty(), "misread: {failures:#?}");
+    }
+
+    #[test]
+    fn a_bracket_in_a_bare_value_under_a_key_does_not_hide_the_comma() {
+        assert_eq!(
+            meta_of("[I] m {x: x[, y: z], w: 2}"),
+            (
+                "m".into(),
+                pairs(&[("x", json!("x[")), ("y", json!("z]")), ("w", json!(2))])
+            )
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! writers are all sinks or wrap one, so any of them composes with any other.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -82,17 +82,31 @@ impl Offer {
     }
 }
 
+/// The outcome of a pending offer once waited on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The sink took the entry.
+    Accepted,
+    /// The sink discarded the entry.
+    Dropped,
+    /// The sink closed before it took the entry.
+    Closed,
+}
+
 /// A full sink's claim on the next free slot, holding the entry until then.
+///
+/// An implementation that discards the entry on a thread that
+/// [is delivering](crate::is_delivering) returns [`Settled::Dropped`].
 pub trait Pending: Send {
     /// Park the calling thread until the sink takes the entry or closes. While
     /// [`is_delivering`](crate::is_delivering) is `true` the thread can be the
     /// one that makes room, so an implementation drops the entry instead.
-    fn block(self: Box<Self>);
+    fn block(self: Box<Self>) -> Settled;
 
     /// Yield the task until the sink takes the entry or closes. Dropping the
     /// future abandons the entry.
     #[cfg(feature = "async-log")]
-    fn wait(self: Box<Self>) -> BoxFuture<'static, ()>;
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled>;
 }
 
 /// Offers each entry to every child sink.
@@ -101,8 +115,10 @@ pub trait Pending: Send {
 /// child does not hold up the offers to the others. Children that returned
 /// [`Offer::Pending`] are waited on afterwards: [`Offer::block`] takes them one
 /// at a time in order, and `Offer::wait` takes them together. `offer` returns
-/// [`Offer::Pending`] if any child did and [`Offer::Accepted`] otherwise, even
-/// when a child filtered or dropped the entry.
+/// [`Offer::Pending`] if any child did, [`Offer::Closed`] if every child is
+/// closed, and [`Offer::Accepted`] otherwise, even when a child filtered or
+/// dropped the entry. A waited offer settles as [`Settled::Closed`] if every
+/// child was closed, and [`Settled::Accepted`] otherwise.
 pub struct Fanout<E> {
     sinks: Vec<Arc<dyn Sink<E>>>,
 }
@@ -128,6 +144,9 @@ where
     fn offer(&self, entry: E) -> Offer {
         let mut pending: Vec<Box<dyn Pending>> = Vec::new();
         let mut entry = Some(entry);
+        // Whether a child that is not pending still takes entries. An empty
+        // fanout has no closed child to report.
+        let mut open = self.sinks.is_empty();
         let last = self.sinks.len().saturating_sub(1);
         for (i, sink) in self.sinks.iter().enumerate() {
             let e = if i == last {
@@ -135,14 +154,18 @@ where
             } else {
                 entry.as_ref().expect("entry consumed early").clone()
             };
-            if let Offer::Pending(p) = sink.offer(e) {
-                pending.push(p);
+            match sink.offer(e) {
+                Offer::Pending(p) => pending.push(p),
+                Offer::Closed => {}
+                _ => open = true,
             }
         }
-        if pending.is_empty() {
+        if !pending.is_empty() {
+            Offer::Pending(Box::new(PendingAll { pending, open }))
+        } else if open {
             Offer::Accepted
         } else {
-            Offer::Pending(Box::new(PendingAll(pending)))
+            Offer::Closed
         }
     }
 
@@ -159,19 +182,37 @@ where
     }
 }
 
-struct PendingAll(Vec<Box<dyn Pending>>);
+/// The pending children of one [`Fanout`] offer.
+struct PendingAll {
+    pending: Vec<Box<dyn Pending>>,
+    /// A child that was not pending still takes entries.
+    open: bool,
+}
+
+/// [`Settled::Closed`] only if every child of the fanout was closed.
+fn settle_all(open: bool, settled: impl IntoIterator<Item = Settled>) -> Settled {
+    // Counted first so that every child is waited on.
+    let accepting = settled
+        .into_iter()
+        .filter(|&s| s != Settled::Closed)
+        .count();
+    if open || accepting > 0 {
+        Settled::Accepted
+    } else {
+        Settled::Closed
+    }
+}
 
 impl Pending for PendingAll {
-    fn block(self: Box<Self>) {
-        for p in self.0 {
-            p.block();
-        }
+    fn block(self: Box<Self>) -> Settled {
+        settle_all(self.open, self.pending.into_iter().map(|p| p.block()))
     }
 
     #[cfg(feature = "async-log")]
-    fn wait(self: Box<Self>) -> BoxFuture<'static, ()> {
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
         Box::pin(async move {
-            futures::future::join_all(self.0.into_iter().map(|p| p.wait())).await;
+            let waits = self.pending.into_iter().map(|p| p.wait());
+            settle_all(self.open, futures::future::join_all(waits).await)
         })
     }
 }
@@ -222,15 +263,22 @@ impl<S: Sink<FormattedEntry>> Sink<LogInfo> for Formatted<S> {
 /// the writer emits a `tracing` event, is dropped and counted. The same applies
 /// to a second `WriteSink` that another thread is writing to at that moment,
 /// because the two threads could be waiting for each other.
+///
+/// `close` flushes and drops the writer. Called from inside a writer that holds
+/// or blocks this one, it refuses later entries but leaves the writer to be
+/// dropped with the sink.
 pub struct WriteSink<W> {
-    writer: Mutex<W>,
+    /// `None` once `close` has released it.
+    writer: Mutex<Option<W>>,
+    closed: AtomicBool,
     failed: AtomicU64,
 }
 
 impl<W: io::Write + Send> WriteSink<W> {
     pub fn new(writer: W) -> Self {
         Self {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
+            closed: AtomicBool::new(false),
             failed: AtomicU64::new(0),
         }
     }
@@ -242,7 +290,7 @@ impl<W: io::Write + Send> WriteSink<W> {
     }
 
     /// Runs `write` under the lock and counts it unless it succeeds.
-    fn with_writer(&self, write: impl FnOnce(&mut W) -> io::Result<()>) -> Result<(), ()> {
+    fn with_writer<R>(&self, write: impl FnOnce(&mut Option<W>) -> io::Result<R>) -> Result<R, ()> {
         // A thread already inside a writer never waits for a lock: it can hold
         // this one, or one that this lock's owner is waiting for.
         let writer = if in_writer() {
@@ -262,21 +310,43 @@ impl<W: io::Write + Send> WriteSink<W> {
 
 impl<W: io::Write + Send> Sink<FormattedEntry> for WriteSink<W> {
     fn offer(&self, entry: FormattedEntry) -> Offer {
-        match self.with_writer(|writer| writeln!(writer, "{entry}")) {
-            Ok(()) => Offer::Accepted,
-            Err(()) => Offer::Dropped,
+        // Before the lock, so that a closed sink is not reported as `Dropped`
+        // when the lock is refused.
+        if self.closed.load(Ordering::Relaxed) {
+            return Offer::Closed;
         }
+        let written = self.with_writer(|writer| match writer {
+            // `close` can start while this waits for the lock.
+            Some(writer) if !self.closed.load(Ordering::Relaxed) => {
+                writeln!(writer, "{entry}").map(|()| Offer::Accepted)
+            }
+            _ => Ok(Offer::Closed),
+        });
+        written.unwrap_or(Offer::Dropped)
     }
 
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             // Counted by `with_writer`.
-            let _ = self.with_writer(|writer| writer.flush());
+            let _ = self.with_writer(|writer| writer.as_mut().map_or(Ok(()), W::flush));
         })
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        self.flush()
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Relaxed);
+            let mut released = None;
+            // Counted by `with_writer`. A failed flush still releases the writer.
+            let _ = self.with_writer(|writer| {
+                let flushed = writer.as_mut().map_or(Ok(()), W::flush);
+                released = writer.take();
+                flushed
+            });
+            // Dropped outside the lock: the writer's `Drop` can log into this
+            // sink.
+            let _mark = Mark::writer();
+            drop(released);
+        })
     }
 }
 
@@ -284,6 +354,7 @@ impl<W: io::Write + Send> Sink<FormattedEntry> for WriteSink<W> {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+    use std::sync::{OnceLock, Weak};
 
     /// Records offers; `Full` makes every offer pending.
     struct Recorder {
@@ -293,12 +364,13 @@ mod tests {
 
     struct PendingRecord(Arc<Recorder>, u32);
     impl Pending for PendingRecord {
-        fn block(self: Box<Self>) {
+        fn block(self: Box<Self>) -> Settled {
             self.0.seen.lock().unwrap().push(self.1);
+            Settled::Accepted
         }
         #[cfg(feature = "async-log")]
-        fn wait(self: Box<Self>) -> BoxFuture<'static, ()> {
-            Box::pin(async move { self.0.seen.lock().unwrap().push(self.1) })
+        fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
+            Box::pin(async move { self.block() })
         }
     }
 
@@ -352,6 +424,75 @@ mod tests {
         let (_, a) = recorder(false);
         let (_, b) = recorder(false);
         assert!(matches!(Fanout::new(vec![a, b]).offer(1), Offer::Accepted));
+    }
+
+    struct ClosedSink;
+    impl Sink<u32> for ClosedSink {
+        fn offer(&self, _: u32) -> Offer {
+            Offer::Closed
+        }
+        fn flush(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn fanout_is_closed_only_when_every_child_is() {
+        let closed = || Arc::new(ClosedSink) as Arc<dyn Sink<u32>>;
+        let (open, open_sink) = recorder(false);
+
+        let all = Fanout::new(vec![closed(), closed()]).offer(1);
+        let some = Fanout::new(vec![closed(), open_sink]).offer(2);
+        let none = Fanout::<u32>::new(Vec::new()).offer(3);
+
+        assert!(matches!(all, Offer::Closed));
+        assert!(matches!(some, Offer::Accepted));
+        assert_eq!(*open.seen.lock().unwrap(), vec![2]);
+        assert!(matches!(none, Offer::Accepted));
+    }
+
+    #[test]
+    fn a_waited_fanout_is_closed_only_when_every_child_is() {
+        struct Settles(Settled);
+        impl Pending for Settles {
+            fn block(self: Box<Self>) -> Settled {
+                self.0
+            }
+            #[cfg(feature = "async-log")]
+            fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
+                Box::pin(async move { self.0 })
+            }
+        }
+        struct Child(Option<Settled>);
+        impl Sink<u32> for Child {
+            fn offer(&self, _: u32) -> Offer {
+                match self.0 {
+                    Some(settled) => Offer::Pending(Box::new(Settles(settled))),
+                    None => Offer::Closed,
+                }
+            }
+            fn flush(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+        let settle = |children: [Option<Settled>; 2]| {
+            let children = children.map(|c| Arc::new(Child(c)) as Arc<dyn Sink<u32>>);
+            match Fanout::new(children.into()).offer(1) {
+                Offer::Pending(pending) => pending.block(),
+                _ => panic!("no child was pending"),
+            }
+        };
+
+        let closed = Some(Settled::Closed);
+        assert_eq!(settle([closed, closed]), Settled::Closed);
+        assert_eq!(settle([closed, None]), Settled::Closed);
+        assert_eq!(settle([closed, Some(Settled::Accepted)]), Settled::Accepted);
     }
 
     #[test]
@@ -422,5 +563,87 @@ mod tests {
             Offer::Dropped
         ));
         assert_eq!(sink.failed_total(), 1);
+    }
+
+    fn line(message: &str) -> FormattedEntry {
+        FormattedEntry::new(LogInfo::new("info", message), None)
+    }
+
+    #[test]
+    fn write_sink_refuses_entries_after_close() {
+        let out = Shared::default();
+        let sink = WriteSink::new(out.clone());
+        assert!(matches!(sink.offer(line("before")), Offer::Accepted));
+
+        futures::executor::block_on(sink.close());
+
+        assert!(matches!(sink.offer(line("after")), Offer::Closed));
+        let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written:?}");
+        assert!(written.contains("before"), "{written:?}");
+        assert_eq!(sink.failed_total(), 0);
+    }
+
+    #[test]
+    fn write_sink_close_releases_the_writer() {
+        struct Released(Arc<AtomicBool>);
+        impl io::Write for Released {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Released {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let sink = WriteSink::new(Released(Arc::clone(&released)));
+
+        futures::executor::block_on(sink.close());
+
+        assert!(released.load(Ordering::Relaxed), "writer still held");
+    }
+
+    #[test]
+    fn write_sink_writer_can_log_into_its_sink_while_dropping() {
+        type Own = Arc<OnceLock<Weak<WriteSink<Farewell>>>>;
+        struct Farewell {
+            sink: Own,
+            refused: Arc<AtomicBool>,
+        }
+        impl io::Write for Farewell {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Farewell {
+            fn drop(&mut self) {
+                if let Some(sink) = self.sink.get().and_then(Weak::upgrade) {
+                    let offer = sink.offer(line("bye"));
+                    self.refused
+                        .store(matches!(offer, Offer::Closed), Ordering::Relaxed);
+                }
+            }
+        }
+        crate::test_support::finishes(|| {
+            let own = Own::default();
+            let refused = Arc::new(AtomicBool::new(false));
+            let sink = Arc::new(WriteSink::new(Farewell {
+                sink: Arc::clone(&own),
+                refused: Arc::clone(&refused),
+            }));
+            assert!(own.set(Arc::downgrade(&sink)).is_ok());
+
+            futures::executor::block_on(sink.close());
+
+            assert!(refused.load(Ordering::Relaxed));
+        });
     }
 }

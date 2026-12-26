@@ -4,7 +4,10 @@ use common::MockTransport;
 use logform::{FinalizeExt, LogInfo};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use winston::{default_spawner, Logger, Offer, OverflowPolicy, Queued, Sink};
+use winston::{
+    default_spawner, BackpressureEvent, Logger, LoggerTransport, Offer, OverflowPolicy, Queued,
+    Sink,
+};
 use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -292,4 +295,51 @@ fn a_closing_queue_refuses_entries_and_does_not_count_them() {
 
     assert!(matches!(offer, Offer::Closed));
     assert_eq!(queue.stats().dispatched_total, 0);
+}
+
+/// The interleaving is left to the scheduler, so a regression shows up as a
+/// frequent failure rather than a certain one.
+#[test]
+fn backpressure_events_alternate_under_concurrent_producers() {
+    struct Null;
+    impl Transport for Null {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    let logger = Logger::builder().build();
+    let mut events = logger.subscribe_backpressure();
+    logger.add_transport(
+        LoggerTransport::new(Null)
+            .with_queue_capacity(1)
+            .with_overflow_policy(OverflowPolicy::DropNewest),
+    );
+
+    let producers = 4;
+    let barrier = Barrier::new(producers);
+    thread::scope(|scope| {
+        for _ in 0..producers {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..20_000 {
+                    logger.log(LogInfo::new("info", "x"));
+                }
+            });
+        }
+    });
+
+    let mut seen = 0;
+    while let Ok(Some(event)) = events.try_next() {
+        let saturated = matches!(event, BackpressureEvent::Saturated { .. });
+        assert_eq!(
+            saturated,
+            seen % 2 == 0,
+            "event {seen} is out of order: {event:?}"
+        );
+        seen += 1;
+    }
+    assert!(seen > 0, "the queue never filled");
 }

@@ -1,5 +1,6 @@
 use crate::utils::ansi;
 use crate::LogInfo;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::Format;
@@ -58,7 +59,8 @@ impl Padder {
     }
 
     fn padding_for_level(level: &str, filler: &str, max_length: usize) -> String {
-        let target_len = max_length + 1 - level.len();
+        // A level outside the set can be longer than every level in it.
+        let target_len = (max_length + 1).saturating_sub(level.len()).max(1);
         filler.repeat(target_len).chars().take(target_len).collect()
     }
 }
@@ -67,9 +69,15 @@ impl Format<LogInfo> for Padder {
     type Out = LogInfo;
 
     fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
-        if let Some(padding) = self.paddings.get(ansi::strip(&info.level).as_ref()) {
-            info.message = format!("{}{}", padding, info.message);
-        }
+        let level = ansi::strip(&info.level);
+        let padding = match self.paddings.get(level.as_ref()) {
+            Some(padding) => Cow::Borrowed(padding.as_str()),
+            None => {
+                let longest = Self::get_longest_level(&self.levels);
+                Cow::Owned(Self::padding_for_level(&level, &self.filler, longest))
+            }
+        };
+        info.message = format!("{}{}", padding, info.message);
         Some(info)
     }
 }
@@ -103,6 +111,17 @@ mod tests {
         for level in ["trace", "verbose", "silly", "info"] {
             let out = padder.transform(LogInfo::new(level, "m")).unwrap();
             assert_eq!(out.message.len(), 1 + 7 - level.len() + 1, "{level}");
+        }
+    }
+
+    #[test]
+    fn a_level_outside_the_set_is_padded_to_the_same_column() {
+        let padder = Padder::new()
+            .with_levels(["info", "error"])
+            .with_filler("-");
+        for (level, expected) in [("abc", "---m"), ("critical", "-m"), ("error", "-m")] {
+            let out = padder.transform(LogInfo::new(level, "m")).unwrap();
+            assert_eq!(out.message, expected, "{level}");
         }
     }
 

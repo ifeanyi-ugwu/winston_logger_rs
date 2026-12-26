@@ -1,7 +1,12 @@
-use logform::LogInfo;
+mod common;
+
+use common::MockTransport;
+use logform::{FormattedEntry, LogInfo};
 use std::io;
 use std::sync::{Arc, Mutex};
-use winston::{Logger, LoggerTransport, WriteSink};
+use winston::{
+    default_spawner, Fanout, Logger, LoggerTransport, OverflowPolicy, Queued, Sink, WriteSink,
+};
 
 #[derive(Clone, Default)]
 struct Shared(Arc<Mutex<Vec<u8>>>);
@@ -77,4 +82,18 @@ fn closing_the_logger_closes_a_direct_route_without_hanging() {
     logger.close();
     logger.log(LogInfo::new("info", "after"));
     assert_eq!(out.text().lines().count(), 1);
+}
+
+#[test]
+fn a_fanout_of_closed_sinks_does_not_count_a_dispatch() {
+    let spawner = default_spawner();
+    let queue = Queued::new(MockTransport::new(), &spawner, 8, OverflowPolicy::Block);
+    futures::executor::block_on(queue.close());
+    let fanout = Fanout::new(vec![Arc::new(queue) as Arc<dyn Sink<FormattedEntry>>]);
+    let logger = Logger::builder().build();
+    let handle = logger.add_transport(LoggerTransport::from_sink(fanout));
+
+    logger.log(LogInfo::new("info", "taken by no child"));
+
+    assert_eq!(logger.transport_stats(handle).unwrap().dispatched_total, 0);
 }

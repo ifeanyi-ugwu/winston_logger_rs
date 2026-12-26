@@ -1,8 +1,10 @@
 mod common;
 
 use common::{MockConfig, MockTransport};
-use logform::{FinalizeExt, LogInfo};
-use winston::Logger;
+use logform::{FinalizeExt, FormattedEntry, LogInfo};
+use winston::{
+    pooled_spawner, single_threaded_spawner, Logger, Medium, SpawnFn, Transport, TransportResult,
+};
 
 #[test]
 fn test_transport_log_failure_does_not_crash() {
@@ -184,4 +186,84 @@ fn test_remove_all_transports_then_add() {
     logger.flush().unwrap();
 
     assert_eq!(transport2.log_count(), 1);
+}
+
+/// Panics in `log`, or in `close` when `on_close` is set.
+struct Panics {
+    on_close: bool,
+}
+
+impl Transport for Panics {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+        assert!(self.on_close, "log panics");
+        Ok(())
+    }
+
+    async fn close(self) -> TransportResult<()> {
+        assert!(!self.on_close, "close panics");
+        Ok(())
+    }
+}
+
+fn messages(transport: &MockTransport) -> Vec<String> {
+    transport
+        .get_logs()
+        .into_iter()
+        .map(|log| log.message)
+        .collect()
+}
+
+fn a_panic_ends_only_its_own_transport(spawner: SpawnFn) {
+    let surviving = MockTransport::new();
+    let logger = Logger::builder()
+        .spawner(spawner)
+        .transport(Panics { on_close: false })
+        .transport(surviving.clone())
+        .build();
+
+    logger.log(LogInfo::new("info", "first"));
+    logger.flush().unwrap();
+    logger.log(LogInfo::new("info", "second"));
+    logger.flush().unwrap();
+    assert_eq!(messages(&surviving), ["first", "second"]);
+
+    let added = MockTransport::new();
+    logger.add_transport(added.clone());
+    logger.log(LogInfo::new("info", "third"));
+    logger.flush().unwrap();
+    assert_eq!(messages(&added), ["third"]);
+
+    logger.close();
+}
+
+#[test]
+fn a_panicking_transport_leaves_the_others_on_a_single_threaded_spawner() {
+    common::finishes(|| a_panic_ends_only_its_own_transport(single_threaded_spawner()));
+}
+
+#[test]
+fn a_panicking_transport_leaves_the_others_on_a_pooled_spawner() {
+    // One thread, so that both transports share it.
+    common::finishes(|| a_panic_ends_only_its_own_transport(pooled_spawner(1)));
+}
+
+#[test]
+fn a_transport_panicking_in_close_leaves_the_others_on_its_thread() {
+    common::finishes(|| {
+        let surviving = MockTransport::new();
+        let logger = Logger::builder()
+            .spawner(single_threaded_spawner())
+            .transport(surviving.clone())
+            .build();
+        let panics = logger.add_transport(Panics { on_close: true });
+
+        logger.remove_transport(panics);
+        logger.log(LogInfo::new("info", "after"));
+        logger.flush().unwrap();
+        assert_eq!(messages(&surviving), ["after"]);
+
+        logger.close();
+    });
 }

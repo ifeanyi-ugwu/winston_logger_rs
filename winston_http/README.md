@@ -81,11 +81,9 @@ dropped instead of stalling the application.
 
 ## Errors
 
-`build` returns a `BuildError` when the URL is missing or does not parse, or when the
-`reqwest` client cannot be built from the `configure_client` settings; the client's
-error is its `source()`. The URL's scheme is not checked: one that is not `http`
-or `https`, such as `localhost:8080/logs`, builds, and every write then fails
-permanently.
+`build` returns a `BuildError` when the URL is missing, does not parse, or is not
+`http` or `https`, such as `localhost:8080/logs`, or when the `reqwest` client cannot
+be built from the `configure_client` settings; the client's error is its `source()`.
 
 An `Err` from a write means the transport kept nothing from that call, so repeating
 it is safe. It does not mean the endpoint stored nothing: when a request times out or

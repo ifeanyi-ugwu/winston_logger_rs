@@ -13,6 +13,7 @@ Releases before this file are recorded in the git tags and history.
 
 - `archive::ship_rotated_files`, which sends rotated files to another transport and deletes them.
 - `rotation_handle`, to list rotated files, and `ingest_handle`, to accept batches.
+- `DailyRotateFileOptions`, the argument of `DailyRotateFile::new`, and `DailyRotateFileBuilder` are exported.
 
 ### Changed
 

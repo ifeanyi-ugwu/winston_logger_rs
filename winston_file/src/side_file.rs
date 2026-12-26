@@ -1,6 +1,7 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::line_reader::Span;
 
@@ -38,7 +39,8 @@ pub fn create_beside(path: &Path, log: &Metadata) -> io::Result<File> {
 /// to what `open` reads.
 ///
 /// Saving the same parts again changes nothing, so a caller that is interrupted
-/// can start over.
+/// can start over. The name appears only once the copy is complete. A process
+/// that is killed while copying leaves a `<path>.torn.<pid>-<n>.tmp` file.
 #[doc(hidden)]
 pub fn set_aside<R: Read>(
     path: &Path,
@@ -47,6 +49,7 @@ pub fn set_aside<R: Read>(
 ) -> io::Result<PathBuf> {
     let log = fs::metadata(path)?;
     let size: u64 = spans.iter().map(|span| span.len).sum();
+    let mut partial = None;
     for n in 0..MAX_SIDE_FILES {
         let mut name = path.as_os_str().to_owned();
         name.push(".torn");
@@ -54,26 +57,29 @@ pub fn set_aside<R: Read>(
             name.push(format!(".{n}"));
         }
         let side = PathBuf::from(name);
-        match create_beside(&side, &log) {
-            Ok(mut file) => {
-                let result = open()
-                    .and_then(|log| copy_spans(log, spans, &mut file))
-                    .and_then(|()| file.sync_all());
-                if let Err(e) = result {
-                    let _ = fs::remove_file(&side);
-                    return Err(e);
-                }
-                return Ok(side);
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+        loop {
+            match fs::symlink_metadata(&side) {
                 // Only a file of the same size is read.
-                let same_size =
-                    fs::symlink_metadata(&side).is_ok_and(|m| m.is_file() && m.len() == size);
-                if same_size && holds_spans(&side, open()?, spans)? {
-                    return Ok(side);
+                Ok(there) => {
+                    if there.is_file() && there.len() == size && holds_spans(&side, open()?, spans)?
+                    {
+                        return Ok(side);
+                    }
+                    break;
                 }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+            let copy = match &partial {
+                Some(copy) => copy,
+                None => partial.insert(Partial::write(path, &log, open()?, spans)?),
+            };
+            match publish(&copy.0, &side) {
+                Ok(()) => return Ok(side),
+                // The name was taken just now, so it is looked at again.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Err(io::Error::new(
@@ -83,6 +89,52 @@ pub fn set_aside<R: Read>(
             path.display()
         ),
     ))
+}
+
+/// A copy that does not have its final name yet. Dropping it removes it.
+struct Partial(PathBuf);
+
+impl Partial {
+    fn write(path: &Path, log: &Metadata, from: impl Read, spans: &[Span]) -> io::Result<Self> {
+        // Unique per attempt, so no process has to delete a file it finds, which
+        // could be a copy another one is still writing.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let (partial, mut file) = loop {
+            let mut name = path.as_os_str().to_owned();
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            name.push(format!(".torn.{}-{n}.tmp", std::process::id()));
+            let name = PathBuf::from(name);
+            match create_beside(&name, log) {
+                Ok(file) => break (Self(name), file),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        };
+        copy_spans(from, spans, &mut file)?;
+        file.sync_all()?;
+        Ok(partial)
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Give the finished copy at `partial` the name `side`, without replacing
+/// anything there.
+fn publish(partial: &Path, side: &Path) -> io::Result<()> {
+    match fs::hard_link(partial, side) {
+        // Some filesystems have no hard links. A rename would replace what is at
+        // `side`, so the name is checked first.
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => match fs::symlink_metadata(side) {
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(partial, side),
+            Err(e) => Err(e),
+        },
+        linked => linked,
+    }
 }
 
 fn copy_spans(mut log: impl Read, spans: &[Span], out: &mut impl Write) -> io::Result<()> {
@@ -209,5 +261,69 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, dir.0.join("log.torn")).unwrap();
 
         assert_eq!(save(&log, 1, 2).unwrap(), dir.0.join("log.torn.1"));
+    }
+
+    fn names(dir: &Dir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Reads from `log`, but first checks that `side` has not been created.
+    struct Unpublished {
+        log: File,
+        side: PathBuf,
+    }
+
+    impl Read for Unpublished {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.side.exists(), "the name exists during the copy");
+            self.log.read(bytes)
+        }
+    }
+
+    #[test]
+    fn a_side_file_gets_its_name_only_once_it_is_complete() {
+        let dir = Dir::new("complete");
+        let log = dir.0.join("log");
+        fs::write(&log, "abcd").unwrap();
+        let open = || {
+            Ok(Unpublished {
+                log: File::open(&log)?,
+                side: dir.0.join("log.torn"),
+            })
+        };
+
+        let side = set_aside(&log, open, &[Span { start: 0, len: 4 }]).unwrap();
+        assert_eq!(side, dir.0.join("log.torn"));
+        assert_eq!(fs::read(&side).unwrap(), b"abcd");
+        assert_eq!(names(&dir), ["log", "log.torn"]);
+    }
+
+    /// Yields one byte and then fails.
+    struct Failing(bool);
+
+    impl Read for Failing {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(ErrorKind::Other.into());
+            }
+            bytes[0] = b'a';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_nothing_behind() {
+        let dir = Dir::new("failed");
+        let log = dir.0.join("log");
+        fs::write(&log, "abcd").unwrap();
+
+        let open = || Ok(Failing(false));
+        assert!(set_aside(&log, open, &[Span { start: 0, len: 4 }]).is_err());
+        assert_eq!(names(&dir), ["log"]);
     }
 }

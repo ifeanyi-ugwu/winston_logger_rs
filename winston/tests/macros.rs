@@ -233,3 +233,104 @@ fn test_log_macro_with_global_and_meta_macro() {
 
     ////winston::close();
 }
+
+/// The global logger with a format that keeps metadata, and a transport of this
+/// test's own on it.
+fn global_transport() -> MockTransport {
+    if !winston::is_initialized() {
+        winston::init(Logger::builder().build());
+    }
+    winston::configure(
+        winston::LoggerOptions::new().format(logform::passthrough().into_pipeline()),
+    );
+    let transport = MockTransport::new();
+    winston::add_transport(transport.clone());
+    transport
+}
+
+fn assert_one_entry_with_id(transport: &MockTransport, message: &str) {
+    let logs = transport.get_logs();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].level, "info");
+    assert_eq!(logs[0].message, message);
+    assert!(logs[0].meta.contains_key("id"));
+}
+
+#[test]
+#[serial]
+fn log_macro_takes_a_variable_message_and_metadata_for_the_global_logger() {
+    let transport = global_transport();
+
+    let message = String::from("from a variable");
+    let fields = meta!(id = 1);
+    log!(@global, info, message, fields);
+    winston::flush().unwrap();
+
+    assert_one_entry_with_id(&transport, "from a variable");
+}
+
+#[cfg(feature = "async-log")]
+#[test]
+#[serial]
+fn log_async_macro_takes_a_variable_message_and_metadata_for_the_global_logger() {
+    let transport = global_transport();
+
+    let message = String::from("from a variable, async");
+    let fields = meta!(id = 1);
+    futures::executor::block_on(async {
+        winston::log_async!(@global, info, message, fields).await;
+    });
+    winston::flush().unwrap();
+
+    assert_one_entry_with_id(&transport, "from a variable, async");
+}
+
+#[cfg(feature = "async-log")]
+winston::create_async_level_macros!(info);
+
+#[cfg(feature = "async-log")]
+#[test]
+#[serial]
+fn async_level_macro_takes_a_literal_message_and_metadata_for_the_global_logger() {
+    let transport = global_transport();
+
+    futures::executor::block_on(async { info_async!("literal", meta!(id = 1)).await });
+    winston::flush().unwrap();
+
+    assert_one_entry_with_id(&transport, "literal");
+}
+
+mod caller_without_serde_json {
+    use super::common::MockTransport;
+    use winston::Logger;
+
+    // Shadows the dependency this package has and a caller may lack.
+    mod serde_json {}
+
+    winston::create_log_methods!(info);
+    #[cfg(feature = "async-log")]
+    winston::create_async_log_methods!(info);
+
+    #[test]
+    fn macros_do_not_need_the_callers_serde_json() {
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        use logform::FinalizeExt;
+
+        logger.info("sync", Some(winston::meta!(id = 1)));
+        #[cfg(feature = "async-log")]
+        futures::executor::block_on(async {
+            logger
+                .info_async("async", Some(winston::meta!(id = 2)))
+                .await;
+        });
+        logger.flush().unwrap();
+
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), if cfg!(feature = "async-log") { 2 } else { 1 });
+        assert!(logs.iter().all(|log| log.meta.contains_key("id")));
+    }
+}

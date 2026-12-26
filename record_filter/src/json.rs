@@ -183,6 +183,18 @@ impl<'de> Visitor<'de> for NodeVisitor {
         Ok(Node::Number(v.into()))
     }
 
+    fn visit_i128<E>(self, v: i128) -> Result<Node, E> {
+        Ok(Node::Number(v.into()))
+    }
+
+    // Past i128 a record reads the number as a float, and the filter must agree.
+    fn visit_u128<E>(self, v: u128) -> Result<Node, E> {
+        Ok(Node::Number(match i128::try_from(v) {
+            Ok(int) => int.into(),
+            Err(_) => (v as f64).into(),
+        }))
+    }
+
     fn visit_f64<E>(self, v: f64) -> Result<Node, E> {
         Ok(Node::Number(v.into()))
     }

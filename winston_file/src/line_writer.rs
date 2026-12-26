@@ -5,9 +5,11 @@ use std::io::{self, ErrorKind, Write};
 ///
 /// Nothing is held back for batching: when a call returns `Ok`, its bytes are
 /// normally with the operating system. The exception is a device that takes
-/// part of a call and then fails, such as a full disk. The rest is kept and
-/// goes out ahead of the next write, so the line that was cut is completed
-/// rather than run into another.
+/// part of a call and then fails, such as a full disk. [`append`](Self::append)
+/// keeps the rest, which goes out ahead of the next write, so the line that was
+/// cut is completed rather than run into another.
+/// [`append_all`](Self::append_all) reports the failure and keeps only the
+/// newline that ends the cut line.
 #[doc(hidden)]
 pub struct LineWriter<W: Write = File> {
     out: W,
@@ -35,6 +37,20 @@ impl<W: Write> LineWriter<W> {
         }
         self.unwritten.extend_from_slice(&lines[written..]);
         Ok(())
+    }
+
+    /// Append `lines`, which must end at a line boundary, for a caller that
+    /// keeps its copy until all of them are written.
+    ///
+    /// `Err` means some of `lines` may be in the file and none of the rest is
+    /// held. A line that was cut short is ended before anything follows it.
+    pub fn append_all(&mut self, lines: &[u8]) -> io::Result<()> {
+        self.drain()?;
+        let (written, result) = write_from(&mut self.out, lines);
+        if result.is_err() && lines[..written].last().is_some_and(|&b| b != b'\n') {
+            self.defer(b"\n");
+        }
+        result
     }
 
     /// Take `lines` without writing them, for a caller that has already
@@ -146,5 +162,35 @@ mod tests {
         writer.out.room = 100;
         writer.append(b"three\n").unwrap();
         assert_eq!(writer.out.content, b"one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn a_cut_append_all_keeps_only_the_end_of_the_cut_line() {
+        let mut writer = writer(6);
+        assert!(writer.append_all(b"one\ntwo\n").is_err());
+
+        writer.out.room = 100;
+        writer.append(b"three\n").unwrap();
+        assert_eq!(writer.out.content, b"one\ntw\nthree\n");
+    }
+
+    #[test]
+    fn an_append_all_cut_between_lines_adds_no_blank_line() {
+        let mut writer = writer(4);
+        assert!(writer.append_all(b"one\ntwo\n").is_err());
+
+        writer.out.room = 100;
+        writer.append(b"three\n").unwrap();
+        assert_eq!(writer.out.content, b"one\nthree\n");
+    }
+
+    #[test]
+    fn a_refused_append_all_can_be_repeated_without_a_duplicate() {
+        let mut writer = writer(0);
+        assert!(writer.append_all(b"one\n").is_err());
+
+        writer.out.room = 100;
+        writer.append_all(b"one\n").unwrap();
+        assert_eq!(writer.out.content, b"one\n");
     }
 }

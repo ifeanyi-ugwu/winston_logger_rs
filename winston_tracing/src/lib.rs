@@ -309,8 +309,9 @@ impl SpanEvents {
 /// A [`tracing_subscriber::Layer`] that routes tracing events into a Winston [`Logger`].
 ///
 /// Span fields are collected and merged into every event that fires within the span,
-/// with child span fields overriding parent fields, and event fields and the event's
-/// source location overriding both.
+/// with child span fields overriding parent fields, and event fields overriding both.
+/// Span fields named `target`, `module_path`, `file` or `line` are left out, because
+/// those keys give the event's own source location.
 ///
 /// The logger's level is read for each entry, so a change made with
 /// [`Logger::configure`] applies from the next event. It limits this layer

@@ -13,13 +13,26 @@ use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, Transpor
 use crate::file_names::FileNames;
 use crate::log_files::{Claim, LogFiles};
 
+/// What [`DailyRotateFile::new`] takes. [`DailyRotateFile::builder`] fills in
+/// the defaults.
 pub struct DailyRotateFileOptions {
+    /// Name the files are built from. It may include a directory.
     pub filename: PathBuf,
+    /// [strftime pattern](chrono::format::strftime). A new file starts when its
+    /// output changes. It must include the year and every unit from there down to
+    /// the smallest one, and have no path separator.
     pub date_pattern: String,
+    /// Files to keep, counting the current one. Empty files are not counted, and
+    /// are deleted once their date has passed.
     pub max_files: Option<u32>,
+    /// Bytes at which a new file starts. A larger entry gets a file of its own.
     pub max_size: Option<u64>,
+    /// Directory `filename` is resolved in, the working directory if `None`. An
+    /// absolute `filename` ignores it.
     pub dirname: Option<PathBuf>,
+    /// Compress a file with gzip once it is rotated.
     pub zipped_archive: bool,
+    /// Take dates in UTC in place of local time.
     pub utc: bool,
 }
 
@@ -34,7 +47,8 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 ///
 /// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
 /// rest is held in memory and goes out ahead of the next write, and a crash
-/// before then loses it.
+/// before then loses it. An ingest handle instead returns an error and keeps
+/// none of the batch, part of which may be in the files.
 ///
 /// A new file is started when the rendered date changes, when the entry would
 /// take a file that is not empty to `max_size`, or when the file was deleted or
@@ -50,10 +64,20 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 ///
 /// Give each logger its own filename, and each process too if `max_files` is set
 /// or files are shipped. Retention and shipping treat a file that another logger
-/// or process is writing to as rotated, and can delete it.
+/// or process is writing to as rotated, and can delete it. An empty file is
+/// spared until its date has passed.
 pub struct DailyRotateFile {
     active: Arc<Mutex<ActiveFile>>,
     files: Arc<LogFiles>,
+}
+
+/// What a write owes its caller when the device takes only part of it.
+#[derive(Clone, Copy)]
+enum Delivery {
+    /// The call is accepted and the writer holds the rest.
+    Accept,
+    /// The call fails and nothing is held, since the caller keeps its copy.
+    Confirm,
 }
 
 struct ActiveFile {
@@ -108,9 +132,14 @@ impl DailyRotateFile {
 }
 
 impl ActiveFile {
-    /// Write `lines`, rotating wherever one is due. `Err` means none of them was
-    /// taken.
-    fn write(&mut self, lines: impl IntoIterator<Item = String>) -> std::io::Result<()> {
+    /// Write `lines`, rotating wherever one is due. Under [`Delivery::Accept`],
+    /// `Err` means none of them was taken. Under [`Delivery::Confirm`], some of
+    /// them may be in the files.
+    fn write(
+        &mut self,
+        lines: impl IntoIterator<Item = String>,
+        delivery: Delivery,
+    ) -> std::io::Result<()> {
         let now = Utc::now();
         let date = self.files.names().date(&now);
         // The retention of another process can delete the file, and a later one
@@ -134,7 +163,7 @@ impl ActiveFile {
                     .max_size
                     .is_some_and(|max| size + length >= max);
             if (full || self.date != date)
-                && self.write_chunk(&mut chunk, &mut delivered)?
+                && self.write_chunk(&mut chunk, &mut delivered, delivery)?
                 && self.rotate(&now)
             {
                 size = 0;
@@ -142,20 +171,28 @@ impl ActiveFile {
             size += length;
             chunk.push_str(&line);
         }
-        self.write_chunk(&mut chunk, &mut delivered)?;
+        self.write_chunk(&mut chunk, &mut delivered, delivery)?;
         Ok(())
     }
 
     /// Move `chunk` to the file and return whether the file has all of it.
     ///
-    /// Once an earlier chunk of the same call was `delivered`, the call can no
-    /// longer be refused, and what does not fit stays with the writer.
-    fn write_chunk(&mut self, chunk: &mut String, delivered: &mut bool) -> std::io::Result<bool> {
-        if *delivered {
-            self.writer.defer(chunk.as_bytes());
-        } else {
-            self.writer.append(chunk.as_bytes())?;
-            *delivered = !chunk.is_empty();
+    /// Under [`Delivery::Accept`], once an earlier chunk of the same call was
+    /// `delivered`, the call can no longer be refused, and what does not fit
+    /// stays with the writer.
+    fn write_chunk(
+        &mut self,
+        chunk: &mut String,
+        delivered: &mut bool,
+        delivery: Delivery,
+    ) -> std::io::Result<bool> {
+        match delivery {
+            Delivery::Confirm => self.writer.append_all(chunk.as_bytes())?,
+            Delivery::Accept if *delivered => self.writer.defer(chunk.as_bytes()),
+            Delivery::Accept => {
+                self.writer.append(chunk.as_bytes())?;
+                *delivered = !chunk.is_empty();
+            }
         }
         chunk.clear();
         Ok(self.writer.drain().is_ok())
@@ -207,13 +244,14 @@ impl Transport for DailyRotateFile {
     const BATCHED: bool = true;
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-        self.active.lock().write([format!("{entry}\n")])?;
+        let line = format!("{entry}\n");
+        self.active.lock().write([line], Delivery::Accept)?;
         Ok(())
     }
 
     async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
         let lines = entries.iter().map(|entry| format!("{entry}\n"));
-        self.active.lock().write(lines)?;
+        self.active.lock().write(lines, Delivery::Accept)?;
         Ok(())
     }
 
@@ -254,7 +292,7 @@ impl DynIngestHandle for DailyRotateIngestHandle {
     ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
         Box::pin(async move {
             let lines = logs.iter().map(|log| format!("{}\n", log.to_flat_value()));
-            self.active.lock().write(lines)?;
+            self.active.lock().write(lines, Delivery::Confirm)?;
             Ok(())
         })
     }
@@ -273,7 +311,8 @@ impl DailyRotateRotationHandle {
     /// Paths of the rotated files, plain or `.gz`, oldest first by the date and
     /// index in their name. The active file is left out, and so is one that is
     /// being compressed, pruned or shipped at the moment. A file that another
-    /// process with the same filename is writing to is listed like any other.
+    /// process with the same filename is writing to is listed like any other,
+    /// unless it is empty: an empty file is left out until its date has passed.
     ///
     /// A listed file can still be compressed or pruned before the caller opens
     /// it. `ship_rotated_files` reserves each file against that.
@@ -438,7 +477,9 @@ mod tests {
         // A read-only descriptor stands in for a full disk: every write fails.
         active.writer = LineWriter::new(File::open(&log_file).unwrap());
         active.writer.defer(b"accepted\n");
-        assert!(active.write(["refused\n".to_owned()]).is_err());
+        assert!(active
+            .write(["refused\n".to_owned()], Delivery::Accept)
+            .is_err());
         assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
 
         assert_eq!(active.files.active(), log_file);
