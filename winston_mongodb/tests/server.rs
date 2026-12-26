@@ -462,6 +462,12 @@ async fn a_language_is_refused_by_a_plain_text_index_alone() {
                     written.unwrap_or_else(|e| panic!("{version} own={own}: {e}"));
                 }
             }
+            if own {
+                let reserved = info("a").with_meta("winston_text_language", "rust");
+                let err = transport.log_batch(vec![entry(reserved)]).await;
+                let err = err.unwrap_err();
+                assert!(rejected(&err)[0].1.contains("17262"), "{version}: {err}");
+            }
         }
     }
 }
@@ -547,7 +553,21 @@ async fn an_expired_entry_is_deleted() {
         }
 
         expiring(3600).ensure_indexes().await.unwrap();
-        expiring(7200).ensure_indexes().await.unwrap_err();
+        for other in [expiring(7200), server.transport()] {
+            let err = other.ensure_indexes().await.unwrap_err();
+            assert!(
+                err.to_string().contains("Error code 85"),
+                "{version}: {err}"
+            );
+        }
+
+        server.logs().drop().await.unwrap();
+        server.transport().ensure_indexes().await.unwrap();
+        let err = expiring(3600).ensure_indexes().await.unwrap_err();
+        assert!(
+            err.to_string().contains("Error code 85"),
+            "{version}: {err}"
+        );
     }
 }
 

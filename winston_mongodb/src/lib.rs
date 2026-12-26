@@ -194,6 +194,9 @@ impl MongoDBTransportBuilder {
     ///
     /// Within it, a transport opened from a connection string looks for a usable
     /// server for 5 s, unless the string sets `serverSelectionTimeoutMS`.
+    ///
+    /// Leave room for the largest batch on the slowest link. A batch that takes
+    /// longer than this fails on every attempt and may never complete.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.connection.write_timeout = timeout;
         self
@@ -239,6 +242,10 @@ impl MongoDBTransportBuilder {
     ///
     /// MongoDB allows one text index per collection and refuses this one beside
     /// another.
+    ///
+    /// The index reads a document's language from the key
+    /// `winston_text_language`. An entry with metadata of that name is rejected
+    /// (code 17262) unless the value is a language MongoDB knows.
     pub fn text_index(mut self, create: bool) -> Self {
         self.connection.text_index = create;
         self

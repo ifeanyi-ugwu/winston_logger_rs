@@ -81,7 +81,8 @@ together in the next one. There is no delay and no setting for it.
 
 **Failures.** A write fails after 10 s without an answer (`write_timeout`), and finding
 no server fails after 5 s unless the connection string sets
-`serverSelectionTimeoutMS`. The transport itself does not retry. Wrap it in `Retry` to
+`serverSelectionTimeoutMS`. A batch that always takes longer than `write_timeout`, over a
+slow link for example, never completes: each retry starts it again. The transport itself does not retry. Wrap it in `Retry` to
 ride out an outage. A retried batch is stored once, even if the first attempt stored
 part of it, as long as the retry comes within the `retry_window` of 60 s. Keep that
 above the `Retry` limit plus the write timeout. If `Retry` gives up and an equal entry is
@@ -118,7 +119,10 @@ it, and with that index MongoDB rejects entries whose `language` metadata is not
 language it knows. Drop it with `db.logs.dropIndex("message_text")` if you do not use it.
 
 **Entries are kept forever** unless you set `expire_after`. MongoDB then deletes each
-document that long after its `timestamp`.
+document that long after its `timestamp`. The setting has no effect on a collection that
+already has a `timestamp_1` index without it, such as one made by an earlier run: the
+server refuses the change (code 85), and only `ensure_indexes()` reports that. Drop the
+index first with `db.logs.dropIndex("timestamp_1")`.
 
 **How an entry is stored.** Its metadata sits beside `timestamp`, `level` and
 `message`. Metadata under one of those names, or `_id`, gets a prefix: `meta_level`,
