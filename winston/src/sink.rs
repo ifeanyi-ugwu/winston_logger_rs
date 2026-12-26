@@ -124,14 +124,19 @@ pub struct Fanout<E> {
 }
 
 impl<E> Fanout<E> {
+    /// Children are offered each entry in the order given. Every child but the last
+    /// receives a clone. The set is fixed once built, and an empty one accepts and
+    /// discards every entry.
     pub fn new(sinks: Vec<Arc<dyn Sink<E>>>) -> Self {
         Self { sinks }
     }
 
+    /// The number of child sinks, closed ones included. It does not count entries.
     pub fn len(&self) -> usize {
         self.sinks.len()
     }
 
+    /// Whether there are no child sinks, so that offered entries go nowhere.
     pub fn is_empty(&self) -> bool {
         self.sinks.is_empty()
     }
@@ -226,6 +231,14 @@ pub struct Formatted<S> {
 }
 
 impl<S> Formatted<S> {
+    /// Use it to format entries when composing sinks without a
+    /// [`Logger`](crate::Logger), which applies formats itself.
+    ///
+    /// `format` runs both its transforms and its finalizer on every offer, on the
+    /// offering thread. With `None`, a text sink such as [`WriteSink`] writes
+    /// `info message {"key":1}`, the metadata alone being JSON. Several sinks can share one
+    /// pipeline through the `Arc`, but each `Formatted` renders separately. To render
+    /// once for several destinations, wrap a [`Fanout`] in one `Formatted`.
     pub fn new(format: Option<Arc<FormatPipeline>>, inner: S) -> Self {
         Self { format, inner }
     }
@@ -275,6 +288,10 @@ pub struct WriteSink<W> {
 }
 
 impl<W: io::Write + Send> WriteSink<W> {
+    /// The sink owns `writer` and guards it with a mutex, so the writer does not need
+    /// `Sync`. Use it as a [`Sink`], or attach it to a
+    /// [`Logger`](crate::Logger) with
+    /// [`LoggerTransport::from_sink`](crate::LoggerTransport::from_sink).
     pub fn new(writer: W) -> Self {
         Self {
             writer: Mutex::new(Some(writer)),

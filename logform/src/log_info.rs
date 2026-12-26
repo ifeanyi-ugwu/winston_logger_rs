@@ -8,16 +8,38 @@ use std::{fmt, str::FromStr};
 #[cfg(feature = "serde")]
 use std::io::Result as IoResult;
 
+/// One log entry: a level, a message and ordered metadata. Transforms take and
+/// return it.
+///
+/// The struct is `#[non_exhaustive]`, so other crates build it with
+/// [`new`](LogInfo::new), [`from_parts`](LogInfo::from_parts) or
+/// [`log_info!`](crate::log_info) instead of a struct literal. The fields can be
+/// read and assigned.
+///
+/// [`Display`](fmt::Display) writes `level message {json metadata}`, or
+/// `level message` when there is no metadata.
+/// [`FromStr`](#impl-FromStr-for-LogInfo) does not read that form back, because
+/// its text form needs `[LEVEL]`.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct LogInfo {
+    /// The level name, free text that this type neither validates nor normalises.
+    /// `colorize` can wrap it in ANSI escape codes, so compare levels before that
+    /// step.
     pub level: String,
+    /// The message text. `align`, `pad_levels` and `label` can prefix it, and
+    /// `colorize` can wrap it in ANSI escape codes.
     pub message: String,
+    /// Structured fields, in insertion order. An entry named `level` or `message`
+    /// is stored here but never replaces the field of that name; see
+    /// [`extra_meta`](LogInfo::extra_meta).
     pub meta: Meta,
 }
 
 impl LogInfo {
+    /// An entry with empty metadata. Add fields with
+    /// [`with_meta`](LogInfo::with_meta).
     pub fn new<L: Into<String>, M: Into<String>>(level: L, message: M) -> Self {
         Self {
             level: level.into(),
@@ -26,6 +48,9 @@ impl LogInfo {
         }
     }
 
+    /// An entry with metadata that is already built. A `HashMap<String, Value>` is
+    /// accepted, but its entry order is arbitrary; collect into [`Meta`] from an
+    /// ordered source to choose the order.
     pub fn from_parts<L, M>(level: L, message: M, meta: impl Into<Meta>) -> Self
     where
         L: Into<String>,
@@ -38,6 +63,13 @@ impl LogInfo {
         }
     }
 
+    /// Sets a metadata field and returns the entry. An existing key keeps its
+    /// position and takes the new value.
+    ///
+    /// A `None` value, a NaN or an infinite float is stored as JSON null, and the
+    /// key is still present. For a type that only implements `Serialize`, convert
+    /// it with `serde_json::to_value` first. With only a `&mut LogInfo`, use
+    /// [`meta.insert`](Meta::insert).
     pub fn with_meta<K, V>(mut self, key: K, value: V) -> Self
     where
         K: Into<MetaKey>,
@@ -47,6 +79,9 @@ impl LogInfo {
         self
     }
 
+    /// Removes a metadata field, if present, and returns the entry. The remaining
+    /// fields keep their order. The `level` and `message` fields of the entry are
+    /// not affected.
     pub fn without_meta<K: AsRef<str>>(mut self, key: K) -> Self {
         self.meta.remove(key.as_ref());
         self
@@ -136,6 +171,14 @@ impl LogInfo {
             .filter(|(key, _)| *key != "level" && *key != "message")
     }
 
+    /// The nested object `{"level", "message", "meta": {...}}`, built from clones
+    /// of the values. `meta` is present even when empty, and it keeps entries named
+    /// `level` or `message`, which [`to_flat_value`](LogInfo::to_flat_value) drops.
+    /// [`from_value`](LogInfo::from_value) reads it back.
+    ///
+    /// Metadata keys come out sorted unless the build enables serde_json's
+    /// `preserve_order` feature. A round trip can therefore reorder them, and the
+    /// two [`Meta`] values then compare unequal.
     pub fn to_value(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("level".to_string(), Value::String(self.level.clone()));
@@ -164,6 +207,23 @@ impl LogInfo {
     }
 }
 
+/// Builds a [`LogInfo`] from a level name, a message and optional `key = value`
+/// pairs. It only builds the entry and does not log it.
+///
+/// The level is a plain identifier that becomes the level string; it is not
+/// checked against any level set. The message is any `Into<String>` and takes no
+/// format arguments, so use `format!` for those. Each value is any
+/// `Into<serde_json::Value>`. Keys are plain identifiers; use
+/// [`with_meta`](LogInfo::with_meta) for a key such as `"user.id"` or
+/// `"request-id"`. A repeated key keeps the last value.
+///
+/// ```
+/// use logform::log_info;
+///
+/// let entry = log_info!(warn, "disk almost full", free_mb = 120);
+/// assert_eq!(entry.level, "warn");
+/// assert_eq!(entry.meta["free_mb"], 120);
+/// ```
 #[macro_export]
 macro_rules! log_info {
     // Without metadata

@@ -1,5 +1,11 @@
+//! Ten levels for command-line programs, including `prompt`, `input` and
+//! `help`.
+
 use std::collections::HashMap;
 
+/// Severity ranks from `error` (0, most severe) to `silly` (9): `error`,
+/// `warn`, `help`, `data`, `info`, `debug`, `prompt`, `verbose`, `input`,
+/// `silly`.
 pub fn levels() -> HashMap<String, usize> {
     HashMap::from([
         ("error".to_string(), 0),
@@ -15,6 +21,9 @@ pub fn levels() -> HashMap<String, usize> {
     ])
 }
 
+/// A colour name for each level of [`levels`]: `error` red, `warn` yellow,
+/// `info` green, `debug` blue, `silly` magenta, `help` and `verbose` cyan,
+/// `data`, `prompt` and `input` grey.
 pub fn colors() -> HashMap<String, String> {
     HashMap::from([
         ("error".to_string(), "red".to_string()),

@@ -1,3 +1,12 @@
+//! Ready-made level tables and colour tables, keyed by level name.
+//!
+//! In each level table a lower number is more severe. Each call builds a new
+//! `HashMap`, so iteration order is arbitrary.
+//!
+//! [`colorize`](crate::colorize), [`pad_levels`](crate::pad_levels) and
+//! [`cli`](crate::cli) default to the names of the [`mod@cli`] and
+//! [`rust`] sets combined. [`syslog`] is not part of those defaults.
+
 use std::collections::HashMap;
 
 pub mod cli;

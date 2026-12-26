@@ -12,6 +12,11 @@ impl Format<LogInfo> for AlignFormat {
     }
 }
 
+/// Puts one tab before the message.
+///
+/// Only the start of the message gets the tab, not each line of a multi-line
+/// message, and each application adds another. To line messages up after levels
+/// of different length, use [`pad_levels`](crate::pad_levels).
 pub fn align() -> AlignFormat {
     AlignFormat
 }

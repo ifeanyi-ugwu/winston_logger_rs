@@ -1,5 +1,9 @@
+//! The five level names of the Rust `log` and `tracing` crates, in lowercase.
+
 use std::collections::HashMap;
 
+/// Severity ranks: `error` 0 (most severe), `warn` 1, `info` 2, `debug` 3,
+/// `trace` 4.
 pub fn levels() -> HashMap<String, usize> {
     HashMap::from([
         ("error".to_string(), 0),
@@ -10,6 +14,8 @@ pub fn levels() -> HashMap<String, usize> {
     ])
 }
 
+/// A colour name for each level of [`levels`]: `error` red, `warn` yellow,
+/// `info` green, `debug` blue, `trace` magenta.
 pub fn colors() -> HashMap<String, String> {
     HashMap::from([
         ("error".to_string(), "red".to_string()),

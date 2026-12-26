@@ -1,3 +1,47 @@
+//! A transport that appends log entries to one file, which can be queried back.
+//!
+//! The file grows without limit, and a query reads it from the start. For a new
+//! file per day or per size, use `winston_daily_rotate_file`.
+//!
+//! [`FileTransport`] is the transport, which `winston` re-exports as
+//! `winston::transports::File`. Its docs cover durability and the limits on sharing
+//! a file between processes. To query it through a `Logger`, register it with
+//! `LoggerTransport::queryable`.
+//!
+//! [`FileTransport::rotate_handle`] gives a [`FileRotateHandle`], which renames the
+//! file and drains the old one as a [`FileDrain`]. Take it before the logger takes
+//! the transport. [`FileSource`] reads any JSON-lines log, including one that no
+//! transport wrote.
+//!
+//! Queries see only JSON lines with string `level` and `message` fields.
+//! [`LogQuery::new`](winston_transport::LogQuery::new) selects the 50 newest
+//! entries of the last 24 hours, so an entry without a `timestamp` field falls
+//! outside it. A format such as `timestamp().finalize(json())` provides all three.
+//! [`LogQuery::all`](winston_transport::LogQuery::all) has no time window.
+//!
+//! ```
+//! use logform::{json, timestamp, FinalizeExt, LogInfo};
+//! use winston_file::FileTransport;
+//! use winston_transport::{LogQuery, Queryable, Transport};
+//!
+//! # futures::executor::block_on(async {
+//! let path = std::env::temp_dir().join("winston-file-docs.log");
+//! # let _ = std::fs::remove_file(&path);
+//! let mut file = FileTransport::builder().filename(&path).try_build()?;
+//!
+//! let format = timestamp().finalize(json());
+//! let entry = LogInfo::new("warn", "disk space low");
+//! file.log(format.apply(entry).unwrap()).await?;
+//!
+//! let query = LogQuery::new().levels(vec!["warn"]);
+//! let mut found = file.query_handle().query(&query)?;
+//! assert_eq!(found.next_dyn().await?.unwrap().message, "disk space low");
+//! file.close().await?;
+//! # std::fs::remove_file(&path)?;
+//! # Ok::<(), winston_transport::TransportError>(())
+//! # }).unwrap();
+//! ```
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -86,10 +130,18 @@ pub fn is_in_place(file: &File, path: &Path) -> io::Result<bool> {
     is_at(file, path).or_else(|_| is_deleted(file).map(|deleted| !deleted))
 }
 
+/// What [`FileTransport::new`] takes. [`FileTransport::builder`] is the other way
+/// to give the same setting.
 pub struct FileTransportOptions {
+    /// The file to append to. It is created if missing, but its directory must already
+    /// exist. A relative path is resolved against the working directory once, when the
+    /// transport is created.
     pub filename: PathBuf,
 }
 
+/// Builds a [`FileTransport`]. The filename is the only setting and is required.
+/// Finish with [`try_build`](Self::try_build), which returns errors, or
+/// [`build`](Self::build), which panics on them.
 pub struct FileTransportBuilder {
     filename: Option<PathBuf>,
 }
@@ -101,10 +153,14 @@ impl Default for FileTransportBuilder {
 }
 
 impl FileTransportBuilder {
+    /// A builder with no filename. Building it as it is fails.
     pub fn new() -> Self {
         Self { filename: None }
     }
 
+    /// Required. The file to append to, as in [`FileTransportOptions::filename`].
+    /// Nothing is checked or opened before the build, where an empty path is an
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) error.
     pub fn filename<T: Into<PathBuf>>(mut self, filename: T) -> Self {
         self.filename = Some(filename.into());
         self
@@ -186,6 +242,7 @@ impl FileTransport {
         })
     }
 
+    /// The same as [`FileTransportBuilder::new`]. Nothing is opened yet.
     pub fn builder() -> FileTransportBuilder {
         FileTransportBuilder::new()
     }

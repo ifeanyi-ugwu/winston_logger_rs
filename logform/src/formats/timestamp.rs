@@ -22,6 +22,8 @@ pub struct InvalidTimestampFormat {
 }
 
 impl InvalidTimestampFormat {
+    /// The rejected pattern, as given to
+    /// [`with_format`](crate::Timestamp::with_format).
     pub fn format(&self) -> &str {
         &self.format
     }
@@ -52,6 +54,8 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    /// The default form in UTC with no alias, the same as
+    /// [`timestamp()`](crate::timestamp).
     pub fn new() -> Self {
         Self::default()
     }
@@ -67,11 +71,20 @@ impl Timestamp {
         Ok(self)
     }
 
+    /// Also write the value under `alias`, keeping `timestamp`.
+    ///
+    /// The alias copies whatever `timestamp` holds, including a value the entry
+    /// already carried, and overwrites an existing entry under that key. A second
+    /// call replaces the alias.
     pub fn with_alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
     }
 
+    /// Select the clock for both the default and custom forms; UTC unless set.
+    ///
+    /// In local time the default form ends in the offset, such as `+03:00`, or `Z`
+    /// when the offset is zero. A `timestamp` the entry keeps is not converted.
     pub fn with_timezone(mut self, zone: TimeZone) -> Self {
         self.zone = zone;
         self
@@ -142,6 +155,8 @@ impl Format<LogInfo> for Timestamp {
     }
 }
 
+/// Adds a `timestamp` entry, by default RFC 3339 in UTC with milliseconds.
+/// [`Timestamp`] describes the options and when an existing value is kept.
 pub fn timestamp() -> Timestamp {
     Timestamp::new()
 }

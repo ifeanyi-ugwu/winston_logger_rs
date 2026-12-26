@@ -4,23 +4,71 @@ use record_filter::{field, Filter, Pattern};
 use std::fmt;
 use std::str::FromStr;
 
+/// Which stored entries a query returns, and in what order.
+///
+/// Start from [`new`](LogQuery::new) or [`all`](LogQuery::all) and chain the
+/// setters. [`default`](LogQuery::default) is `new`, so it selects the 50 newest
+/// entries of the last 24 hours, not everything.
+///
+/// An entry is selected when it meets every condition: the time window, `levels`,
+/// `search_term` and `filter`. The selected entries are put in `order`, `start` of
+/// them are passed over, at most `limit` are returned, and `fields` trims each one.
+/// A condition can therefore use a field that `fields` leaves out.
+///
+/// This type only describes a query. The transport's query handle applies it, and
+/// the Logger does no filtering of its own.
+///
+/// ```
+/// use winston_transport::LogQuery;
+///
+/// let query = LogQuery::new()
+///     .levels(vec!["error"])
+///     .from("-2 hours")?
+///     .search_term("(?i)timeout")?
+///     .limit(20);
+/// # Ok::<(), winston_transport::QueryError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct LogQuery {
+    /// Earliest timestamp, inclusive. `None` sets no lower bound. When either bound
+    /// is set, an entry without a readable `timestamp` in its meta is left out.
     pub from: Option<DateTime<Utc>>,
+    /// Latest timestamp, inclusive. `None` sets no upper bound.
+    /// [`new`](LogQuery::new) sets it to the time the query is built.
     pub until: Option<DateTime<Utc>>,
+    /// Most entries to return, counted after `start`. `None` is no limit, and
+    /// `Some(0)` selects none.
     pub limit: Option<usize>,
+    /// Number of matching entries to pass over, in `order`, before the first one
+    /// returned. `None` is the same as 0.
     pub start: Option<usize>,
+    /// Order of the results, which also decides the entries that `start` and `limit`
+    /// pick.
     pub order: Order,
+    /// Select entries at any of these levels; empty selects every level. Names are
+    /// compared exactly, case included. This is not a threshold: `warn` does not
+    /// include `error`.
     pub levels: Vec<String>,
+    /// Fields to keep in each returned entry; empty keeps all. A name is matched
+    /// whole against `level`, `message` and the top-level meta keys, so a dotted path
+    /// into nested meta selects nothing. An unlisted `level` or `message` comes back
+    /// as an empty string. Unlisted meta is removed, `timestamp` included.
     pub fields: Vec<String>,
     /// Matched against `message`.
     pub search_term: Option<Pattern>,
+    /// A further condition on `level`, `message` and meta, with nested meta named by
+    /// a dotted path such as `user.age` (see [`EntryView`](crate::EntryView)). `None`
+    /// adds no condition.
     pub filter: Option<Filter>,
 }
 
+/// Direction of a query's results by time, as the store keeps it. A store may take
+/// the order in which entries were written as their time order.
 #[derive(Debug, Clone)]
 pub enum Order {
+    /// Oldest first. A limit keeps the oldest matches.
     Ascending,
+    /// Newest first. A limit keeps the newest matches.
     Descending,
 }
 
@@ -41,8 +89,12 @@ impl FromStr for Order {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueryError {
+    /// Text that is not a time. Holds the input as given.
     Time(String),
+    /// An invalid regular expression. Holds the regex parser's explanation, which can
+    /// span several lines and, for a syntax error, quotes the pattern.
     SearchTerm(String),
+    /// Text that is not an order name. Holds the input as given.
     Order(String),
 }
 
@@ -61,6 +113,27 @@ impl std::error::Error for QueryError {}
 /// What [`LogQuery::from`] and [`LogQuery::until`] accept: a `DateTime<Utc>`,
 /// or text such as an RFC 3339 time or `yesterday`.
 pub trait IntoQueryTime {
+    /// Resolve to an instant. A `DateTime<Utc>` is returned as it is.
+    ///
+    /// Text is resolved once, against the clock at the call:
+    ///
+    /// - A relative time such as `1 hour ago`, `-1 hour` or `last week`, in lower
+    ///   case. Without a minus sign, `last` or `ago` it points to the future:
+    ///   `1 hour` is an hour ahead. A month counts as 30 days and a year as 365.
+    /// - `yesterday` is exactly 24 hours ago. `today` is the current instant, as `now`
+    ///   is. Neither is midnight.
+    /// - A weekday name is the midnight that starts today, if today is that day, or
+    ///   else the next such day. `monday` does not reach back to last Monday.
+    /// - A time alone, such as `12:30`, is that time today.
+    /// - A date alone means midnight. It depends on the machine's local time zone, as
+    ///   a date and time without an offset does; neither is read as UTC. Give an
+    ///   offset, as in `2024-01-01T00:00:00Z`, to name a fixed instant.
+    /// - `@` followed by seconds is a Unix time.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Time`] for text that does not parse, such as empty text,
+    /// `last tuesday` or `1000`.
     fn into_query_time(self) -> Result<DateTime<Utc>, QueryError>;
 }
 
@@ -119,11 +192,25 @@ impl LogQuery {
         }
     }
 
+    /// Set the earliest timestamp, inclusive, replacing any earlier one. The rest of
+    /// the query is kept, including the upper bound and limit of
+    /// [`new`](LogQuery::new). A `from` later than `until` is accepted and matches
+    /// nothing. [`IntoQueryTime::into_query_time`] lists the accepted text.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Time`] for text that does not parse.
     pub fn from<T: IntoQueryTime>(mut self, from: T) -> Result<Self, QueryError> {
         self.from = Some(from.into_query_time()?);
         Ok(self)
     }
 
+    /// Set the latest timestamp, inclusive, replacing any earlier one.
+    /// [`IntoQueryTime::into_query_time`] lists the accepted text.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Time`] for text that does not parse.
     pub fn until<T: IntoQueryTime>(mut self, until: T) -> Result<Self, QueryError> {
         self.until = Some(until.into_query_time()?);
         Ok(self)
@@ -135,21 +222,31 @@ impl LogQuery {
         self
     }
 
+    /// Pass over the first `start` matches; with [`limit`](method@LogQuery::limit) this
+    /// pages through results. Entries written between two reads shift the pages of a
+    /// descending query unless `until` is fixed. [`new`](LogQuery::new) fixes it, so
+    /// build the query once and reuse it for every page.
     pub fn start(mut self, start: usize) -> Self {
         self.start = Some(start);
         self
     }
 
+    /// Set the order of the results, which also decides the entries a limit keeps.
     pub fn order(mut self, order: Order) -> Self {
         self.order = order;
         self
     }
 
+    /// Replace the list of levels to select. Names are exact, not a threshold, and an
+    /// empty list selects every level.
     pub fn levels<S: Into<String>>(mut self, levels: Vec<S>) -> Self {
         self.levels = levels.into_iter().map(Into::into).collect();
         self
     }
 
+    /// Replace the list of fields to keep; see [`fields`](field@LogQuery::fields) for
+    /// how names match. Leave it empty when the source is deleted after the read,
+    /// since only the listed part of each entry is returned.
     pub fn fields<S: Into<String>>(mut self, fields: Vec<S>) -> Self {
         self.fields = fields.into_iter().map(Into::into).collect();
         self
@@ -163,6 +260,10 @@ impl LogQuery {
         Ok(self)
     }
 
+    /// Set the filter, replacing an earlier one. To require or allow several
+    /// conditions, join them with `&` or `|` first. The filter applies together with
+    /// `levels` and `search_term`. Build one with
+    /// [`record_filter::field`](crate::record_filter::field).
     pub fn filter(mut self, filter: Filter) -> Self {
         self.filter = Some(filter);
         self

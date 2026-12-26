@@ -190,9 +190,17 @@ fn is_permanent_status(status: u16) -> bool {
 /// Adjusts the `reqwest` client the transport builds.
 type ConfigureClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>;
 
+/// The settings [`HttpTransport::new`] takes. [`HttpTransport::builder`] fills the
+/// same fields and needs only those that differ from the default.
 #[derive(Clone)]
 pub struct HttpTransportOptions {
+    /// The endpoint every entry is POSTed to, as an absolute `http` or `https` URL.
+    /// Redirects are not followed, so give the final address.
     pub url: String,
+    /// Headers sent with every request, such as an API key. `Content-Type` is
+    /// `application/json` unless this map sets its own, which is then the only one
+    /// sent. Names and values are not checked at build: an invalid one makes every
+    /// write fail with a permanent error.
     pub headers: Option<HashMap<String, String>>,
     /// Timeout for each request. Defaults to 10 seconds. It is applied after
     /// [`configure_client`](HttpTransportOptions::configure_client), so a timeout
@@ -332,6 +340,18 @@ impl Sender {
     }
 }
 
+/// Sends entries to an HTTP endpoint as JSON. The [crate docs](crate) describe the
+/// wire format, the runtime it needs and its errors.
+///
+/// It sends the structured entry, not the line a format rendered. It is
+/// [`Medium::Remote`], so by default a full queue drops the newest entry. Entries
+/// that wait in the queue go out together, up to 64 in one request. A failed request
+/// is not retried here; wrap the transport in [`Retry`](winston_transport::Retry) for
+/// that.
+///
+/// It is [`Ingestible`] but has no query handle. An ingest handle shares the
+/// client, headers and runtime, sends each batch as one request and sends nothing
+/// for an empty one.
 pub struct HttpTransport {
     sender: Sender,
 }
@@ -372,6 +392,17 @@ impl Error for BuildError {
 }
 
 impl HttpTransport {
+    /// Builds a transport from `options`. [`builder`](Self::builder) reaches the same
+    /// result.
+    ///
+    /// Nothing is sent. The transport keeps the tokio runtime that is current, if
+    /// there is one. None is needed for this call; see the
+    /// [runtime requirement](crate#runtime-requirement).
+    ///
+    /// # Errors
+    ///
+    /// A [`BuildError`] if the URL is empty, does not parse or is not `http` or
+    /// `https`, or if the client cannot be built.
     pub fn new(options: HttpTransportOptions) -> Result<Self, BuildError> {
         if options.url.is_empty() {
             return Err(BuildError::MissingUrl);
@@ -406,6 +437,7 @@ impl HttpTransport {
         })
     }
 
+    /// Starts a builder. Only [`url`](HttpTransportBuilder::url) is required.
     pub fn builder() -> HttpTransportBuilder {
         HttpTransportBuilder::new()
     }
@@ -451,6 +483,8 @@ impl DynIngestHandle for HttpIngestHandle {
     }
 }
 
+/// Settings for an [`HttpTransport`], from [`HttpTransport::builder`]. Nothing is
+/// checked until [`build`](Self::build).
 pub struct HttpTransportBuilder {
     options: HttpTransportOptions,
 }
@@ -462,6 +496,9 @@ impl Default for HttpTransportBuilder {
 }
 
 impl HttpTransportBuilder {
+    /// A builder with no URL, no extra headers, a 10 s timeout and the `reqwest`
+    /// client's defaults, except that redirects are off. The same as
+    /// [`HttpTransport::builder`].
     pub fn new() -> Self {
         Self {
             options: HttpTransportOptions {
@@ -473,16 +510,25 @@ impl HttpTransportBuilder {
         }
     }
 
+    /// Sets the [endpoint](HttpTransportOptions::url). Required.
     pub fn url(mut self, url: &str) -> Self {
         self.options.url = url.to_string();
         self
     }
 
+    /// Sets the [headers](HttpTransportOptions::headers) of every request. A second
+    /// call replaces the whole map.
     pub fn headers(mut self, headers: HashMap<String, String>) -> Self {
         self.options.headers = Some(headers);
         self
     }
 
+    /// The longest each request may take, 10 s by default. It limits one attempt, not
+    /// the total across retries, and replaces a timeout set in
+    /// [`configure_client`](Self::configure_client). Keep it well below the
+    /// [`Retry`](winston_transport::Retry) limit, for the reason under
+    /// [errors](crate#errors). The endpoint may have stored the entries of a request
+    /// that timed out.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.options.timeout = Some(timeout);
         self

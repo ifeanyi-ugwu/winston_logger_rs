@@ -23,6 +23,30 @@ impl Finalizer for Printf {
     }
 }
 
+/// Renders each entry with `template_fn`, for a layout the other terminal formats
+/// do not offer.
+///
+/// The closure sees the entry as the earlier transforms left it, so a colourized
+/// level includes its escape sequences. Its result is used as is, with nothing
+/// added or escaped. An empty string is still a rendered entry; to drop entries,
+/// use a [`Format`](crate::Format) that returns `None`.
+///
+/// Indexing with `info.meta["key"]` panics when the key is absent, so use `get`
+/// for optional metadata:
+///
+/// ```
+/// use logform::{printf, Finalizer, LogInfo};
+///
+/// let format = printf(|info| match info.meta.get("user") {
+///     Some(user) => format!("{} {} user={user}", info.level, info.message),
+///     None => format!("{} {}", info.level, info.message),
+/// });
+///
+/// let entry = LogInfo::new("info", "login");
+/// assert_eq!(format.finalize(&entry).unwrap(), "info login");
+/// let entry = entry.with_meta("user", 7);
+/// assert_eq!(format.finalize(&entry).unwrap(), "info login user=7");
+/// ```
 pub fn printf<T>(template_fn: T) -> Printf
 where
     T: Fn(&LogInfo) -> String + Send + Sync + 'static,

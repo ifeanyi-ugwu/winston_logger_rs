@@ -82,6 +82,19 @@ impl Format<LogInfo> for Padder {
     }
 }
 
+/// Pads the start of the message, so that messages line up after levels of
+/// different length. The level itself is not changed.
+///
+/// The column is set by the longest known level: that level gets one filler
+/// character and shorter ones get more. By default the known levels are those of
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
+///
+/// - `with_levels(levels)` replaces the set of known levels.
+/// - `with_filler(filler)` replaces the default single space. A longer filler is
+///   repeated and cut to the width, and an empty one pads nothing.
+///
+/// A level outside the set is padded to the same column, with at least one filler
+/// character. Colour on the level is ignored when measuring it.
 pub fn pad_levels() -> Padder {
     Padder::new()
 }

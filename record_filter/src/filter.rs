@@ -12,9 +12,15 @@ use crate::{FieldPath, List, Literal, Ordered, Pattern, Record, ValueRef};
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Filter {
+    /// Every part matches. Evaluation is in order and stops at the first part
+    /// that does not.
     And(Vec<Filter>),
+    /// At least one part matches. Evaluation is in order and stops at the first
+    /// part that does.
     Or(Vec<Filter>),
+    /// Matches exactly when the inner filter does not.
     Not(Box<Filter>),
+    /// A [`Test`] on the values the path reaches.
     Field(FieldPath, Test),
 }
 
@@ -31,25 +37,42 @@ pub enum Test {
     Exists,
     /// `Null` matches an explicit null and not a missing field.
     Eq(Literal),
+    /// Equal to any of the literals. An empty list holds for nothing.
     In(Vec<Literal>),
+    /// The value orders against the bound as the [`CmpOp`] says. The value is the
+    /// left operand, so `Gt` with a bound of 5 means `value > 5`.
     Cmp(CmpOp, Ordered),
+    /// A string with this prefix, case-sensitively.
     StartsWith(String),
+    /// A string with this suffix, case-sensitively.
     EndsWith(String),
+    /// A string with this substring, case-sensitively.
     Contains(String),
+    /// A string in which the pattern is found anywhere.
     Regex(Pattern),
     /// One value within both bounds, inclusive.
     Between(Ordered, Ordered),
 }
 
+/// How a value must order against the bound of a [`Test::Cmp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
+    /// Greater than the bound.
     Gt,
+    /// Greater than or equal to the bound.
     Gte,
+    /// Less than the bound.
     Lt,
+    /// Less than or equal to the bound.
     Lte,
 }
 
 impl Filter {
+    /// Evaluates the filter against `record` in memory. There is no error case: a
+    /// test on a missing field or a mismatched type is false.
+    ///
+    /// A [`serde_json::Value`] can be passed directly. One that is not an object
+    /// has no keys, so a top-level array is not entered.
     pub fn matches(&self, record: &dyn Record) -> bool {
         match self {
             Filter::And(parts) => parts.iter().all(|part| part.matches(record)),

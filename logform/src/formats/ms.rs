@@ -49,6 +49,18 @@ impl Format<LogInfo> for MsFormat {
     }
 }
 
+/// Adds `ms`, the time since the previous entry through this instance, as a
+/// string such as `+250ms`. The first entry reads `+0ms`.
+///
+/// The value is in whole milliseconds, truncated, and is never converted to a
+/// larger unit. An existing `ms` entry is overwritten. The time is measured on a
+/// monotonic clock when the entry is formatted, not from its `timestamp`.
+///
+/// Each call to `ms()` has its own state, so an instance shared between loggers
+/// or threads measures across all of them. End the pipeline with
+/// [`finalize`](crate::FinalizeExt::finalize): a global format chained into its
+/// terminal runs once per rendering transport and measures from the previous
+/// transport's call.
 pub fn ms() -> MsFormat {
     MsFormat::new()
 }

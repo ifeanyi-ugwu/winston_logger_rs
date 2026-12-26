@@ -71,6 +71,10 @@ impl TransportError {
         }
     }
 
+    /// Whether the error was built with [`permanent`](TransportError::permanent),
+    /// also after rewrapping with [`other`](TransportError::other).
+    /// [`Retry`](crate::Retry) does not repeat such a call. The Logger treats both
+    /// kinds alike.
     pub fn is_permanent(&self) -> bool {
         self.permanent
     }
@@ -147,6 +151,13 @@ pub trait TransportEntry: Send + 'static {
     /// Whether the route must run its terminal format to produce this entry.
     const RENDERS: bool;
 
+    /// Build the value handed to the transport. The Logger's worker calls this for
+    /// each entry, before the `log` or `log_batch` that takes it. `FormattedEntry`
+    /// is passed whole, and `LogInfo` keeps `entry.info` alone.
+    ///
+    /// `entry.rendered` can be `None` even when [`RENDERS`](TransportEntry::RENDERS)
+    /// is `true`, such as when no format is set. When `RENDERS` is `false` it is
+    /// always `None`.
     fn from_formatted(entry: FormattedEntry) -> Self;
 }
 
@@ -315,6 +326,13 @@ pub trait Transport<E = FormattedEntry>: Send + 'static {
 /// `LoggerTransport::queryable` or the builder's `queryable_transport`. A plain
 /// registration of a `Queryable` transport is not queried.
 pub trait Queryable {
+    /// Make the handle that reads this transport's store.
+    ///
+    /// `LoggerTransport::queryable` calls it once, before the transport moves into its
+    /// worker, so no connection that the first `log` opens exists yet. It cannot fail:
+    /// report a store that will not open from [`DynQueryHandle::query`] or from the
+    /// source's first `next`. [`Retry`](crate::Retry) returns the wrapped
+    /// transport's handle, so queries are not retried.
     fn query_handle(&self) -> Box<dyn DynQueryHandle>;
 }
 
@@ -322,6 +340,12 @@ pub trait Queryable {
 /// another transport's query. A batch does not pass through the transport's
 /// queue. See [`proxy`](crate::proxy) for the copy and drain helpers.
 pub trait Ingestible {
+    /// Make the handle that writes batches to this transport's store.
+    ///
+    /// Take it before registering the transport, which the Logger then owns. A batch
+    /// written through it skips the Logger's level filtering, formatting and overflow
+    /// policy along with the queue. [`Retry`](crate::Retry) returns the wrapped
+    /// transport's handle, so a failed `ingest` is not retried.
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
 
@@ -330,6 +354,23 @@ pub trait Ingestible {
 /// streaming source over the underlying store, or fails if the store cannot be
 /// opened. A source that connects lazily reports that from its first `next`.
 pub trait DynQueryHandle: Send + Sync + 'static {
+    /// Open a new source, independent of earlier ones, over the entries that
+    /// `options` selects.
+    ///
+    /// The implementation applies all of `options`: the time window,
+    /// [`predicate`](LogQuery::predicate) (which covers levels, search term and filter
+    /// only), order, start, limit and fields. The Logger filters nothing afterwards.
+    /// The source is `'static`, so it takes copies of what it needs from `options`.
+    ///
+    /// The call is synchronous and runs on the caller's thread or task, so leave I/O
+    /// that has to be awaited to the source's `next`. The Logger does not flush before
+    /// a query, so entries still queued for the transport can be missing. It tries
+    /// [`query_sync`](DynQueryHandle::query_sync) first and does not call `query` when
+    /// that returns `Some`.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be opened.
     fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>>;
 
     /// Synchronous collect for in-memory transports. Returns all matching
@@ -377,6 +418,14 @@ pub trait DynIngestHandle: Send + Sync + 'static {
 /// Synchronous sources return a ready future; sources doing real I/O (a file
 /// read, a DB cursor step) `await` it inside `next`.
 pub trait QuerySource: Send + 'static {
+    /// The next matching entry, or `Ok(None)` once there are no more.
+    ///
+    /// # Errors
+    ///
+    /// Stop at the first `Err`. A later call may return `Ok(None)` although entries
+    /// were left unread, so a caller that carries on and then deletes the store loses
+    /// them. The Logger and the [`proxy`](crate::proxy) helpers stop there, and the
+    /// Logger discards what it had read from that transport.
     fn next(&mut self) -> impl Future<Output = TransportResult<Option<LogInfo>>> + Send;
 }
 
@@ -387,6 +436,9 @@ pub trait QuerySource: Send + 'static {
 /// handles can return `Box<dyn DynQuerySource>`. A blanket impl converts any
 /// `Q: QuerySource` automatically — implementers don't write this themselves.
 pub trait DynQuerySource: Send + 'static {
+    /// [`QuerySource::next`] for a `Box<dyn DynQuerySource>`, with the same results
+    /// and the same rule about errors. It boxes a future per call, so call `next` when
+    /// the concrete type is known.
     fn next_dyn(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = TransportResult<Option<LogInfo>>> + Send + '_>>;

@@ -42,6 +42,17 @@ impl Finalizer for PrettyPrinter {
     }
 }
 
+/// Renders the entry over several lines in the style of Node's `util.inspect`,
+/// for people to read. The output is not JSON: strings are in single quotes and
+/// plain keys are unquoted.
+///
+/// `with_colorize(true)` colours values by type: strings green, numbers blue,
+/// booleans yellow and `null` red. It is off by default. Metadata entries named
+/// `level` or `message` are omitted.
+///
+/// Control, invisible and bidirectional characters are escaped, so a value cannot
+/// add a line. Colour that [`colorize`](crate::colorize) wrote passes through in
+/// the level and message only. The [crate root](crate) has the escaping rules.
 pub fn pretty_print() -> PrettyPrinter {
     PrettyPrinter::new()
 }

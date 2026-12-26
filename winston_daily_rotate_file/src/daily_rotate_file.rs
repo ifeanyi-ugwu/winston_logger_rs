@@ -25,7 +25,8 @@ pub struct DailyRotateFileOptions {
     /// Files to keep, counting the current one. Empty files are not counted, and
     /// are deleted once their date has passed.
     pub max_files: Option<u32>,
-    /// Bytes at which a new file starts. A larger entry gets a file of its own.
+    /// Bytes at which a new file starts. An entry of that size or more gets a
+    /// file of its own.
     pub max_size: Option<u64>,
     /// Directory `filename` is resolved in, the working directory if `None`. An
     /// absolute `filename` ignores it.
@@ -46,9 +47,9 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// and `close` also wait for the disk.
 ///
 /// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
-/// rest is held in memory and goes out ahead of the next write, and a crash
-/// before then loses it. An ingest handle instead returns an error and keeps
-/// none of the batch, part of which may be in the files.
+/// rest is held in memory and goes out with the next write or `flush` that
+/// succeeds. A crash before then loses it. An ingest handle instead returns an
+/// error and keeps none of the batch, part of which may be in the files.
 ///
 /// A new file is started when the rendered date changes, when the entry would
 /// take a file that is not empty to `max_size`, or when the file was deleted or
@@ -90,6 +91,24 @@ struct ActiveFile {
 }
 
 impl DailyRotateFile {
+    /// Create the directory if it is missing, and a new file for the current date,
+    /// numbered past every one in use for that date. A relative path is resolved
+    /// against the working directory once, here.
+    ///
+    /// This also removes what an interrupted compression left behind and applies
+    /// `max_files`, so **building a transport can delete old files**. Nothing is
+    /// compressed before a rotation.
+    ///
+    /// Use this in place of the builder when the [`std::io::ErrorKind`] matters.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) if the filename does not end
+    /// in a UTF-8 file name or the
+    /// [date pattern](DailyRotateFileOptions::date_pattern) cannot be used. Otherwise
+    /// the I/O error from resolving a relative path, creating the directory, listing it
+    /// or creating the file. A failed cleanup or retention is reported on stderr and
+    /// does not fail the call.
     pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
         let now = Utc::now();
         let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
@@ -114,6 +133,7 @@ impl DailyRotateFile {
         })
     }
 
+    /// The same as [`DailyRotateFileBuilder::new`].
     pub fn builder() -> DailyRotateFileBuilder {
         DailyRotateFileBuilder::new()
     }
@@ -325,6 +345,11 @@ impl DailyRotateRotationHandle {
     }
 }
 
+/// Sets the options of a [`DailyRotateFile`]. Only the filename is required.
+///
+/// By default the date pattern is `%Y-%m-%d`, dates are local, the directory is the
+/// working directory, and nothing is compressed. Files have no size limit and old
+/// ones are kept. Nothing is checked or created before [`build`](Self::build).
 pub struct DailyRotateFileBuilder {
     filename: Option<PathBuf>,
     date_pattern: String,
@@ -342,6 +367,7 @@ impl Default for DailyRotateFileBuilder {
 }
 
 impl DailyRotateFileBuilder {
+    /// A builder with the [defaults](DailyRotateFileBuilder) and no filename.
     pub fn new() -> Self {
         Self {
             filename: None,
@@ -354,41 +380,87 @@ impl DailyRotateFileBuilder {
         }
     }
 
+    /// Required. The name the files are built from, to which the date and a number are
+    /// added: `app.log` gives `app.log.2026-01-31`, then `app.log_1.2026-01-31`. It
+    /// must end in a UTF-8 file name. It may include a directory, which is resolved
+    /// inside [`dirname`](Self::dirname), and an absolute path ignores `dirname`.
     pub fn filename<T: Into<PathBuf>>(mut self, filename: T) -> Self {
         self.filename = Some(filename.into());
         self
     }
 
+    /// The strftime pattern for the date in the name, `%Y-%m-%d` by default. It also
+    /// sets how often a file starts: `%Y-%m-%d_%H` gives one per hour.
+    /// [`DailyRotateFileOptions::date_pattern`] has the rules. In addition, `%p` must
+    /// accompany a 12-hour `%I`, and `%Z` needs [`utc`](Self::utc). A pattern that
+    /// breaks them fails at [`build`](Self::build).
     pub fn date_pattern<T: Into<String>>(mut self, pattern: T) -> Self {
         self.date_pattern = pattern.into();
         self
     }
 
+    /// The number of files to keep, counting the current one. By default all are kept.
+    /// This counts files, not days: with [`max_size`](Self::max_size), one day can use
+    /// several.
+    ///
+    /// It is applied when the transport is built and at each rotation, also to files
+    /// left by earlier runs. `0` behaves as `1`, since the current file is always kept.
+    /// A `.gz` file counts, a `.torn` file does not. Empty rotated files do not count,
+    /// and are deleted once their date has passed.
     pub fn max_files(mut self, count: u32) -> Self {
         self.max_files = Some(count);
         self
     }
 
+    /// The size in bytes, before compression, at which a new file starts. There is no
+    /// limit by default.
+    ///
+    /// A new file starts before an entry that would bring a file that is not empty to
+    /// `size` or past it, counting the newline, so a file stays below `size`. An entry
+    /// of `size` or more gets a file of its own, and `0` gives every entry its own
+    /// file. The limit is exceeded while a new file cannot be created.
     pub fn max_size(mut self, size: u64) -> Self {
         self.max_size = Some(size);
         self
     }
 
+    /// The directory the [`filename`](Self::filename) is resolved in, the working
+    /// directory by default. An absolute filename ignores it. A missing directory is
+    /// created, with its parents, when the transport is built and at each rotation.
     pub fn dirname<T: Into<PathBuf>>(mut self, dirname: T) -> Self {
         self.dirname = Some(dirname.into());
         self
     }
 
+    /// Whether to gzip a file to `<name>.gz` and delete the original as part of the
+    /// rotation. Off by default. Compression runs inside the write that rotates, and
+    /// nothing is written to the new file until it is done.
+    ///
+    /// A file left by an earlier run is not compressed at startup, but at the first
+    /// rotation after its date has passed. Empty files are not compressed. A failure is
+    /// reported on stderr and leaves the file as it is, to be tried again at a rotation
+    /// after its date has passed.
     pub fn zipped_archive(mut self, zipped: bool) -> Self {
         self.zipped_archive = zipped;
         self
     }
 
+    /// Whether dates are taken in UTC. The default is `false`, for local time.
+    /// This decides both the date in the name and when it changes, at UTC or local
+    /// midnight for a daily pattern. It is needed for `%Z` in the date pattern. It does
+    /// not affect timestamps inside entries, which come from the format.
     pub fn utc(mut self, utc: bool) -> Self {
         self.utc = utc;
         self
     }
 
+    /// Create the transport, with the effects of [`DailyRotateFile::new`], which
+    /// include deleting old files.
+    ///
+    /// # Errors
+    ///
+    /// `Filename is required` if none was set. Otherwise `Failed to open log file:`
+    /// followed by the cause, for whatever [`DailyRotateFile::new`] returns.
     pub fn build(self) -> Result<DailyRotateFile, String> {
         let filename = self.filename.ok_or("Filename is required")?;
 

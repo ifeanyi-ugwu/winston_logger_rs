@@ -149,6 +149,35 @@ macro_rules! log_async {
     }};
 }
 
+/// Builds entry metadata from `key = value` pairs.
+///
+/// Pass the result where a metadata expression is taken: the `metadata` forms of
+/// [`log!`], the macros from
+/// [`create_level_macros!`](crate::create_level_macros), and, wrapped in `Some`,
+/// the methods from [`create_log_methods!`](crate::create_log_methods). The inline
+/// `key = value` form of [`log!`] takes values that convert into
+/// `serde_json::Value`. `meta!` takes any `Serialize` value, such as a
+/// user-defined struct.
+///
+/// The result is a `Vec<(&'static str, serde_json::Value)>` in the order
+/// written. The calling crate does not need a `serde_json` dependency. A key is
+/// the identifier as written, so `r#type` keeps its `r#` prefix. A repeated key
+/// appears twice, and the later value wins when the pairs are added to an
+/// entry. A value is moved in; pass a reference to keep it. A NaN or infinite
+/// float becomes `null`. At least one pair is required.
+///
+/// Written inline in a logging macro call, `meta!` runs only if the level is
+/// enabled. Built beforehand, or passed to a generated method, it always runs.
+///
+/// # Panics
+/// Panics if a value cannot be serialized to a `serde_json::Value`, such as a map
+/// with keys that JSON cannot hold or an integer too large for a JSON number.
+///
+/// ```
+/// let fields = winston::meta!(user_id = 42, tags = ["a", "b"]);
+/// assert_eq!(fields[0].0, "user_id");
+/// assert_eq!(fields.len(), 2);
+/// ```
 #[macro_export]
 macro_rules! meta {
     ($($key:ident = $value:expr),+ $(,)?) => {{
@@ -160,6 +189,34 @@ macro_rules! meta {
     }}
 }
 
+/// Generates a `LoggerMethods` trait, implemented for
+/// [`Logger`](crate::Logger), with one method per level named:
+/// `fn info(&self, message: &str, metadata: Option<Vec<(&'static str, serde_json::Value)>>)`.
+///
+/// The trait is defined where the macro is invoked. Import it from there to call
+/// the methods in another module. The trait name is fixed, so list every level in
+/// one invocation per module. There is no global-logger form.
+///
+/// A disabled level builds no entry, but the caller has already evaluated the
+/// arguments. [`log!`] and the macros from
+/// [`create_level_macros!`](crate::create_level_macros) skip that work. The names
+/// are not checked at compile time. Entries at a level the logger's table lacks
+/// are dropped, and the name is reported on stderr. A level that shares its name
+/// with a `Logger` method, such as `log`, `flush` or `close`, is shadowed by that
+/// method under dot-call syntax.
+///
+/// ```
+/// winston::create_log_methods!(info, warn);
+///
+/// fn main() {
+///     let logger = winston::Logger::builder()
+///         .transport(winston::transports::stdout())
+///         .build();
+///
+///     logger.info("ready", None);
+///     logger.warn("disk space low", Some(winston::meta!(used_percent = 92)));
+/// }
+/// ```
 #[macro_export]
 macro_rules! create_log_methods {
     ($($level:ident),*) => {
@@ -244,6 +301,45 @@ macro_rules! create_async_log_methods {
     };
 }
 
+/// Defines one logging macro per level name: `create_level_macros!(info, warn)`
+/// gives `info!` and `warn!`. Each takes these forms:
+///
+/// - `info!(message)`: global logger
+/// - `info!("literal", metadata)`: global logger, literal message only
+/// - `info!(@global, message, metadata)`: global logger, any message expression
+/// - `info!(logger, message)`
+/// - `info!(logger, message, metadata)`
+///
+/// `metadata` is an expression such as [`meta!`]`(..)`. The inline `key = value`
+/// form of [`log!`] is not accepted. A variable message followed by metadata is
+/// read as a logger and a message, so write `info!(@global, message, metadata)`.
+///
+/// The generated macros are not exported. They are visible after the invocation,
+/// in the same module and in modules declared later inside it. Invoke at the top
+/// of the crate root, before the `mod` items, to use them across the crate. From
+/// any other module, `#[macro_use]` on that module makes them visible after it.
+///
+/// The message and metadata are evaluated only if the level is enabled. The logger
+/// expression is evaluated twice when the entry is logged, so pass a variable. The
+/// names are not checked at compile time. Entries at a level the logger's table
+/// lacks are dropped, and the name is reported on stderr. A generated macro that is
+/// never invoked raises `unused_macros` in the calling crate.
+///
+/// # Panics
+/// The global logger forms panic if the global logger is not initialized.
+///
+/// ```
+/// winston::create_level_macros!(info, warn);
+///
+/// fn main() {
+///     let logger = winston::Logger::builder()
+///         .transport(winston::transports::stdout())
+///         .build();
+///
+///     info!(logger, "ready");
+///     warn!(logger, "disk space low", winston::meta!(used_percent = 92));
+/// }
+/// ```
 #[macro_export]
 macro_rules! create_level_macros {
     ($($level:ident),*) => {

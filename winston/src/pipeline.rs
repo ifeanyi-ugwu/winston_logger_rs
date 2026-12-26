@@ -65,8 +65,12 @@ pub struct TransportStats {
 /// The transport call that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportOp {
+    /// A `log` or `log_batch` call. The entries in it are not retried.
     Log,
+    /// A `flush` call. [`Logger::flush`](crate::Logger::flush) does not return
+    /// this failure.
     Flush,
+    /// The `close` call, which is the last call the transport receives.
     Close,
 }
 
@@ -145,12 +149,20 @@ pub enum BackpressureEvent {
     /// An entry found the slot's mailbox full. The slot's
     /// [`OverflowPolicy`](crate::OverflowPolicy) applies to it and to every later
     /// entry that finds the mailbox full.
-    Saturated { handle: TransportHandle },
+    Saturated {
+        /// The transport with the full queue. A transport given to the logger's
+        /// builder or options gets no handle returned, and this is one way to
+        /// learn it.
+        handle: TransportHandle,
+    },
     /// An entry found room after `Saturated`. Draining alone does not emit this,
     /// so a mailbox that empties while nothing is logged is reported at the next
     /// entry. An entry that a `Block` slot waited to enqueue does not emit it
     /// either.
-    Recovered { handle: TransportHandle },
+    Recovered {
+        /// The transport whose queue has room again.
+        handle: TransportHandle,
+    },
 }
 
 /// Multi-subscriber broadcast list for `BackpressureEvent`. The fanout

@@ -7,13 +7,28 @@ use crate::{CmpOp, FieldPath, Filter, Test};
 /// store cannot promise that. A refused [`Test::Between`] is narrowed with the
 /// store's two comparisons and checked on the client.
 pub trait Backend {
+    /// A fragment of the store's own query, such as a condition that
+    /// [`Backend::and`], [`Backend::or`] and [`Backend::not`] can combine.
     type Query;
 
+    /// Translates one field test, or returns `None` if the store cannot decide it
+    /// as [`Filter::matches`] does. That covers missing fields, arrays and
+    /// mismatched types, described on [`Test`], and the byte order of strings.
+    ///
+    /// [`Test`] is non-exhaustive, so an implementation in another crate needs a
+    /// wildcard arm, where `None` is the safe answer.
+    ///
+    /// A returned query may be discarded, and one refused [`Test::Between`] leads
+    /// to further calls for its two bounds. State that belongs to a query, such as
+    /// bound parameters, therefore has to travel inside [`Backend::Query`].
     fn test(&self, path: &FieldPath, test: &Test) -> Option<Self::Query>;
     /// `parts` has at least two queries.
     fn and(&self, parts: Vec<Self::Query>) -> Self::Query;
     /// `parts` has at least two queries.
     fn or(&self, parts: Vec<Self::Query>) -> Self::Query;
+    /// Selects every record that `inner` does not, records missing the field
+    /// included. In a store with three-valued logic, a plain `NOT` over a
+    /// comparison with `NULL` drops those records.
     fn not(&self, inner: Self::Query) -> Self::Query;
 }
 
@@ -25,11 +40,24 @@ pub trait Backend {
 /// be deleted unless it passed.
 #[derive(Debug)]
 pub struct Plan<Q> {
+    /// The query to run in the store. `None` means the store has to return every
+    /// record.
     pub pushed: Option<Q>,
+    /// The filter to apply on the client to what the store returned. `None` means
+    /// no check is needed.
     pub residual: Option<Filter>,
 }
 
 impl Filter {
+    /// Splits the filter between `backend` and the client. Nothing is run against
+    /// the store or a record.
+    ///
+    /// Each part of an `And` is planned on its own. An `Or` is pushed only if every
+    /// branch pushes a query, and stays whole in the residual if it is not pushed or
+    /// any branch has a residual. A `Not` is pushed only if its inner filter is
+    /// pushed with no residual, and is otherwise left to the client. A refused
+    /// [`Test::Between`] pushes whichever of its bounds the store accepts and stays
+    /// in the residual. An empty `Or` is not pushed, although it matches nothing.
     pub fn plan<B: Backend>(&self, backend: &B) -> Plan<B::Query> {
         let client_side = || Plan {
             pushed: None,

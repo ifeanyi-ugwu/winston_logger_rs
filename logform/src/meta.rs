@@ -22,22 +22,32 @@ pub type MetaKey = Cow<'static, str>;
 pub struct Meta(SmallVec<[(MetaKey, Value); 4]>);
 
 impl Meta {
+    /// Empty metadata. The storage does not allocate until a fifth entry.
     pub fn new() -> Self {
         Self(SmallVec::new())
     }
 
+    /// Empty metadata with room for `capacity` entries. It allocates only when
+    /// `capacity` exceeds the four stored inline, so use it when more are expected.
     pub fn with_capacity(capacity: usize) -> Self {
         Self(SmallVec::with_capacity(capacity))
     }
 
+    /// The number of entries, which is also the number of distinct keys.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// Whether there are no entries.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// The value under `key`, matched whole and case-sensitively: `"user.id"` is
+    /// not a path into a nested object. The lookup is a linear scan.
+    ///
+    /// A stored null is `Some(Value::Null)`; `None` means the key is absent.
+    /// Indexing with `meta[key]` panics on an absent key.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0
             .iter()
@@ -45,6 +55,8 @@ impl Meta {
             .map(|(_, v)| v)
     }
 
+    /// Mutable access to the value under `key`, for editing it in place without
+    /// moving the entry. Returns `None` for an absent key and does not insert one.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         self.0
             .iter_mut()
@@ -52,6 +64,7 @@ impl Meta {
             .map(|(_, v)| v)
     }
 
+    /// Whether `key` is present, including with a null value.
     pub fn contains_key(&self, key: &str) -> bool {
         self.0.iter().any(|(k, _)| k.as_ref() == key)
     }
@@ -67,6 +80,8 @@ impl Meta {
         }
     }
 
+    /// Removes `key` and returns its value, or `None` if it is absent. Later entries
+    /// shift up to keep their order, so the cost is linear.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         self.0
             .iter()
@@ -74,18 +89,25 @@ impl Meta {
             .map(|pos| self.0.remove(pos).1)
     }
 
+    /// Keeps the entries for which `keep` returns `true` and drops the rest. The
+    /// kept entries stay in order.
     pub fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
         self.0.retain(|(k, v)| keep(k.as_ref(), v));
     }
 
+    /// The entries in insertion order; `for (key, value) in &meta` does the same.
+    /// This includes entries named `level` and `message`, so output code should use
+    /// [`LogInfo::extra_meta`](crate::LogInfo::extra_meta).
     pub fn iter(&self) -> MetaIter<'_> {
         self.0.iter().map(ref_entry)
     }
 
+    /// The keys, in insertion order.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|(k, _)| k.as_ref())
     }
 
+    /// The values, in the same order as [`keys`](Meta::keys).
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.0.iter().map(|(_, v)| v)
     }

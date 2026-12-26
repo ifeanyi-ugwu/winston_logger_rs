@@ -19,6 +19,9 @@ impl Format<LogInfo> for PassthroughFormat {
     }
 }
 
+/// Returns every entry unchanged, for a place that requires a format when
+/// nothing should change. For example, `passthrough().into_pipeline()` (from
+/// [`FinalizeExt`](crate::FinalizeExt)) is a complete format that renders nothing.
 pub fn passthrough() -> PassthroughFormat {
     PassthroughFormat
 }
