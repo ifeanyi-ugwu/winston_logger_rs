@@ -32,7 +32,7 @@ impl PrettyPrinter {
         }
 
         let json_value = Value::Object(json_output);
-        format_json(&json_value, self.colorize)
+        format_json(&json_value, self.colorize, &["level", "message"])
     }
 }
 
@@ -49,6 +49,7 @@ pub fn pretty_print() -> PrettyPrinter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Format;
     use regex::Regex;
     use serde_json::{json, Value};
 
@@ -142,6 +143,40 @@ mod tests {
         assert!(message.contains("null: null"), "Should have null");
         assert!(message.contains("number: 1"), "Should have number");
         assert!(message.contains("extra_info: {"), "Should have extra_info");
+    }
+
+    #[test]
+    fn escape_characters_in_metadata_are_escaped_even_when_they_look_like_colour() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("k\x1b[8mey", "v\x1b[8malue")
+            .with_meta("plain", "\x1b[31mred");
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.contains("v\\x1b[8malue") && out.contains("k\\x1b[8mey"));
+    }
+
+    #[test]
+    fn colour_on_the_level_and_message_passes_through() {
+        let info = crate::colorize()
+            .with_all(true)
+            .transform(LogInfo::new("info", "m"))
+            .unwrap();
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(out.contains("level: '\x1b[32minfo\x1b[0m'"), "{out:?}");
+        assert!(out.contains("message: '\x1b[32mm\x1b[0m'"), "{out:?}");
+    }
+
+    #[test]
+    fn bidi_and_separator_characters_are_escaped_in_every_field() {
+        for c in [
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}', '\u{2029}',
+        ] {
+            let info =
+                LogInfo::new("info", format!("a{c}b")).with_meta(format!("k{c}"), format!("v{c}"));
+            let out = pretty_print().finalize(&info).unwrap();
+            assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
+            assert!(out.contains(&format!("\\u{{{:04x}}}", c as u32)));
+        }
     }
 
     #[test]
