@@ -428,6 +428,33 @@ mod unix {
     }
 
     #[test]
+    fn a_symlink_named_like_a_log_is_not_shipped() {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, line("outside")).unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("app.log.2000-01-01"), line("inside")).unwrap();
+        symlink(&outside, logs.join("app.log.2000-01-02")).unwrap();
+        let transport = DailyRotateFile::builder()
+            .filename(logs.join("app.log"))
+            .max_files(2)
+            .build()
+            .unwrap();
+
+        let target = Capture::default();
+        block_on(ship_rotated_files(
+            &transport.rotation_handle(),
+            &target,
+            10,
+        ))
+        .unwrap();
+
+        assert_eq!(*target.0.lock().unwrap(), ["inside"]);
+        assert!(logs.join("app.log.2000-01-02").is_symlink());
+    }
+
+    #[test]
     fn compression_does_not_write_through_a_planted_symlink() {
         let temp = TempDir::new().unwrap();
         let victim = temp.path().join("victim");

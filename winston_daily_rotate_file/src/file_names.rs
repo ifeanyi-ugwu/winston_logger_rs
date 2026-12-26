@@ -197,9 +197,10 @@ impl FileNames {
             let Some(name) = entry.file_name().to_str().and_then(|n| self.parse(n)) else {
                 continue;
             };
-            let path = entry.path();
-            if path.is_file() {
-                found.push((path, name));
+            // The type of the entry itself: a symlink can lead to a file outside
+            // the directory, which must not be shipped.
+            if entry.file_type()?.is_file() {
+                found.push((entry.path(), name));
             }
         }
         Ok(found)
