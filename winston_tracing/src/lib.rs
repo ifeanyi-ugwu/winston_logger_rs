@@ -1,6 +1,6 @@
 use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
 use std::{sync::Arc, time::Instant};
-use tracing::{Event, Level, Subscriber};
+use tracing::{span, Event, Level, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
 use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn};
 use winston_transport::Transport;
@@ -8,7 +8,42 @@ use winston_transport::Transport;
 /// Mailbox depth of each transport added with [`DirectLayerBuilder::transport`].
 const DIRECT_QUEUE_CAPACITY: usize = 1024;
 
-struct SpanFields(Meta);
+/// What the layers of this crate keep on a span. Extensions are keyed by type
+/// and shared by the whole registry, so the first layer to see a span stores
+/// this and the others read it.
+struct SpanData {
+    created: Instant,
+    fields: Meta,
+}
+
+fn store_span<S>(attrs: &span::Attributes<'_>, id: &span::Id, ctx: &Context<'_, S>)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let span = ctx.span(id).expect("span not found, this is a bug");
+    if span.extensions().get::<SpanData>().is_some() {
+        return;
+    }
+    let mut fields = Meta::new();
+    // Seed with the span name so child events know which span they fired in.
+    fields.insert("span", serde_json::Value::String(span.name().to_string()));
+    attrs.record(&mut FieldVisitor(&mut fields));
+    span.extensions_mut().insert(SpanData {
+        created: Instant::now(),
+        fields,
+    });
+}
+
+fn record_span<S>(id: &span::Id, values: &span::Record<'_>, ctx: &Context<'_, S>)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let span = ctx.span(id).expect("span not found, this is a bug");
+    let mut extensions = span.extensions_mut();
+    if let Some(data) = extensions.get_mut::<SpanData>() {
+        values.record(&mut FieldVisitor(&mut data.fields));
+    }
+}
 
 fn map_level(level: &Level) -> &'static str {
     match *level {
@@ -44,8 +79,8 @@ where
     if let Some(scope) = ctx.event_scope(event) {
         let spans: Vec<_> = scope.collect();
         for span in spans.iter().rev() {
-            if let Some(sf) = span.extensions().get::<SpanFields>() {
-                for (k, v) in sf.0.clone() {
+            if let Some(data) = span.extensions().get::<SpanData>() {
+                for (k, v) in data.fields.clone() {
                     fields.insert(k, v);
                 }
             }
@@ -274,31 +309,12 @@ impl<S> Layer<S> for DirectLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: Context<'_, S>,
-    ) {
-        let span = ctx.span(id).expect("span not found, this is a bug");
-        let mut fields = Meta::new();
-        // Seed with the span name so child events know which span they fired in.
-        fields.insert("span", serde_json::Value::String(span.name().to_string()));
-        attrs.record(&mut FieldVisitor(&mut fields));
-        span.extensions_mut().insert(SpanFields(fields));
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        store_span(attrs, id, &ctx);
     }
 
-    fn on_record(
-        &self,
-        id: &tracing::span::Id,
-        values: &tracing::span::Record<'_>,
-        ctx: Context<'_, S>,
-    ) {
-        let span = ctx.span(id).expect("span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-        if let Some(sf) = extensions.get_mut::<SpanFields>() {
-            values.record(&mut FieldVisitor(&mut sf.0));
-        }
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        record_span(id, values, &ctx);
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
@@ -319,7 +335,6 @@ where
         self.sink.offer(info).block();
     }
 }
-struct SpanCreatedAt(Instant);
 
 /// Controls which span lifecycle transitions emit a [`LogInfo`] entry.
 ///
@@ -460,47 +475,22 @@ impl<S> Layer<S> for WinstonLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: Context<'_, S>,
-    ) {
-        let span = ctx.span(id).expect("span not found, this is a bug");
-        let span_name = span.name().to_string();
-
-        let mut fields = Meta::new();
-        // Seed with the span name so child events know which span they fired in.
-        fields.insert("span", serde_json::Value::String(span_name.clone()));
-        attrs.record(&mut FieldVisitor(&mut fields));
-
-        {
-            let mut extensions = span.extensions_mut();
-            extensions.insert(SpanCreatedAt(Instant::now()));
-            extensions.insert(SpanFields(fields.clone()));
-        }
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        store_span(attrs, id, &ctx);
 
         if self.span_events.new {
-            let mut meta = fields;
-            meta.remove("span");
+            let mut meta = Meta::new();
+            attrs.record(&mut FieldVisitor(&mut meta));
             let metadata = attrs.metadata();
             insert_location(&mut meta, metadata);
             let level = map_level(metadata.level()).to_string();
-            self.logger.log(LogInfo::from_parts(level, span_name, meta));
+            self.logger
+                .log(LogInfo::from_parts(level, metadata.name(), meta));
         }
     }
 
-    fn on_record(
-        &self,
-        id: &tracing::span::Id,
-        values: &tracing::span::Record<'_>,
-        ctx: Context<'_, S>,
-    ) {
-        let span = ctx.span(id).expect("span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-        if let Some(sf) = extensions.get_mut::<SpanFields>() {
-            values.record(&mut FieldVisitor(&mut sf.0));
-        }
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        record_span(id, values, &ctx);
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
@@ -531,11 +521,11 @@ where
         let extensions = span.extensions();
 
         let elapsed_ms = extensions
-            .get::<SpanCreatedAt>()
-            .map(|t| t.0.elapsed().as_millis() as u64);
+            .get::<SpanData>()
+            .map(|data| data.created.elapsed().as_millis() as u64);
 
-        let mut meta = if let Some(sf) = extensions.get::<SpanFields>() {
-            let mut f = sf.0.clone();
+        let mut meta = if let Some(data) = extensions.get::<SpanData>() {
+            let mut f = data.fields.clone();
             f.remove("span");
             f
         } else {
