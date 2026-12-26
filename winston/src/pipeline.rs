@@ -21,7 +21,7 @@ use crate::{
     logger_levels::LoggerLevels,
     logger_transport::Backend,
     logger_transport::LoggerTransport,
-    queued::Queued,
+    queued::{Queued, WatchedQueue},
     sink::{Fanout, Offer, Sink},
 };
 
@@ -246,7 +246,7 @@ pub(crate) struct Route {
     pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
     /// Set for a queued route. Its worker drains the queue and closes the
     /// transport once `sink` is dropped, so it needs no call to close.
-    worker_done: Option<Completion>,
+    queue: Option<WatchedQueue>,
     /// Whether the transport wants a rendered line; see `TransportEntry::RENDERS`.
     pub(crate) renders: bool,
 }
@@ -281,7 +281,7 @@ pub(crate) fn build_route(
         let _ = stats.on_error.set(hook);
     }
 
-    let (sink, worker_done): (Arc<dyn Sink<FormattedEntry>>, _) = match backend {
+    let (sink, queue): (Arc<dyn Sink<FormattedEntry>>, _) = match backend {
         Backend::Worker(builder) => {
             let queued = Queued::spawn(
                 builder,
@@ -292,8 +292,8 @@ pub(crate) fn build_route(
                 stats,
                 Some(Arc::clone(event_senders)),
             );
-            let worker_done = queued.worker_done();
-            (Arc::new(queued), Some(worker_done))
+            let queue = queued.watch();
+            (Arc::new(queued), Some(queue))
         }
         Backend::Direct(inner) => (Arc::new(Counted { inner, stats }), None),
     };
@@ -303,7 +303,7 @@ pub(crate) fn build_route(
         format,
         query_handle,
         sink,
-        worker_done,
+        queue,
         renders,
     }))
 }
@@ -642,40 +642,70 @@ fn min_severity(
     max_severity
 }
 
+/// The close of one route, as seen by callers that did not start it.
+#[derive(Clone)]
+pub(crate) enum Closing {
+    Queued(WatchedQueue),
+    /// Done when the sink's `close` has finished, or was abandoned.
+    Direct(Completion),
+}
+
+impl Closing {
+    pub(crate) fn is_done(&self) -> bool {
+        match self {
+            Closing::Queued(queue) => queue.worker_done.is_done(),
+            Closing::Direct(closed) => closed.is_done(),
+        }
+    }
+
+    pub(crate) async fn close(&self) {
+        match self {
+            Closing::Queued(queue) => queue.close().await,
+            Closing::Direct(closed) => closed.wait().await,
+        }
+    }
+
+    pub(crate) async fn flush(&self) {
+        match self {
+            Closing::Queued(queue) => queue.flush().await,
+            Closing::Direct(closed) => closed.wait().await,
+        }
+    }
+}
+
 /// Routes that no longer receive entries and have to be closed.
 pub(crate) struct Retired {
     /// A direct route carries the reporter of its close.
     routes: Vec<(Arc<Route>, Option<Reporter>)>,
-    completions: Vec<Completion>,
+    closing: Vec<Closing>,
 }
 
 impl Retired {
     pub(crate) fn new(routes: Vec<Arc<Route>>) -> Self {
-        let mut completions = Vec::with_capacity(routes.len());
+        let mut closing = Vec::with_capacity(routes.len());
         let routes = routes
             .into_iter()
             .map(|route| {
-                let (reporter, closed) = match &route.worker_done {
-                    Some(worker_done) => (None, worker_done.clone()),
+                let reporter = match &route.queue {
+                    Some(queue) => {
+                        closing.push(Closing::Queued(queue.clone()));
+                        None
+                    }
                     None => {
                         let (reporter, closed) = completion::channel();
-                        (Some(reporter), closed)
+                        closing.push(Closing::Direct(closed));
+                        Some(reporter)
                     }
                 };
-                completions.push(closed);
                 (route, reporter)
             })
             .collect();
-        Self {
-            routes,
-            completions,
-        }
+        Self { routes, closing }
     }
 
-    /// One per route, done when it is closed, whoever closes it, and also when
-    /// its close is abandoned or its worker dies.
-    pub(crate) fn completions(&self) -> &[Completion] {
-        &self.completions
+    /// One per route, for callers that come later.
+    pub(crate) fn closing(&self) -> &[Closing] {
+        &self.closing
     }
 
     /// Flush and close every route in parallel, then drop its stats entry. One
@@ -693,7 +723,7 @@ impl Retired {
 
     /// Blocking [`close`](Retired::close). On a thread that is delivering an
     /// entry it does not wait, because that thread can be the one that drains a
-    /// queue. [`completions`](Retired::completions) then tell when it is over.
+    /// queue. [`closing`](Retired::closing) then tells when it is over.
     pub(crate) fn close_sync(self, spawn_fn: &SpawnFn, stats_map: &TransportStatsMap) {
         if self.routes.is_empty() {
             return;

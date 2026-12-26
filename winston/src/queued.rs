@@ -1,7 +1,7 @@
 //! A bounded queue feeding one worker task that owns a transport.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -153,6 +153,42 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
     drop(done);
 }
 
+/// A queue that ends by itself once nothing can send to it. A sender can be
+/// held for as long as its owner likes, as by a suspended `log_async`, so a
+/// caller that has to wait for the end does not rely on it.
+#[derive(Clone)]
+pub(crate) struct WatchedQueue {
+    queue: Weak<QueuedInner>,
+    /// Done when the worker has closed the transport or died.
+    pub(crate) worker_done: Completion,
+}
+
+impl WatchedQueue {
+    fn open(&self) -> Option<Queued> {
+        self.queue.upgrade().map(|inner| Queued { inner })
+    }
+
+    /// Ends the queue as [`Queued::close`] does, or waits for its worker when no
+    /// sender is left.
+    pub(crate) async fn close(&self) {
+        match self.open() {
+            Some(queue) => queue.close().await,
+            None => self.worker_done.wait().await,
+        }
+    }
+
+    /// Waits until earlier entries are written and flushed, and for the worker
+    /// to end unless someone else can still send.
+    pub(crate) async fn flush(&self) {
+        if let Some(queue) = self.open() {
+            queue.flush().await;
+        }
+        if self.queue.strong_count() == 0 {
+            self.worker_done.wait().await;
+        }
+    }
+}
+
 struct QueuedInner {
     handle: Option<TransportHandle>,
     overflow: OverflowPolicy,
@@ -226,10 +262,12 @@ impl Queued {
         }
     }
 
-    /// Done when the worker has closed the transport or died. Holding it does not
-    /// keep the queue open.
-    pub(crate) fn worker_done(&self) -> Completion {
-        self.inner.worker_done.clone()
+    /// A handle that waits for the worker without keeping the queue open.
+    pub(crate) fn watch(&self) -> WatchedQueue {
+        WatchedQueue {
+            queue: Arc::downgrade(&self.inner),
+            worker_done: self.inner.worker_done.clone(),
+        }
     }
 
     /// Snapshot of this queue's counters.

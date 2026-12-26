@@ -1,16 +1,16 @@
 use crate::{
-    completion::Completion,
     delivery::{in_close, is_delivering},
     logger_builder::LoggerBuilder,
     logger_options::{LoggerOptions, OverflowPolicy},
     logger_transport::{IntoLoggerTransport, LoggerTransport},
     pipeline::{
-        self, build_route, BackpressureEvent, EventSenders, Retired, Routing, TransportStats,
-        TransportStatsMap,
+        self, build_route, BackpressureEvent, Closing, EventSenders, Retired, Routing,
+        TransportStats, TransportStatsMap,
     },
 };
 use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
+use futures::future::join_all;
 use logform::{LogInfo, Meta};
 use std::{
     collections::VecDeque,
@@ -124,7 +124,7 @@ pub(crate) struct Core {
 
     /// Closes that a `flush` or `close` waits for: the logger's own, and those
     /// of transports removed on a worker, which cannot wait.
-    closing: parking_lot::Mutex<Vec<Completion>>,
+    closing: parking_lot::Mutex<Vec<Closing>>,
 
     /// Spawner the per-transport workers run on, kept for routes added later.
     spawn_fn: pipeline::SpawnFn,
@@ -234,10 +234,10 @@ impl Core {
             if !closed {
                 routing.flush_all().await;
             }
-            // A route in it can be one that is closing, whose worker ends only
-            // when nothing can send to it.
+            // A route in it can be one that is closing, whose worker ends when
+            // nothing can send to it.
             drop(routing);
-            wait_for(&unfinished).await;
+            join_all(unfinished.iter().map(Closing::flush)).await;
         });
         Ok(())
     }
@@ -247,28 +247,29 @@ impl Core {
             let routing = self.routing.load_full();
             routing.flush_all().await;
         }
-        self.wait_for_unfinished().await;
+        let unfinished = self.unfinished();
+        if self.can_wait(&unfinished) {
+            join_all(unfinished.iter().map(Closing::flush)).await;
+        }
     }
 
     /// Record a close that a later `flush` or `close` waits for.
     fn track(&self, retired: &Retired) {
         let mut closing = self.closing.lock();
         closing.retain(|c| !c.is_done());
-        closing.extend_from_slice(retired.completions());
+        closing.extend_from_slice(retired.closing());
     }
 
     /// Closes that have started and not finished.
-    fn unfinished(&self) -> Vec<Completion> {
+    fn unfinished(&self) -> Vec<Closing> {
         let closing = self.closing.lock();
         closing.iter().filter(|c| !c.is_done()).cloned().collect()
     }
 
-    /// Returns at once on a thread that a close can be waiting for.
-    async fn wait_for_unfinished(&self) {
-        let unfinished = self.unfinished();
-        if !unfinished.is_empty() && !is_delivering() && !in_close() {
-            wait_for(&unfinished).await;
-        }
+    /// Whether there is something to wait for, on a thread that no close can be
+    /// waiting for.
+    fn can_wait(&self, unfinished: &[Closing]) -> bool {
+        !unfinished.is_empty() && !is_delivering() && !in_close()
     }
 
     /// Mark closed and publish an empty route list. Returns the routes the
@@ -302,8 +303,9 @@ impl Core {
         self.close_once();
         // The check keeps an executor out of the common case: `close` after
         // `close_async` can run inside one.
-        if !self.unfinished().is_empty() && !is_delivering() && !in_close() {
-            futures::executor::block_on(self.wait_for_unfinished());
+        let unfinished = self.unfinished();
+        if self.can_wait(&unfinished) {
+            futures::executor::block_on(join_all(unfinished.iter().map(Closing::close)));
         }
     }
 
@@ -311,7 +313,10 @@ impl Core {
         if let Some(retired) = self.begin_close() {
             retired.close(&self.stats_map).await;
         }
-        self.wait_for_unfinished().await;
+        let unfinished = self.unfinished();
+        if self.can_wait(&unfinished) {
+            join_all(unfinished.iter().map(Closing::close)).await;
+        }
     }
 
     async fn query(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
@@ -324,7 +329,7 @@ impl Core {
             .iter()
             .filter_map(|r| r.query_handle.clone().map(|h| (r.handle, h)))
             .collect();
-        futures::future::join_all(asked.into_iter().map(|(handle, query_handle)| async move {
+        join_all(asked.into_iter().map(|(handle, query_handle)| async move {
             TransportQueryResult {
                 handle,
                 result: self.query_one(&*query_handle, options).await,
@@ -528,10 +533,6 @@ impl Core {
     }
 }
 
-async fn wait_for(closing: &[Completion]) {
-    futures::future::join_all(closing.iter().map(Completion::wait)).await;
-}
-
 impl Drop for Core {
     /// Does not wait for a close that is already in progress: whoever abandoned
     /// a `close_async` on a hung transport must be able to drop the logger.
@@ -682,7 +683,9 @@ impl Logger {
 
     /// Synchronous flush: block until every transport has written the entries
     /// accepted so far and flushed. On a closed logger it waits for a close that
-    /// is still in progress, whoever started it, and then returns `Ok`.
+    /// is still in progress, whoever started it, and then returns `Ok`. If another
+    /// call can still send to a closing transport, such as a suspended
+    /// `log_async`, it returns once the accepted entries are written.
     ///
     /// Blocks the calling thread until the workers finish, so on an async
     /// runtime use [`flush_async`](Logger::flush_async). It never returns on a
@@ -1961,6 +1964,52 @@ mod tests {
         got.sort();
         got.dedup();
         assert_eq!(got.len(), 200, "all 200 lines delivered exactly once");
+    }
+
+    /// The flush has read the routes and not yet the closes in progress when the
+    /// route closes. The held lock keeps it there.
+    #[test]
+    fn a_flush_overtaken_by_a_close_waits_for_the_transport_to_close() {
+        struct SlowClose(Arc<AtomicBool>);
+        impl Transport for SlowClose {
+            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
+
+            async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+                Ok(())
+            }
+
+            async fn close(self) -> TransportResult<()> {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        crate::test_support::finishes(|| {
+            let closed = Arc::new(AtomicBool::new(false));
+            let logger = Logger::builder()
+                .transport(SlowClose(Arc::clone(&closed)))
+                .build();
+            let core = &logger.core;
+            let mut closing = core.closing.lock();
+            let flusher = std::thread::spawn({
+                let logger = logger.clone();
+                move || logger.flush().map(|()| closed.load(Ordering::SeqCst))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+
+            // What a worker's `close` does, minus the lock.
+            let routing = core.routing.load_full();
+            let retired = Retired::new(routing.routes.clone());
+            closing.extend_from_slice(retired.closing());
+            core.is_closed.store(true, Ordering::Release);
+            core.routing
+                .store(Arc::new(routing.with_routes(Vec::new())));
+            drop((routing, retired));
+            drop(closing);
+
+            assert_eq!(flusher.join().unwrap(), Ok(true));
+        });
     }
 
     #[cfg(feature = "async-log")]
