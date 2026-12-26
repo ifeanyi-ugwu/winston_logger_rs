@@ -69,6 +69,46 @@ fn an_events_location_wins_over_inherited_fields() {
 }
 
 #[test]
+fn a_span_field_named_module_path_is_not_the_events_location() {
+    let entry = entry_from(|| {
+        let span = tracing::info_span!("load", module_path = "plugins/a");
+        let _entered = span.enter();
+        tracing::info!("loaded");
+    });
+
+    assert!(!entry.meta.contains_key("module_path"));
+    assert_eq!(entry.meta["target"], module_path!());
+}
+
+#[test]
+fn a_record_without_a_location_does_not_take_one_from_a_span() {
+    let entry = entry_from(|| {
+        let span = tracing::info_span!(
+            "upload",
+            file = "photo.png",
+            line = 0,
+            module_path = "m",
+            user = "ada"
+        );
+        let _entered = span.enter();
+        tracing_log::format_trace(
+            &log::Record::builder()
+                .args(format_args!("from log"))
+                .level(log::Level::Warn)
+                .target("dependency::io")
+                .build(),
+        )
+        .unwrap();
+    });
+
+    assert!(!entry.meta.contains_key("file"));
+    assert!(!entry.meta.contains_key("line"));
+    assert!(!entry.meta.contains_key("module_path"));
+    assert_eq!(entry.meta["target"], "dependency::io");
+    assert_eq!(entry.meta["user"], "ada");
+}
+
+#[test]
 fn a_span_field_named_message_is_not_the_events_message() {
     let entry = entry_from(|| {
         let span = tracing::info_span!("job", message = "about the span");

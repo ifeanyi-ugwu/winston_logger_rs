@@ -47,9 +47,9 @@ impl SpanData {
         }
     }
 
-    fn copy_into(&self, meta: &mut Meta) {
+    fn copy_into(&self, meta: &mut Meta, except: &[&str]) {
         for (key, value) in &self.fields {
-            if !meta.contains_key(key) {
+            if !except.contains(&key.as_ref()) && !meta.contains_key(key) {
                 meta.insert(key.clone(), value.clone());
             }
         }
@@ -96,8 +96,7 @@ where
 
 /// Build the entry for an event: its own fields, then its location, then the
 /// fields of the spans it is in, innermost first. A key already present is
-/// kept, so a span's `file` or `target` does not hide where the event was
-/// emitted.
+/// kept. Span fields named after a part of the location are left out.
 pub(crate) fn event_entry<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> LogInfo
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -138,7 +137,7 @@ where
         if data.from_output {
             return None;
         }
-        data.copy_into(&mut meta);
+        data.copy_into(&mut meta, &[]);
         // Added before the enclosing spans' fields: a `duration_ms` recorded
         // on one of them is not this span's.
         if closing && !meta.contains_key("duration_ms") {
@@ -165,13 +164,17 @@ where
 {
     for span in scope {
         if let Some(data) = span.extensions().get::<SpanData>() {
-            data.copy_into(meta);
+            data.copy_into(meta, &LOCATION_KEYS);
         }
         if !meta.contains_key("span") {
             meta.insert("span", span.name().into());
         }
     }
 }
+
+/// An entry can lack any of these but `target`, and a span's field in its place
+/// would read as the entry's own location.
+const LOCATION_KEYS: [&str; 4] = ["target", "module_path", "file", "line"];
 
 fn add_location(meta: &mut Meta, metadata: &Metadata<'_>) {
     let module_path = metadata

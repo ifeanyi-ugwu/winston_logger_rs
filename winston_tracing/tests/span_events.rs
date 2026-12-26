@@ -89,3 +89,16 @@ fn a_spans_location_wins_over_inherited_fields_but_not_its_own() {
     assert_eq!(entries[1].message, "inner");
     assert_eq!(entries[1].meta["file"], file!());
 }
+
+#[test]
+fn a_span_does_not_inherit_a_module_path() {
+    let entries = entries_from("info", SpanEvents::default().on_new(), || {
+        let outer = tracing::info_span!("outer", module_path = "plugins/a");
+        let _outer = outer.enter();
+        tracing::info_span!("inner");
+    });
+
+    assert_eq!(entries[0].meta["module_path"], "plugins/a");
+    assert_eq!(entries[1].message, "inner");
+    assert!(!entries[1].meta.contains_key("module_path"));
+}
