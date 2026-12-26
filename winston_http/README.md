@@ -58,7 +58,8 @@ In your own setup, point the URL at your collector.
 - One entry is a JSON object and several are a JSON array, with
   `Content-Type: application/json` unless `headers` sets its own `Content-Type`.
 - Each entry is the flattened record plus an `_id` derived from its content. An
-  endpoint that deduplicates on `_id` absorbs a repeated POST.
+  endpoint that deduplicates on `_id` absorbs a repeated POST. An entry with its
+  own `_id` field is sent with that value instead.
 - The Logger's queue batches the entries that are waiting, so a burst is one
   request and a quiet service sends each entry as it arrives. The transport holds
   no buffer of its own.
@@ -82,16 +83,19 @@ dropped instead of stalling the application.
 
 `build` returns a `BuildError` when the URL is missing or does not parse, or when the
 `reqwest` client cannot be built from the `configure_client` settings; the client's
-error is its `source()`.
+error is its `source()`. The URL's scheme is not checked: one that is not `http`
+or `https`, such as `localhost:8080/logs`, builds, and every write then fails
+permanently.
 
 An `Err` from a write means the transport kept nothing from that call, so repeating
 it is safe. It does not mean the endpoint stored nothing: when a request times out or
 its answer is lost, the endpoint may have accepted it, and a repeat delivers the
 entry twice. A request in flight when its runtime shuts down is sent again on the
-runtime that is running, which can deliver it twice without any `Retry`. Each entry carries an `_id` derived from its level, message and
-fields, so every repeat of one entry has the same `_id` and a receiver can
-deduplicate on it. Two entries with identical level, message and fields share an
-`_id` as well. The transport sends no other identifier.
+runtime that is running, which can deliver it twice without any `Retry`. Each entry
+carries an `_id`, derived from its level, message and fields unless it has an `_id`
+field of its own. Every repeat of one entry has the same `_id`, and a receiver can
+deduplicate on it. Two entries with identical level, message and
+fields share an `_id` as well. The transport sends no other identifier.
 
 A non-2xx answer is an `HttpError { status, retry_after }`:
 
@@ -102,12 +106,16 @@ if let Some(http) = err.downcast_ref::<winston_http::HttpError>() {
 ```
 
 - A 3xx, and a 4xx other than 408 and 429, is permanent and `Retry` does not repeat
-  it. Everything else is transient.
+  it. A request that cannot be built, such as one with an invalid header name, is
+  permanent too. Other failures are transient, apart from the runtime failures
+  below.
 - Redirects are never followed, whatever `configure_client` sets. A followed
   redirect turns the POST into a GET and drops the body, so a 3xx is an error.
   Point the URL at the final address.
 - `retry_after` holds a `Retry-After` given in seconds; a date is ignored. On a
-  transient answer `Retry` waits that long, up to one hour.
+  transient answer `Retry` waits that long if it fits in what is left of its
+  window; see [Timeouts and Retry](#timeouts-and-retry). A delay over one hour
+  counts as one hour.
 - A write fails permanently when no tokio runtime is running, when the runtime it
   used has shut down and none other is running, and when the runtime lacks its
   time and IO drivers. Build runtimes with `enable_all`, which `#[tokio::main]`
@@ -123,9 +131,9 @@ batches written meanwhile are lost and reported: with a 30 s limit, a 60 s delay
 loses what is logged during it, unless logging pauses for longer than the limit.
 Once the window is spent, each queued batch still gets one attempt of up to
 `timeout` unless a requested delay is still running, so closing the Logger against
-an endpoint that hangs takes up to the number of queued batches times `timeout`.
-Set `timeout` well below the `Retry` limit, and expect a longer `close` when the
-queue is full.
+an endpoint that hangs takes roughly the `Retry` limit plus the number of queued
+batches times `timeout`. Set `timeout` well below the `Retry` limit, and expect a
+longer `close` when the queue is full.
 
 ## Runtimes
 

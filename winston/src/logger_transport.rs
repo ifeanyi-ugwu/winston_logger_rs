@@ -131,7 +131,8 @@ impl LoggerTransport {
     /// dispatches into, which bears the slot's [`OverflowPolicy`]. This is the
     /// burst-absorption depth: a `Block` slot parks the caller, and a `Drop`
     /// slot starts dropping, once this many entries are queued. The worker
-    /// holds at most one more entry, the one being written.
+    /// also holds what it is writing: one entry, or a batch of up to 64 for a
+    /// transport that sets [`BATCHED`](Transport::BATCHED).
     ///
     /// Clamped to a minimum of 1. Defaults to
     /// [`DEFAULT_TRANSPORT_QUEUE_CAPACITY`].

@@ -32,16 +32,25 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// Entries waiting in the queue go out together in one write per file. `flush`
 /// and `close` also wait for the disk.
 ///
+/// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
+/// rest is held in memory and goes out ahead of the next write, and a crash
+/// before then loses it.
+///
 /// A new file is started when the rendered date changes, when the entry would
-/// take a file that is not empty to `max_size`, or, on Unix, when the file was
-/// deleted or renamed. If the new file cannot be created, entries keep going to
+/// take a file that is not empty to `max_size`, or when the file was deleted or
+/// renamed. Outside Unix, a deletion or rename is noticed only while nothing is
+/// at the file's path. If the new file cannot be created, entries keep going to
 /// the current one, the failure is reported on stderr, and the rotation is tried
-/// again a second later. With the current one deleted, `log` fails until then.
-/// Compression and `max_files` retention run as part of a rotation, and retention
-/// also when the transport is built.
+/// again a second later. On Unix, with the current one deleted, `log` fails until
+/// then. Compression and `max_files` retention run as part of a rotation, and
+/// retention also when the transport is built.
 ///
 /// The open file is shared with the ingest handles taken from the transport, so
 /// their batches are subject to the same rotation and never split a line.
+///
+/// Give each logger its own filename, and each process too if `max_files` is set
+/// or files are shipped. Retention and shipping treat a file that another logger
+/// or process is writing to as rotated, and can delete it.
 pub struct DailyRotateFile {
     active: Arc<Mutex<ActiveFile>>,
     files: Arc<LogFiles>,
@@ -89,9 +98,8 @@ impl DailyRotateFile {
     /// (no longer active) log files for shipping/archiving — see
     /// [`DailyRotateRotationHandle::list_rotated_files`].
     ///
-    /// Pull this off the transport before handing it to a Logger; once the
-    /// Logger consumes the transport into its `WritableStream`, the transport
-    /// instance is no longer accessible.
+    /// Pull this off the transport before handing it to a Logger, which takes
+    /// ownership of the transport.
     pub fn rotation_handle(&self) -> DailyRotateRotationHandle {
         DailyRotateRotationHandle {
             files: Arc::clone(&self.files),
@@ -264,7 +272,8 @@ pub struct DailyRotateRotationHandle {
 impl DailyRotateRotationHandle {
     /// Paths of the rotated files, plain or `.gz`, oldest first by the date and
     /// index in their name. The active file is left out, and so is one that is
-    /// being compressed, pruned or shipped at the moment.
+    /// being compressed, pruned or shipped at the moment. A file that another
+    /// process with the same filename is writing to is listed like any other.
     ///
     /// A listed file can still be compressed or pruned before the caller opens
     /// it. `ship_rotated_files` reserves each file against that.

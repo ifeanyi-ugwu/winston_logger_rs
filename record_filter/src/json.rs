@@ -16,7 +16,8 @@ use crate::{CmpOp, FieldPath, Filter, Literal, Number, Ordered, Pattern, Test};
 const MAX_DEPTH: usize = 32;
 
 /// Fails for a filter nested past the depth the parser accepts, so that what
-/// serializes also deserializes.
+/// serializes also deserializes. Fails too for a NaN or infinite number, an
+/// integer outside both `i64` and `u64`, and a time before year 0 or after 9999.
 impl Serialize for Filter {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         At(self, 0).serialize(serializer)

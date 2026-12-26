@@ -79,12 +79,13 @@ impl SlotMessage {
     }
 }
 
-/// The worker: owns the transport and drains the mailbox in order, one entry
-/// at a time. An error from the transport is counted and reported and the
-/// worker continues, so one failed write never ends the transport. `Flush`
-/// runs the transport's `flush` after every earlier entry has been written.
-/// `Close` runs `close` and ends the worker; a mailbox closed without `Close`
-/// is treated the same way.
+/// The worker: owns the transport and drains the mailbox in order. It writes one
+/// entry per `log` call, or for a `BATCHED` transport up to `MAX_BATCH` queued
+/// entries per `log_batch` call. An error from the transport is counted and
+/// reported and the worker continues, so one failed write never ends the
+/// transport. `Flush` runs the transport's `flush` after every earlier entry has
+/// been written. `Close` runs `close` and ends the worker; a mailbox closed
+/// without `Close` is treated the same way.
 async fn worker<E: TransportEntry, T: Transport<E>>(
     mut transport: T,
     mut mailbox_rx: MailboxReceiver<SlotMessage>,
@@ -210,7 +211,10 @@ struct QueuedInner {
 /// [`Offer::Pending`], the drop policies discard an entry. Blocking on a pending
 /// offer from a thread that [is delivering](crate::is_delivering) an entry drops
 /// it instead of waiting. `flush` and `close` never wait for room in the mailbox
-/// and never park the thread. Cloning shares the queue.
+/// and never park the thread. Their futures wait for the worker, so a transport
+/// that awaits either one on its own queue never finishes. Cloning shares the
+/// queue. Dropping the last clone without `close` leaves the worker to write what
+/// is queued and close the transport, with nothing waiting for it.
 #[derive(Clone)]
 pub struct Queued {
     inner: Arc<QueuedInner>,

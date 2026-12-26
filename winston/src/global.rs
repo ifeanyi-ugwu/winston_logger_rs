@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 
 static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
 
-/// Initialize the global logger. Must be called once before using other functions.
+/// Initialize the global logger. Call this before using the global logger:
+/// apart from [`try_log`], [`is_initialized`] and [`is_level_enabled`], the
+/// global functions panic without it.
 ///
 /// # Panics
 /// Panics if called more than once.
@@ -11,10 +13,9 @@ static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
 /// # Example
 /// ```rust
 /// use winston::{transports::stdout, Logger};
-/// use std::sync::Arc;
 ///
 /// // Create and configure logger
-/// let mut logger = Logger::new(None);
+/// let logger = Logger::new(None);
 /// logger.add_transport(stdout());
 ///
 /// // Make it global
@@ -95,6 +96,9 @@ pub fn is_initialized() -> bool {
     doc = "On an async runtime, prefer [`log_async`](crate::log_async()), which yields the",
     doc = "task under a saturated `Block` slot instead of parking the worker."
 )]
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn log(entry: logform::LogInfo) {
     global_logger().log(entry);
 }
@@ -103,6 +107,9 @@ pub fn log(entry: logform::LogInfo) {
 /// Yields the task under a saturated `Block` slot instead of parking the
 /// thread. See [`Logger::log_async`](crate::Logger::log_async) for the
 /// semantics and the cancellation contract.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 #[cfg(feature = "async-log")]
 pub async fn log_async(entry: logform::LogInfo) {
     global_logger().log_async(entry).await;
@@ -130,16 +137,25 @@ pub fn try_log(entry: logform::LogInfo) -> bool {
 }
 
 /// See [`Logger::configure`](crate::Logger::configure).
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn configure(options: crate::LoggerOptions) {
     global_logger().configure(options);
 }
 
 /// See [`Logger::clear_transports`](crate::Logger::clear_transports).
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn clear_transports() {
     global_logger().clear_transports();
 }
 
 /// See [`Logger::flush`](crate::Logger::flush).
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn flush() -> Result<(), crate::FlushError> {
     global_logger().flush()
 }
@@ -150,21 +166,33 @@ pub fn close() {
 
 /// Async query against the global logger: one result per queryable transport.
 /// See [`Logger::query`](crate::Logger::query).
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub async fn query(options: &winston_transport::LogQuery) -> Vec<crate::TransportQueryResult> {
     global_logger().query(options).await
 }
 
 /// Async twin of [`flush`] for the global logger.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub async fn flush_async() {
     global_logger().flush_async().await;
 }
 
 /// Async twin of [`close`] for the global logger.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub async fn close_async() {
     global_logger().close_async().await;
 }
 
 /// Add a transport to the global logger and return a handle for later removal.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn add_transport(
     transport: impl crate::logger_transport::IntoLoggerTransport,
 ) -> TransportHandle {
@@ -173,12 +201,21 @@ pub fn add_transport(
 
 /// Remove a transport by its handle.
 /// Returns `true` if the transport was found and removed, `false` otherwise.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 pub fn remove_transport(handle: TransportHandle) -> bool {
     global_logger().remove_transport(handle)
 }
 
 /// Register the global logger with the `log` crate.
 /// Must be called after `init()`.
+///
+/// # Errors
+/// Returns an error if the `log` crate already has a logger.
+///
+/// # Panics
+/// Panics if the global logger is not initialized.
 #[cfg(feature = "log-backend")]
 pub fn register_with_log() -> Result<(), log::SetLoggerError> {
     let logger = global_logger();

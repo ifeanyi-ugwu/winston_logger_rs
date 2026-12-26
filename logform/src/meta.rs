@@ -9,13 +9,15 @@ pub type MetaKey = Cow<'static, str>;
 
 /// Ordered, insertion-keyed log metadata.
 ///
-/// Backed by an inline `SmallVec`, so the common entry (a handful of short,
-/// static keys) carries its metadata with no heap allocation. Entries beyond
-/// the inline capacity spill to the heap, as a `HashMap` always would.
+/// Backed by an inline `SmallVec`, so up to four entries with static keys are
+/// stored with no heap allocation beyond what their values need. A fifth entry
+/// moves the storage to the heap, where a `HashMap` always keeps it.
 ///
 /// Keys are [`Cow<'static, str>`](MetaKey): static keys stay borrowed.
 /// Iteration is insertion-ordered, which makes formatter output deterministic.
-/// `insert` overwrites on duplicate key, matching the `HashMap` it replaces.
+/// `insert` overwrites on duplicate key, as a `HashMap` does. Unlike a
+/// `HashMap`, two `Meta` values are equal only if their entries are in the same
+/// order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Meta(SmallVec<[(MetaKey, Value); 4]>);
 

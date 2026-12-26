@@ -35,8 +35,8 @@ impl Transport for Stderr {
 }
 ```
 
-- `MEDIUM` is required. `Local` blocks the caller when the queue is full; `Remote`
-  drops the newest entry.
+- `MEDIUM` is required. It sets the default for a full queue: `Local` blocks the caller,
+  `Remote` drops the newest entry.
 - `log` takes a `FormattedEntry` by default. Implement `Transport<LogInfo>` for a
   structured store that does not want a rendered line.
 - An `Err` from `log`, `flush` or `close` is reported and counted. The transport
@@ -47,6 +47,8 @@ impl Transport for Stderr {
   the default `log_batch` stops at the first error and leaves the entries before it
   delivered, and a transport may deliver what it can and name the rejected entries in a
   permanent error.
+- When only the acknowledgement was lost, as in a timeout, the destination may have stored
+  the entry. Repeating the call then writes it twice, unless the destination deduplicates.
 - Build an error with `TransportError::permanent` when repeating the call cannot help,
   such as a rejected payload, and with `TransportError::other` otherwise. An error hook
   reaches the original error through `downcast_ref`.
@@ -76,8 +78,8 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
   for its backoff if longer. A delay longer than what is left of the window is not waited
   out. Until it has passed, later calls of that kind do not reach the transport: each waits
   out the rest if it fits its window, and otherwise returns the error. A call held back
-  counts as a transient failure, so it does not end the outage. Entries written
-  meanwhile are lost and reported. A delay over one hour counts as one hour, and the
+  counts as a transient failure, so it does not end the outage. The entries of calls that
+  return the error are lost and reported. A delay over one hour counts as one hour, and the
   attempt made by `close` is not held back.
 - Writes and flushes have separate outages. An outage ends when a call of that kind
   succeeds, and any `Ok` from `flush` counts, whether or not there was something to flush.
@@ -104,10 +106,10 @@ doubling delays until it succeeds or `limit` passes, then returns the last error
 returns a `DrainReceipt` on full success. `proxy::fan_out_to_ingests` broadcasts one
 source to several targets and reports what each received, with its last error;
 `FanOutStats::into_drain_receipt` yields a receipt when every target took everything.
-Those two are the only sources of a receipt, which an operation that deletes the
-source data requires. `content_id` derives a stable key so an idempotent target can
-absorb a re-ship. The delivery model is at-least-once; see the
-[`proxy`](src/proxy.rs) module docs.
+Those two are the only sources of a receipt, which
+`MongoDBConsumeToken::delete_consumed` requires before it deletes. `content_id` derives
+a stable key so an idempotent target can absorb a re-ship. The delivery model is
+at-least-once; see the [`proxy`](src/proxy.rs) module docs.
 
 ## Streams
 

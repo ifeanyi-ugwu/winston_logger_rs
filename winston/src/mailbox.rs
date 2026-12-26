@@ -31,7 +31,7 @@ struct State<T> {
     since: Instant,
 }
 
-/// A bounded SPSC mailbox tailored to the per-transport pump.
+/// A bounded multi-producer, single-consumer mailbox feeding a queue's worker.
 ///
 /// `fmpsc::channel` is unsuitable here for two reasons:
 /// - Its capacity is `buffer + num_senders`, so any `Sender::clone` inflates
@@ -40,13 +40,12 @@ struct State<T> {
 /// - It has no "drop oldest, push newest" primitive, which `OverflowPolicy::
 ///   DropOldest` requires.
 ///
-/// The **consumer** side is single — one pump owns the receiver
+/// The **consumer** side is single — one worker owns the receiver
 /// (`poll_next(&mut self)`), so the `consumer_waker` `AtomicWaker`'s single slot
 /// is correct by construction. The **producer** side is *not* single:
 /// `MailboxSender` takes `&self` and serialises concurrent callers on the
 /// internal `Mutex`, so many threads (and, under `async-log`, many tasks) push
-/// through one sender. It is single-consumer / multi-producer despite the "SPSC"
-/// lineage, and `MailboxSender` is deliberately not `Clone`.
+/// through one sender. `MailboxSender` is not `Clone`.
 ///
 /// Capacity is fixed and binds entries only. A barrier or the last message is
 /// taken at once even when the queue is full, because its sender awaits an
@@ -56,22 +55,21 @@ struct State<T> {
 ///
 /// For entries it supports a non-blocking `try_push`, a synchronous
 /// `push_blocking` that parks the calling thread on a `Condvar` when full, a
-/// drop-oldest `force_push` that overwrites the head, and — under the
-/// `async-log` feature — an async `send` that yields the *task* until room frees.
-/// Parked sync producers wait on the `Condvar`; parked async producers wait on an
-/// `event_listener::Event` (a fair multi-waiter primitive — a single `AtomicWaker`
-/// would clobber concurrent async producers, which is why the producer-side
-/// `AtomicWaker` was replaced). Closing the sender drains-then-ends the receiver;
-/// dropping the receiver discards what is still queued and unblocks any waiting
-/// producer with an error.
+/// drop-oldest `force_push` that evicts the oldest droppable message, and —
+/// under the `async-log` feature — an async `send` that yields the *task* until
+/// room frees. Parked sync producers wait on the `Condvar`; parked async
+/// producers wait on an `event_listener::Event` (a fair multi-waiter primitive
+/// — a single `AtomicWaker` would clobber concurrent async producers). Closing
+/// the sender drains-then-ends the receiver; dropping the receiver discards
+/// what is still queued and unblocks any waiting producer with an error.
 pub(crate) struct MailboxInner<T> {
     state: Mutex<State<T>>,
     capacity: usize,
     consumer_waker: AtomicWaker,
     producer_condvar: Condvar,
     /// Async producers parked in `send` wait here. A fair multi-waiter
-    /// primitive; the single-slot `AtomicWaker` it replaced could hold only one
-    /// registrant and clobbered concurrent async producers.
+    /// primitive: a single-slot `AtomicWaker` holds only one registrant, so
+    /// concurrent async producers would clobber each other.
     #[cfg(feature = "async-log")]
     room: Event,
     /// Sender dropped — consumer's `poll_next` returns `None` after draining.
@@ -140,12 +138,10 @@ pub(crate) fn channel<T>(capacity: usize) -> (MailboxSender<T>, MailboxReceiver<
 
 impl<T> MailboxSender<T> {
     /// Non-blocking push. Returns `Full(msg)` if the queue is at capacity,
-    /// `Closed(msg)` if the receiver dropped.
+    /// `Closed(msg)` if the mailbox is sealed or the receiver dropped.
     ///
     /// `&self` is safe because the internal `Mutex<VecDeque>` serialises
-    /// concurrent callers; the SPSC contract is preserved by not exposing
-    /// `Clone` on `MailboxSender`. Lets callers hold `&MailboxSender`
-    /// through a `RwLock` read lock without escalating to `&mut`.
+    /// concurrent callers, so no caller needs `&mut`.
     pub(crate) fn try_push(&self, msg: T) -> Result<(), TryPushError<T>> {
         let mut state = self.inner.state.lock();
         if state.sealed || self.inner.receiver_dropped.load(Ordering::Acquire) {
@@ -191,7 +187,7 @@ impl<T> MailboxSender<T> {
 
     /// Synchronous push that parks the calling thread on a `Condvar` when
     /// the queue is full. Returns `Err(SendError(msg))` if the mailbox is
-    /// sealed, or the receiver drops while the push is waiting.
+    /// sealed or the receiver has dropped, including during the wait.
     ///
     /// Designed for the sync `logger.log()` caller path under
     /// `OverflowPolicy::Block`.
@@ -274,9 +270,9 @@ impl<T> MailboxSender<T> {
     /// or the receiver drops.
     ///
     /// Cancellation-safe: dropping the returned future before it resolves
-    /// abandons the send — the entry is not enqueued (ADR 0009's cancellation
-    /// contract). A push only commits inside `try_push` under the queue lock, so
-    /// a cancelled future never leaves a half-enqueued entry.
+    /// abandons the send — the entry is not enqueued. A push only commits
+    /// inside `try_push` under the queue lock, so a cancelled future never
+    /// leaves a half-enqueued entry.
     #[cfg(feature = "async-log")]
     pub(crate) async fn send(&self, mut msg: T) -> Result<(), SendError<T>> {
         loop {

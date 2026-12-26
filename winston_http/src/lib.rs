@@ -6,8 +6,10 @@
 //! transport keeps no buffer of its own, so an `Err` leaves nothing queued here
 //! and [`Retry`](winston_transport::Retry) can repeat the call. An `Err` from a
 //! timeout or a lost answer does not prove the endpoint stored nothing, so a
-//! repeat can deliver an entry twice. Each entry carries a content-derived `_id`
-//! for the receiver to deduplicate on.
+//! repeat can deliver an entry twice. Each entry carries an `_id` for the
+//! receiver to deduplicate on. It is derived from the level, message and fields,
+//! so identical entries share one. An entry with its own `_id` field is sent
+//! with that value instead.
 //!
 //! # Runtime requirement
 //!
@@ -40,15 +42,16 @@
 //! `Retry-After` delay; reach it with `TransportError::downcast_ref`. Redirects
 //! are never followed, whatever the client configuration: a followed redirect
 //! turns the POST into a GET without its body. A 3xx is an error. A 3xx and a 4xx
-//! other than 408 and 429 are permanent. Other failures are transient, except a
-//! request that cannot be built, which is permanent. No error text contains the
-//! URL.
+//! other than 408 and 429 are permanent. A request that cannot be built, and the
+//! runtime failures [above](#runtime-requirement), are permanent too. Other
+//! failures are transient. No error text contains the URL.
 //!
 //! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
 //! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
-//! gets one attempt unless the endpoint asked for a delay, so closing against an
-//! endpoint that hangs takes up to the number of queued batches times the
-//! timeout. Keep the timeout well below the `Retry` limit.
+//! gets one attempt unless a delay the endpoint asked for is still running, so
+//! closing against an endpoint that hangs takes roughly the `Retry` limit plus the
+//! number of queued batches times the timeout. Keep the timeout well below the
+//! `Retry` limit.
 
 use logform::{FormattedEntry, LogInfo};
 use reqwest::{
@@ -91,8 +94,10 @@ pub struct HttpError {
     /// The HTTP status code.
     pub status: u16,
     /// The delay from a `Retry-After` header given in seconds. A date is ignored.
-    /// On a transient error [`Retry`](winston_transport::Retry) waits that long, up to
-    /// one hour.
+    /// On a transient error [`Retry`](winston_transport::Retry) waits that long if it
+    /// fits in what is left of its window. A longer delay is not waited out: the
+    /// write returns the error, and later writes do not reach the endpoint until
+    /// the delay has passed. A delay over one hour counts as one hour.
     pub retry_after: Option<Duration>,
 }
 
@@ -479,11 +484,16 @@ impl HttpTransportBuilder {
 
     /// Adjusts the client the transport builds, for example to trust a private CA:
     ///
-    /// ```ignore
-    /// HttpTransport::builder()
+    /// ```no_run
+    /// # use winston_http::HttpTransport;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let ca = reqwest::Certificate::from_pem(&std::fs::read("ca.pem")?)?;
+    /// let transport = HttpTransport::builder()
     ///     .url("https://logs.internal/ingest")
-    ///     .configure_client(|client| client.add_root_certificate(ca.clone()))
+    ///     .configure_client(move |client| client.add_root_certificate(ca.clone()))
     ///     .build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// Redirects stay off and the timeout is the transport's, whatever `configure`
@@ -498,6 +508,10 @@ impl HttpTransportBuilder {
     }
 
     /// Builds the transport, or says why it cannot be built.
+    ///
+    /// The URL's scheme is not checked. One that is not `http` or `https` builds,
+    /// and every write then fails permanently. `localhost:8080/logs` is such a
+    /// URL: it parses with `localhost` as its scheme.
     pub fn build(self) -> Result<HttpTransport, BuildError> {
         HttpTransport::new(self.options)
     }
@@ -517,6 +531,10 @@ pub type TokioSpawner =
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
+///
+/// The Logger's transport tasks are cancelled when that runtime shuts down,
+/// without writing what is queued or calling the transport's `close`. Close the
+/// Logger before then.
 pub fn tokio_spawner() -> TokioSpawner {
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |fut| {

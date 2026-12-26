@@ -88,6 +88,9 @@ impl LogQuery {
     /// The 50 newest entries of the last 24 hours. Entries without a
     /// timestamp fall outside the window. Use [`LogQuery::all`] to read a
     /// whole store.
+    ///
+    /// Both ends of the window are set when the query is built, so a query that
+    /// is kept and reused leaves out entries timestamped after that.
     pub fn new() -> Self {
         LogQuery {
             from: Some(Utc::now() - Duration::days(1)),

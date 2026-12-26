@@ -168,21 +168,23 @@ impl TransportEntry for LogInfo {
 
 /// The transport contract — what a log destination implements.
 ///
-/// A transport receives each already-formatted entry through [`log`](Transport::log)
-/// and writes it to its backing store. The Logger applies level filtering and
-/// formatting upstream, so an entry reaching `log` has passed this transport's
-/// level gate and carries both the rendered line (`entry.to_string()`) and the
-/// structured record (`entry.info`) — the impl chooses which to persist. A
-/// string sink writes `entry.to_string()`; a structured sink reads `entry.info`.
+/// A transport receives each entry through [`log`](Transport::log) and writes it
+/// to its backing store. The Logger applies level filtering and formatting
+/// upstream, so an entry reaching `log` has passed this transport's level gate.
+/// With the default entry type it carries both the rendered line
+/// (`entry.to_string()`) and the structured record (`entry.info`), and the impl
+/// chooses which to persist.
 ///
 /// `E` is the entry type. The default, [`FormattedEntry`], suits a string sink.
 /// A structured sink implements `Transport<LogInfo>` and receives the record
 /// without a rendered line, so the route skips rendering for it.
 ///
 /// A transport never touches queueing or threading. The Logger runs one worker
-/// task per transport that calls `log` for each entry in order,
-/// `flush` on request, and `close` at teardown. A slow `log` backs up the
-/// transport's mailbox, which applies its overflow policy.
+/// task per transport that passes it the entries in order through `log`, or
+/// through [`log_batch`](Transport::log_batch) for entries waiting together when
+/// [`BATCHED`](Transport::BATCHED) is `true`. The worker calls `flush` on request
+/// and `close` at teardown. A slow write backs up the transport's mailbox, which
+/// applies its overflow policy.
 ///
 /// # Errors
 ///
@@ -190,6 +192,10 @@ impl TransportEntry for LogInfo {
 /// was delivered and that the transport kept no part of it. Repeating the call
 /// with the same input is then safe: it neither loses nor duplicates an entry, as
 /// far as the backend can tell. [`Retry`](crate::Retry) relies on this.
+///
+/// A transport cannot tell a lost acknowledgement from a failed write. When a
+/// request times out after the destination stored it, repeating the call writes
+/// the entry twice, unless the destination deduplicates.
 ///
 /// There are two exceptions:
 ///
@@ -203,6 +209,8 @@ impl TransportEntry for LogInfo {
 ///   such as `RejectedEntries` in `winston_mongodb`. The transport documents this,
 ///   and whether repeating the call would write the delivered entries again.
 ///   `Retry` never repeats a permanent error, so it adds no duplicates.
+///
+/// An implementation also follows these rules:
 ///
 /// - Do not collect entries for a later send across `log` calls. Their `log` has
 ///   already returned `Ok`, so when that send fails no caller can repeat them.
@@ -243,7 +251,8 @@ pub trait Transport<E = FormattedEntry>: Send + 'static {
     /// overridden `log_batch` is never called.
     const BATCHED: bool = false;
 
-    /// Write several entries that were already waiting when the worker woke.
+    /// Write several entries that were already waiting when the worker woke. An
+    /// entry waiting alone goes to [`log`](Transport::log).
     /// A transport with a bulk path (a database `insert_many`, one HTTP
     /// request) overrides this and must also set
     /// [`BATCHED`](Transport::BATCHED) to `true`: nothing checks that the two
@@ -298,16 +307,20 @@ pub trait Transport<E = FormattedEntry>: Send + 'static {
 /// implement it, and registering one as queryable is a compile error.
 ///
 /// The Logger consumes the transport into its worker when it admits it, so the
-/// handle is extracted first and outlives the transport. The handle holds the
-/// stateless config its reads need (a file path, a connection string) and opens
-/// its own resources per call.
+/// handle is extracted first and outlives the transport. The handle holds what
+/// its reads need, such as a file path or a database client it shares with the
+/// transport.
+///
+/// `Logger::query` reads only the transports registered as queryable, with
+/// `LoggerTransport::queryable` or the builder's `queryable_transport`. A plain
+/// registration of a `Queryable` transport is not queried.
 pub trait Queryable {
     fn query_handle(&self) -> Box<dyn DynQueryHandle>;
 }
 
 /// A transport that accepts batches produced elsewhere, such as the output of
-/// another transport's query. The handle writes independently of the live
-/// `log` path. See [`proxy`](crate::proxy) for the copy and drain helpers.
+/// another transport's query. A batch does not pass through the transport's
+/// queue. See [`proxy`](crate::proxy) for the copy and drain helpers.
 pub trait Ingestible {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
@@ -328,13 +341,12 @@ pub trait DynQueryHandle: Send + Sync + 'static {
     }
 }
 
-/// Handle for out-of-band batch ingestion into a transport. Holds clonable
-/// config (URL+client, file path, DB connection string) and writes each batch
-/// to the underlying store independently of the live `log` path.
+/// Handle for out-of-band batch ingestion into a transport. Writes each batch to
+/// the underlying store without passing through the transport's queue.
 ///
 /// Implementations should be safe to call concurrently with the transport's
-/// live `log` — typically by opening their own per-call resources rather
-/// than sharing mutable state with the live writer.
+/// live `log`. A handle can share a client with the transport, or take the lock
+/// of a writer they share.
 pub trait DynIngestHandle: Send + Sync + 'static {
     /// Write `logs` to the store.
     ///

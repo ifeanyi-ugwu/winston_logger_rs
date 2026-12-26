@@ -611,8 +611,9 @@ impl Logger {
 
     /// A handle that adds `bindings` to every entry it logs. A key the entry
     /// already carries wins over a binding, and `bindings` win over the
-    /// parent's. The child shares this logger's transports, so it never closes
-    /// them before the last handle drops.
+    /// parent's. The child shares this logger's transports. Dropping it leaves
+    /// them open while another handle lives, but [`close`](Logger::close) on it
+    /// closes the logger for every handle.
     pub fn child(&self, bindings: Meta) -> Logger {
         let mut merged = self.bindings.clone();
         for (key, value) in &bindings {
@@ -633,7 +634,8 @@ impl Logger {
         entry
     }
 
-    /// Whether any transport takes an entry at `level`.
+    /// Whether any transport takes an entry at `level`. With no transport, as
+    /// on a closed logger, the logger's level decides.
     ///
     /// A name the level table lacks is never enabled, and the first time one is
     /// asked about or logged it is reported on stderr, for up to 16 names per
@@ -655,12 +657,10 @@ impl Logger {
     /// [`dropped_total`](crate::TransportStats::dropped_total).
     ///
     /// This holds for every logger, so a transport that forwards to another
-    /// logger with `log` loses entries as soon as that logger's queue is full:
-    /// with an inner queue of 8, 972 of 1000 forwarded entries were dropped in
-    /// one run. Forward with `log_async`, from the `async-log` feature, which
-    /// waits.
+    /// logger with `log` loses entries as soon as that logger's queue is full.
+    /// Forward with `log_async`, from the `async-log` feature, which waits.
     ///
-    /// Only calls on the worker's own thread are covered. Work that a transport
+    /// Only calls on the delivering thread are covered. Work that a transport
     /// moves to another thread, for example with `spawn_blocking`, waits for
     /// room like any other caller. If the transport then waits for that work and
     /// the entry goes to the transport's own full queue, neither finishes. The
@@ -686,6 +686,8 @@ impl Logger {
     ///
     /// It awaits room to *enqueue*, never the sink *write* — the same hand-off
     /// point as `log`; await-until-durable is [`flush`](Logger::flush_async).
+    /// A sink added with [`from_sink`](LoggerTransport::from_sink) has no queue:
+    /// it writes on the calling thread, as under `log`.
     ///
     /// # Cancellation
     ///
@@ -788,7 +790,9 @@ impl Logger {
     /// transport's `close` (its final durable flush) before exiting. Entries
     /// logged afterwards are discarded. A `log` or `log_async` call that is still
     /// waiting for room when a queue closes is refused, and its entry is not
-    /// counted in [`dropped_total`](crate::TransportStats::dropped_total).
+    /// counted in [`dropped_total`](crate::TransportStats::dropped_total). Entries
+    /// held because the logger has no transport are lost, and their number is
+    /// reported on stderr.
     ///
     /// Blocks the calling thread, and like [`flush`](Logger::flush) never returns
     /// on a thread that a worker needs.
@@ -856,6 +860,10 @@ impl Logger {
     /// One result per queryable transport, in registration order. An entry
     /// stored by two transports appears once in each result, and a transport
     /// that fails reports its own error without affecting the others.
+    ///
+    /// It does not flush first, so an entry still queued for a transport can be
+    /// missing from that transport's result. A closed logger asks nothing and
+    /// returns an empty list.
     pub async fn query(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
         self.core.query(options).await
     }
@@ -866,6 +874,11 @@ impl Logger {
     /// [`is_delivering`](crate::is_delivering)), it asks nothing and returns a
     /// [permanent](TransportError::is_permanent) error per queryable transport. A
     /// transport awaits [`query`](Logger::query) instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called inside a `futures` executor, such as
+    /// `futures::executor::block_on`, which cannot be nested.
     pub fn query_blocking(&self, options: &LogQuery) -> Vec<TransportQueryResult> {
         if is_delivering() {
             return self.core.refuse_query();
@@ -897,7 +910,8 @@ impl Logger {
 
     /// Snapshot of the transport's lifetime counters.
     ///
-    /// Returns `None` if no transport is registered under `handle`.
+    /// Returns `None` if no transport is registered under `handle`. Removing the
+    /// transport or closing the logger discards the counters, so read them first.
     pub fn transport_stats(&self, handle: TransportHandle) -> Option<TransportStats> {
         self.core.transport_stats(handle)
     }
@@ -906,8 +920,14 @@ impl Logger {
     ///
     /// Each call returns a fresh receiver. Dropping the receiver
     /// unsubscribes (the emit path prunes dead senders on its next emit).
-    /// Events are edge-triggered (full↔has-room transitions); rate stays
-    /// bounded under sustained pressure.
+    ///
+    /// [`Saturated`](BackpressureEvent::Saturated) is sent when an entry finds a
+    /// queue full, once for a run of entries that all find it full.
+    /// [`Recovered`](BackpressureEvent::Recovered) is sent when a later entry
+    /// finds room at once, not when the queue drains: if nothing more is logged,
+    /// it never arrives. A queue that stays near capacity can send both for every
+    /// entry its worker takes. A sink added with
+    /// [`from_sink`](LoggerTransport::from_sink) has no queue and sends neither.
     pub fn subscribe_backpressure(&self) -> fmpsc::UnboundedReceiver<BackpressureEvent> {
         self.core.subscribe_backpressure()
     }

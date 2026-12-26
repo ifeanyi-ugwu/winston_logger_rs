@@ -83,7 +83,7 @@ different names or separate directories.
 **One process per filename.** Processes that log to the same filename and directory
 each write a file of their own, and compression leaves the others' alone until their
 date has passed. Retention and shipping do not: they treat another process's current
-file as rotated once it has entries, and can delete it while that process writes.
+file as rotated, and can delete it while that process writes.
 
 On Unix a process whose file was deleted notices on its next write and starts a new one.
 `log` returns `Ok` for an entry that is lost in these moments:
@@ -127,9 +127,10 @@ MongoDB.
 Delivery is at least once. A pass that fails partway leaves the file, and the next one
 sends all of it again.
 
-Lines that are not entries never hold a file up. They are saved in `<file>.torn`, which
-`max_files` does not count, and the rest ships. That covers a line a crash cut short, one
-in another format, and any line longer than 16 MiB, even a valid entry.
+Lines that are not entries never hold a file up. They are saved in `<file>.torn` (or
+`<file>.torn.<n>` if that name is taken), which `max_files` does not count, and the rest
+ships. That covers a line a crash cut short, one in another format, and any line longer
+than 16 MiB, even a valid entry.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).
 Licensed under MIT.

@@ -28,7 +28,8 @@ assert_eq!(serde_json::from_str::<Filter>(&text).unwrap(), filter);
 
 - A test on a missing field is false. `null` is present.
 - `!` is the exact complement, so `field("a").ne(1)` matches a record without `a`.
-- Types are not coerced. A time matches an RFC 3339 string.
+- Types are not coerced, with one exception: a time in a filter also matches an
+  RFC 3339 string. A string in a filter does not match a time in a record.
 - A path enters arrays: `tags` equals `"x"` if any element does. Two conditions on
   one array may be met by different elements.
 - `between(1, 5)` needs one value inside both bounds, so `[0, 9]` is not between.
@@ -57,7 +58,8 @@ returns an error, and `FieldPath::from_segments` takes keys that need no escapin
 ## Other record types
 
 Implement `Record` to match a type without converting it to JSON. A `Vec` of
-strings, numbers, booleans, times or your own records is a list.
+`String`s, numbers, booleans or `DateTime<Utc>` times is a list. So is a `Vec` of
+your own records, once `From<&'a YourType>` is implemented for `ValueRef<'a>`.
 
 ## Running a filter in a store
 

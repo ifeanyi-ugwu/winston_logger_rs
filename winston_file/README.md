@@ -54,8 +54,8 @@ fn main() {
 
 **Format.** The file holds whatever line the logger's format renders. Queries read JSON
 lines with string `level` and `message` fields and skip anything else, and a query with
-a time window also needs a `timestamp`. Use `timestamp().finalize(json())` if the file
-is to be queried.
+a time window, which `LogQuery::new()` sets, also needs a `timestamp`. Use
+`timestamp().finalize(json())` if the file is to be queried.
 
 **Opening.** The file is created if it is missing, and its directory must exist.
 `try_build` returns an error when the file cannot be opened; `build` panics.
@@ -70,8 +70,8 @@ succeeded.
 
 **A line cut short.** A crash can leave the file without a final newline. Opening it again
 ends that line in place and changes nothing else. Queries skip lines that are not
-entries. A drain saves them beside the renamed file, in `<renamed file>.torn`, and yields
-the rest. A line longer than 16 MiB is treated as not an entry.
+entries. A drain saves them beside the renamed file, in `<renamed file>.torn` (or
+`<renamed file>.torn.<n>` if that name is taken), and yields the rest. A line longer than 16 MiB is treated as not an entry.
 
 **Several processes.** They can append to one file, with two limits.
 
@@ -96,8 +96,9 @@ entries to `log_batch`.
 - `rotate_handle().rotate_and_drain()` renames the file, continues logging to a new one
   and returns the old entries as a source. Pass the source to
   `winston_transport::proxy::pipe_to_ingest`, then delete the file.
-- `rotate_handle().list_pending_drains()` finds renamed files that a crash left behind.
-  Check it at startup, and open each one with `FileDrain::open`.
+- `rotate_handle().list_pending_drains()` finds renamed files that are still there, such
+  as those a crash left behind. It also lists any you kept. Check it at startup, and open
+  each one with `FileDrain::open`.
 - `FileSource` reads any JSON-lines log file.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_file). Licensed under

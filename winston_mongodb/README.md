@@ -3,7 +3,7 @@
 ![Crates.io](https://img.shields.io/crates/v/winston_mongodb)
 ![docs.rs](https://img.shields.io/docsrs/winston_mongodb)
 
-A [winston](../winston) transport that stores log entries in MongoDB, one document
+A [winston](https://docs.rs/winston) transport that stores log entries in MongoDB, one document
 each, and queries them back.
 
 ## Install
@@ -21,8 +21,8 @@ Requires Rust 1.88.
 ## Quick start
 
 Start a server with `docker run --rm -p 27017:27017 mongo`. This is
-[`examples/quickstart.rs`](examples/quickstart.rs); run it with
-`cargo run -p winston_mongodb --example quickstart`.
+[`examples/quickstart.rs`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston_mongodb/examples/quickstart.rs);
+run it with `cargo run -p winston_mongodb --example quickstart`.
 
 ```rust,no_run
 use std::time::Duration;
@@ -77,20 +77,20 @@ A wrong address or password therefore shows up in the `on_error` hook, not at st
 Call `ensure_indexes().await` before handing the transport to the logger to fail early.
 
 **Writes are batched.** Entries that queue up while a write is in progress go out
-together in the next one. There is no delay and no setting for it.
+together in the next one, up to 64 at a time. There is no delay and no setting for it.
 
-**Failures.** A write fails after 10 s without an answer (`write_timeout`), and finding
-no server fails after 5 s unless the connection string sets
+**Failures.** A write fails after 10 s without an answer (`write_timeout`). With a
+connection string, finding no server fails after 5 s unless the string sets
 `serverSelectionTimeoutMS`. A batch that always takes longer than `write_timeout`, over a
 slow link for example, never completes: each retry starts it again. The transport itself does not retry. Wrap it in `Retry` to
 ride out an outage. A retried batch is stored once, even if the first attempt stored
 part of it, as long as the retry comes within the `retry_window` of 60 s. Keep that
-above the `Retry` limit plus the write timeout. If `Retry` gives up and an equal entry is
-logged within the window, the entry counts as a retry and the two are stored once; a
-`timestamp` in the metadata keeps them apart. While MongoDB is down the queue fills, and
+above the `Retry` limit plus the write timeout. If `Retry` gives up on a batch and an
+equal one is logged next, within the window, it counts as a retry and the two are stored
+once; a `timestamp` in the metadata keeps them apart. While MongoDB is down the queue fills, and
 then the newest entries are dropped.
 
-**An entry MongoDB cannot store** (a document over 16 MB, a failed schema validation) is
+**An entry MongoDB cannot store** (a document over 16 MiB, a failed schema validation) is
 reported and not retried. The rest of its batch is stored. The error hook can list the
 rejected ones:
 
@@ -114,19 +114,24 @@ request is made. `ensure_indexes().await` waits for the indexes and returns an e
 Turn the automatic request off with `create_indexes(false)`.
 
 **Text index.** `text_index(true)` adds one on `message` for `$text` searches of your
-own. No query here uses it. A collection that already has the `message_text` index keeps
-it, and with that index MongoDB rejects entries whose `language` metadata is not a
-language it knows. Drop it with `db.logs.dropIndex("message_text")` if you do not use it.
+own. No query here uses it. It reads a document's language from `winston_text_language`.
+A collection that already has a text index keeps it. If that index reads MongoDB's
+default key, `language`, the server rejects entries whose `language` metadata is not a
+language it knows. Drop such an index if you do not use it, for example with
+`db.logs.dropIndex("message_text")`.
 
 **Entries are kept forever** unless you set `expire_after`. MongoDB then deletes each
-document that long after its `timestamp`. The setting has no effect on a collection that
+document that long after its `timestamp`. The expiry is part of the `timestamp` index:
+with `create_indexes(false)`, or when only an ingest handle writes, call
+`ensure_indexes()`. The setting has no effect on a collection that
 already has a `timestamp_1` index without it, such as one made by an earlier run: the
 server refuses the change (code 85), and only `ensure_indexes()` reports that. Drop the
 index first with `db.logs.dropIndex("timestamp_1")`.
 
 **How an entry is stored.** Its metadata sits beside `timestamp`, `level` and
-`message`. Metadata under one of those names, or `_id`, gets a prefix: `meta_level`,
-`meta_message`, `meta__id`. A `timestamp` that is not RFC 3339 is kept as
+`message`. Metadata named `level`, `message` or `_id` gets a prefix: `meta_level`,
+`meta_message`, `meta__id`. An RFC 3339 `timestamp` in the metadata dates the entry, to
+the millisecond, and reads back in UTC. Any other `timestamp` is kept as
 `original_timestamp`, and the entry is dated by the write. An integer beyond `i64` is
 stored as a `Decimal128` and read back as an integer.
 
@@ -163,7 +168,7 @@ pool or credential settings. The driver is re-exported as `winston_mongodb::mong
 | `consume_handle()` | `query_consuming` reads entries and `delete_consumed` deletes the ones read, once they are shipped |
 
 The helpers that connect two transports are in
-[`winston_transport::proxy`](../winston_transport/src/proxy.rs).
+[`winston_transport::proxy`](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/winston_transport/src/proxy.rs).
 
 ## Development
 
@@ -171,7 +176,7 @@ The helpers that connect two transports are in
 the tests against a real MongoDB, in Docker or at `WINSTON_MONGODB_TEST_URI`.
 
 API docs: `cargo doc -p winston_mongodb --open`. See
-[CONTRIBUTING.md](../CONTRIBUTING.md).
+[CONTRIBUTING.md](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/CONTRIBUTING.md).
 
 ## License
 

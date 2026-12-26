@@ -29,7 +29,8 @@ pub(crate) struct FileNames {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GeneratedName {
     pub date: NaiveDateTime,
-    /// The number in the name, which orders the files of one date.
+    /// Orders the files of one date. It is the number in the name, or 0 without
+    /// one. [`legacy`] works it out from the numbers of an old archive name.
     pub index: u64,
     pub compressed: bool,
 }
@@ -102,7 +103,8 @@ impl FileNames {
         date.unwrap_or_default()
     }
 
-    /// The start of the period `now` is in, as [`parse`](Self::parse) gives it.
+    /// The date that stands for the period `now` is in, as
+    /// [`parse`](Self::parse) gives it.
     pub fn period(&self, now: &DateTime<Utc>) -> Option<NaiveDateTime> {
         self.parse_date(&self.date(now))
     }
@@ -138,8 +140,9 @@ impl FileNames {
         })
     }
 
-    /// The start of the period `text` names, if the date pattern renders it as
-    /// exactly `text`. chrono's parser alone also accepts missing zero padding.
+    /// A date in the period `text` names, the same one on every call, if the date
+    /// pattern renders it as exactly `text`. chrono's parser alone also accepts
+    /// missing zero padding.
     fn parse_date(&self, text: &str) -> Option<NaiveDateTime> {
         let mut parsed = Parsed::new();
         parse(&mut parsed, text, StrftimeItems::new(&self.date_pattern)).ok()?;

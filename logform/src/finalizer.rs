@@ -2,9 +2,9 @@ use crate::{Format, LogInfo};
 use std::fmt;
 use std::sync::Arc;
 
-/// What a transport's `write` receives. Carries the finalized [`LogInfo`] and,
-/// for string sinks, the rendered terminal string. A structured sink reads
-/// `info` and ignores `rendered`; a string sink uses [`Display`](fmt::Display),
+/// What a `Transport<FormattedEntry>` receives in `log`. Carries the finalized
+/// [`LogInfo`] and, for string sinks, the rendered terminal string. A structured
+/// sink reads `info` and ignores `rendered`; a string sink uses [`Display`](fmt::Display),
 /// which yields `rendered` when present and otherwise the structured rendering
 /// of `info`.
 #[derive(Debug, Clone)]
@@ -38,7 +38,8 @@ impl fmt::Display for FormattedEntry {
 /// `finalize` returns `None` when the entry has no string form. The entry is
 /// still delivered, and string sinks fall back to the structured rendering of
 /// [`LogInfo`]. To drop an entry, implement [`Format`] directly and return
-/// `None` from `transform`.
+/// `None` from `transform`. A structured transport does not run the terminal
+/// step, so a filter that must apply to it belongs in a transform.
 ///
 /// A structured sink has no finalizer and never pays to render. The built-in
 /// finalizers are [`json`](crate::json), [`simple`](crate::simple),
@@ -80,8 +81,9 @@ impl FormatPipeline {
 
     /// Run the transform chain (if any), then the finalizer (if any), yielding
     /// the [`FormattedEntry`] a slot delivers to its transport. Returns `None`
-    /// only when a transform drops the entry. With no finalizer, `rendered` is
-    /// `None` and no string is produced — a structured sink pays nothing.
+    /// when a transform or the terminal format drops the entry. With no
+    /// finalizer, `rendered` is `None` and no string is produced — a structured
+    /// sink pays nothing.
     pub fn apply(&self, info: LogInfo) -> Option<FormattedEntry> {
         self.finalize(self.transform(info)?)
     }
@@ -90,11 +92,12 @@ impl FormatPipeline {
     /// [`finalize`](Self::finalize). Returns `None` when a transform drops the
     /// entry; with no transform chain, returns the entry unchanged.
     ///
-    /// Pairs with [`finalize`] to split a pipeline across stages — e.g. running a
-    /// shared global format's transforms **once** before fanning an entry out to
-    /// several transports, then finalizing per transport, so a time- or
-    /// state-dependent transform (`timestamp`, a sampling filter) is evaluated a
-    /// single time and every transport observes the same result.
+    /// Pairs with [`finalize`](Self::finalize) to split a pipeline across
+    /// stages — e.g. running a shared global format's transforms **once**
+    /// before fanning an entry out to several transports, then finalizing per
+    /// transport, so a time- or state-dependent transform (`timestamp`, a
+    /// sampling filter) is evaluated a single time and every transport observes
+    /// the same result.
     pub fn transform(&self, info: LogInfo) -> Option<LogInfo> {
         match &self.transforms {
             Some(transforms) => transforms.transform(info),
@@ -148,16 +151,17 @@ where
 /// composes with any terminal format.
 ///
 /// Prefer `finalize` to `chain` for a format that ends in a terminal such as
-/// `json()`. `finalize` keeps the stages separate, so a logger runs the
-/// transforms once per entry (one `timestamp`, one `ms` reading) and every
-/// transport sees the same enriched entry. A `chain` that ends in a terminal is
-/// opaque to the logger and becomes the terminal alone, with two consequences:
+/// `json()`. `finalize` keeps the stages separate, so a logger runs a global
+/// format's transforms once per entry (one `timestamp`, one `ms` reading) and
+/// every transport sees the same enriched entry. A `chain` that ends in a
+/// terminal is opaque to the logger and becomes the terminal alone, with two
+/// consequences:
 ///
-/// - As a global format it runs again for every rendering transport, so each
-///   transport stamps its own timestamp and `ms` is measured from the previous
-///   transport's call.
-/// - A structured transport, which runs only the transforms, receives none of
-///   the chain's enrichment, including the timestamp.
+/// - As a global format it runs again for every rendering transport that has no
+///   format of its own, so each stamps its own timestamp and `ms` is measured
+///   from the previous transport's call.
+/// - A structured transport, or one with its own format, receives none of the
+///   chain's enrichment, including the timestamp.
 ///
 /// ```
 /// use logform::{json, timestamp, FinalizeExt, IntoFormatPipeline, Format, LogInfo};

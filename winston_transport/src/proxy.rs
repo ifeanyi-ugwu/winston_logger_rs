@@ -4,8 +4,8 @@
 //! [`Queryable`](crate::Queryable) (non-destructive read), `ingest_handle` from
 //! [`Ingestible`](crate::Ingestible) (write), and the transport-specific
 //! *destructive* reads
-//! ([`FileRotateHandle::rotate_and_drain`](../../winston_file/struct.FileRotateHandle.html#method.rotate_and_drain),
-//! [`MongoDBQueryHandle::query_consuming`](../../winston_mongodb/struct.MongoDBQueryHandle.html#method.query_consuming)).
+//! ([`FileRotateHandle::rotate_and_drain`](https://docs.rs/winston_file/latest/winston_file/struct.FileRotateHandle.html#method.rotate_and_drain),
+//! [`MongoDBQueryHandle::query_consuming`](https://docs.rs/winston_mongodb/latest/winston_mongodb/struct.MongoDBQueryHandle.html#method.query_consuming)).
 //!
 //! # The delivery model
 //!
@@ -40,7 +40,7 @@
 //! | target | `ingest_handle` | idempotent variant |
 //! |---|---|---|
 //! | `MongoDBTransport` | plain `insert_many`, auto `_id` | `idempotent_ingest_handle()` — keys on [`content_id`] as `_id`; re-ship = no-op |
-//! | `HttpTransport` | POST; each entry carries `_id = content_id` | the *endpoint* must dedup on `_id` (out of our hands) |
+//! | `HttpTransport` | POST; each entry carries `_id = content_id` unless its meta already has an `_id` | only if the *endpoint* dedups on `_id` |
 //! | `FileTransport`, `DailyRotateFile` | append a line | **not idempotent** — appending the same line twice gives two lines, and a flat file has no key-based upsert |
 //! | stdout/stderr | — | n/a |
 //!
@@ -53,7 +53,7 @@
 //! - [`fan_out_to_ingests`] — broadcast one source to N targets in parallel.
 //!   `FanOutStats::into_drain_receipt()` yields `Some` only if every target
 //!   took the whole payload (don't delete the source otherwise).
-//! - [`ship_rotated_files`](../../winston_daily_rotate_file/archive/fn.ship_rotated_files.html)
+//! - [`ship_rotated_files`](https://docs.rs/winston_daily_rotate_file/latest/winston_daily_rotate_file/archive/fn.ship_rotated_files.html)
 //!   — the DailyRotate workflow: list rotated files (decompressing `.gz`),
 //!   drain each into a target, delete on success. Owns the delete internally
 //!   so it's safe by construction.
@@ -62,20 +62,23 @@
 //!
 //! # The rules
 //!
-//! 1. **Delete the source only after a [`DrainReceipt`].** Enforced by the
-//!    type system for `delete_consumed`; for the `ship_rotated_files` /
-//!    `remove_file` path it's enforced because the delete is on the `Ok`
-//!    branch of the same function.
+//! 1. **Delete the source only after a [`DrainReceipt`].** The type system
+//!    enforces this for `delete_consumed`, and `ship_rotated_files` deletes a
+//!    file only after shipping it succeeds. Nothing enforces it for a file you
+//!    delete yourself, from a `FileDrain` or `list_rotated_files`.
 //! 2. **One proxy per source.** Two processes draining the same collection or
 //!    file both ship overlapping sets ⇒ duplicates (absorbed only by an
 //!    idempotent target).
-//! 3. **No overlapping ship passes.** If pass N+1 starts before pass N
-//!    deleted the file it's still draining, both ship it. Serialize passes
-//!    (a process-local mutex, or a single scheduler).
+//! 3. **No overlapping ship passes.** `ship_rotated_files` reserves each file,
+//!    so passes through handles of one transport never ship the same file at
+//!    once. A pass you write over `list_rotated_files`, `list_pending_drains`
+//!    or a MongoDB query has no such guard: if pass N+1 starts before pass N
+//!    has deleted its data, both ship it. Serialize those passes (a
+//!    process-local mutex, or a single scheduler).
 //! 4. **Flat-file targets are not idempotent.** Re-ship after a crash
 //!    re-appends. For exactly-once, the target must be a keyed store —
 //!    `idempotent_ingest_handle` MongoDB, or a dedup-aware HTTP endpoint.
-//! 5. **Recover orphaned drains.** If you use `FileTransport::rotate_and_drain`,
+//! 5. **Recover orphaned drains.** If you use `FileRotateHandle::rotate_and_drain`,
 //!    call `list_pending_drains()` at startup and re-ship anything left over.
 //!
 //! # The exactly-once-ish recipe
@@ -84,13 +87,20 @@
 //! (target), keyed on `content_id`:
 //!
 //! 1. DailyRotate writes `logform::json()` lines (canonical — sorted keys),
-//!    rotating by date or size.
+//!    rotating by date or size. Add `logform::timestamp()` ahead of `json()`:
+//!    entries with equal level, message and meta share a `content_id` and are
+//!    stored once. The timestamp has millisecond precision, and equal entries
+//!    within one millisecond still collapse; [`content_id`] says how to keep
+//!    them apart.
 //! 2. Periodically: for each rotated file, drain it via [`pipe_to_ingest`]
 //!    (it's `ship_rotated_files`' loop) into the idempotent Mongo handle;
 //!    delete the file once the `DrainReceipt` is in hand.
 //! 3. Crash anywhere ⇒ the rotated file survives ⇒ the next pass re-ships ⇒
-//!    upserts no-op the docs that made it, insert the rest ⇒ converges. No
-//!    loss, no net duplicates — given rules 2 and 3 above.
+//!    the docs that made it are skipped as duplicate `_id`s, the rest are
+//!    inserted ⇒ converges. No loss, no net duplicates — given rules 2 and 3
+//!    above, and provided `max_files` does not delete a file before it ships.
+//!    A file with an entry MongoDB can never store, such as one nested deeper
+//!    than 100 levels, fails on every pass and stays on disk.
 
 use std::fmt;
 
@@ -160,7 +170,7 @@ fn canonicalize(v: &Value) -> Value {
 /// [`FanOutStats::into_drain_receipt`] only when every fan-out target
 /// succeeded. No other code can construct one. A source-side operation that
 /// *deletes* the shipped data — most notably
-/// [`MongoDBConsumeToken::delete_consumed`](../../winston_mongodb/struct.MongoDBConsumeToken.html#method.delete_consumed)
+/// [`MongoDBConsumeToken::delete_consumed`](https://docs.rs/winston_mongodb/latest/winston_mongodb/struct.MongoDBConsumeToken.html#method.delete_consumed)
 /// — takes one as a parameter, which makes deleting the source before the ship
 /// completed a type error.
 ///
@@ -199,7 +209,7 @@ impl DrainReceipt {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// # use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource};
 /// # async fn ex(
 /// #     source: Box<dyn DynQuerySource>,
@@ -245,9 +255,9 @@ pub async fn pipe_to_ingest(
 ///
 /// Each batch of up to `batch_size` entries is cloned across all targets and
 /// shipped concurrently via `join_all`. The next batch is read only after
-/// every target has finished the current one, so memory stays bounded at one
-/// batch in flight regardless of fan-out width. The function returns when
-/// the source is exhausted.
+/// every target has finished the current one, so at most one batch is in
+/// flight, held in memory once per target and once more for the original. The
+/// function returns when the source is exhausted.
 ///
 /// Independent per-target accounting via [`FanOutStats`]: a failing target
 /// records the failure and its last error, and the function keeps going — the
@@ -266,7 +276,15 @@ pub async fn pipe_to_ingest(
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// # use winston_transport::{proxy::fan_out_to_ingests, DynIngestHandle, DynQuerySource};
+/// # async fn ex(
+/// #     source: Box<dyn DynQuerySource>,
+/// #     http_ingest: Box<dyn DynIngestHandle>,
+/// #     mongo_ingest: Box<dyn DynIngestHandle>,
+/// #     archive_file_ingest: Box<dyn DynIngestHandle>,
+/// #     path: &std::path::Path,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
 /// let stats = fan_out_to_ingests(
 ///     source,
 ///     &[&*http_ingest, &*mongo_ingest, &*archive_file_ingest],
@@ -279,6 +297,8 @@ pub async fn pipe_to_ingest(
 /// if stats.into_drain_receipt().is_some() {
 ///     std::fs::remove_file(path)?;
 /// }
+/// # Ok(())
+/// # }
 /// ```
 pub async fn fan_out_to_ingests(
     mut source: Box<dyn DynQuerySource>,
