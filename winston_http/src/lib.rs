@@ -52,6 +52,22 @@ impl fmt::Display for HttpError {
 
 impl Error for HttpError {}
 
+/// A failure of the request itself, with the URL removed from its text.
+#[derive(Debug)]
+struct RequestError(reqwest::Error);
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl Error for RequestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[derive(Debug)]
 struct Redirected;
 
@@ -115,7 +131,9 @@ impl Sender {
                 request = request.header(key, value);
             }
         }
-        let mut request = request.build().map_err(TransportError::permanent)?;
+        let mut request = request
+            .build()
+            .map_err(|e| TransportError::permanent(RequestError(e.without_url())))?;
         request
             .headers_mut()
             .entry(reqwest::header::CONTENT_TYPE)
@@ -124,10 +142,11 @@ impl Sender {
         let requested = request.url().clone();
         let response = self.client.execute(request).await.map_err(|e| {
             let permanent = e.is_builder();
+            let err = RequestError(e.without_url());
             if permanent {
-                TransportError::permanent(e)
+                TransportError::permanent(err)
             } else {
-                TransportError::other(e)
+                TransportError::other(err)
             }
         })?;
         if response.url() != &requested {
@@ -611,6 +630,27 @@ mod tests {
             limited.downcast_ref::<HttpError>().unwrap().retry_after,
             Some(Duration::from_secs(7))
         );
+    }
+
+    #[tokio::test]
+    async fn an_error_does_not_carry_the_url() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let url = format!("http://user:pw@127.0.0.1:{port}/ingest?token=SECRET");
+        let mut transport = HttpTransport::builder().url(&url).build();
+
+        let err = transport.log(entry("a")).await.expect_err("refused");
+
+        assert!(!err.is_permanent());
+        let mut text = format!("{err} {err:?}");
+        let mut source = err.source();
+        while let Some(e) = source {
+            text.push_str(&format!(" {e} {e:?}"));
+            source = e.source();
+        }
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("pw"), "{text}");
     }
 
     #[tokio::test]
