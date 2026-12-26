@@ -4210,6 +4210,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "whatwg_streams",
+ "winston",
  "winston_streams",
  "winston_transport",
 ]

@@ -2,6 +2,7 @@
 name = "winston_transport"
 version = "0.8.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "winston-transport for rust"
 license = "MIT"
 documentation = "https://docs.rs/winston_transport"

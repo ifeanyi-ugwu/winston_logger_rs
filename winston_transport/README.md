@@ -16,9 +16,10 @@ winston_transport = "0.8"
 
 ## Implement a transport
 
-A transport writes one entry at a time. The logger owns queueing and threading: it
+A transport writes the entries it is given. The logger owns queueing and threading: it
 runs one worker per transport and calls `log`, then `flush` on request and `close` at
-teardown.
+teardown. A transport with a bulk write sets `BATCHED` to `true`, and the worker passes
+entries that are waiting together to `log_batch`.
 
 ```rust
 use winston_transport::{FormattedEntry, Medium, Transport, TransportResult};

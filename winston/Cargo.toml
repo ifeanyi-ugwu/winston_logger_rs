@@ -2,6 +2,7 @@
 name = "winston"
 version = "0.9.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "winston for rust"
 license = "MIT"
 documentation = "https://docs.rs/winston"
