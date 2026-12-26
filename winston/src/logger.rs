@@ -72,6 +72,7 @@ impl std::error::Error for FlushError {}
 
 /// Settings for a transport about to be attached, from [`Logger::transport`].
 /// Nothing is attached until `add`.
+#[must_use = "nothing is attached until `add` is called"]
 pub struct TransportBuilder<'a> {
     logger: &'a Logger,
     logger_transport: LoggerTransport,

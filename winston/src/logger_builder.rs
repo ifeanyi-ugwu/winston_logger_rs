@@ -8,6 +8,7 @@ use logform::IntoFormatPipeline;
 use std::collections::HashMap;
 
 /// Builds a [`Logger`]. Get one from [`Logger::builder`].
+#[must_use = "no logger is made until `build` is called"]
 pub struct LoggerBuilder {
     options: LoggerOptions,
     spawn_fn: Option<SpawnFn>,

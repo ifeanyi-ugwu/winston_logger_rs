@@ -301,3 +301,16 @@ fn the_builders_can_be_named() {
 
     assert_eq!(transport.log_count(), 1);
 }
+
+#[test]
+fn an_unfinished_builder_chain_is_a_warning() {
+    let logger = Logger::builder().build();
+    #[expect(unused_must_use)]
+    {
+        logger.transport(MockTransport::new()).with_level("info");
+    }
+    #[expect(unused_must_use)]
+    {
+        Logger::builder().level("info");
+    }
+}
