@@ -19,7 +19,7 @@ Releases before this file are recorded in the git tags and history.
 ### Changed
 
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait and needs a tokio runtime with time and IO enabled. Build it inside one, or use `tokio_spawner`. On a current-thread runtime, use `close_async` and `flush_async`.
-- **Breaking:** `build` and `new` return `Result<_, BuildError>` instead of panicking.
+- **Breaking:** `build` and `new` return `Result<_, BuildError>` instead of panicking. A URL whose scheme is not `http` or `https` is refused.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** `HttpTransportOptions` has a public `configure_client` field, which a struct literal must set.
 - Each entry carries an `_id` derived from its content, so a receiver can drop repeats.

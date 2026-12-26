@@ -342,7 +342,8 @@ pub struct HttpTransport {
 pub enum BuildError {
     /// No URL was set.
     MissingUrl,
-    /// The URL does not parse. The reason never repeats the URL.
+    /// The URL does not parse, or its scheme is not `http` or `https`. The reason
+    /// never repeats the URL.
     InvalidUrl(String),
     /// The `reqwest` client could not be built, for example from a setting made in
     /// [`configure_client`](HttpTransportBuilder::configure_client).
@@ -375,8 +376,13 @@ impl HttpTransport {
         if options.url.is_empty() {
             return Err(BuildError::MissingUrl);
         }
-        if let Err(e) = reqwest::Url::parse(&options.url) {
-            return Err(BuildError::InvalidUrl(e.to_string()));
+        let url =
+            reqwest::Url::parse(&options.url).map_err(|e| BuildError::InvalidUrl(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            // The scheme is left out of the reason: in `user:password@host` it is the user name.
+            return Err(BuildError::InvalidUrl(
+                "it must start with http:// or https://".to_string(),
+            ));
         }
         let mut client = ClientBuilder::new();
         if let Some(configure) = &options.configure_client {
@@ -509,9 +515,8 @@ impl HttpTransportBuilder {
 
     /// Builds the transport, or says why it cannot be built.
     ///
-    /// The URL's scheme is not checked. One that is not `http` or `https` builds,
-    /// and every write then fails permanently. `localhost:8080/logs` is such a
-    /// URL: it parses with `localhost` as its scheme.
+    /// The URL needs an `http` or `https` scheme. `localhost:8080/logs` is
+    /// refused, because it parses with `localhost` as its scheme.
     pub fn build(self) -> Result<HttpTransport, BuildError> {
         HttpTransport::new(self.options)
     }
@@ -1046,26 +1051,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_url_without_a_host_is_permanent_and_names_no_url() {
+    async fn a_request_the_client_refuses_is_permanent_and_names_no_url() {
         let mut transport = HttpTransport::builder()
-            .url("mailto:ops@example.com?token=SECRET")
+            .url("http://127.0.0.1:1/?token=SECRET")
+            .configure_client(|client| client.https_only(true))
             .build()
             .unwrap();
 
-        let err = transport.log(entry("a")).await.expect_err("no host");
-
-        assert!(err.is_permanent());
-        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn an_unsupported_scheme_is_permanent_and_names_no_url() {
-        let mut transport = HttpTransport::builder()
-            .url("ftp://127.0.0.1/?token=SECRET")
-            .build()
-            .unwrap();
-
-        let err = transport.log(entry("a")).await.expect_err("scheme");
+        let err = transport.log(entry("a")).await.expect_err("https only");
 
         assert!(err.is_permanent());
         assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
@@ -1237,6 +1230,28 @@ mod tests {
         let err = HttpTransport::builder().build().err().expect("no url");
 
         assert!(matches!(err, BuildError::MissingUrl), "{err:?}");
+    }
+
+    #[test]
+    fn a_url_that_is_not_http_is_a_build_error_that_does_not_repeat_it() {
+        for url in [
+            "localhost:8080/logs?token=secret",
+            "ftp://127.0.0.1/?token=secret",
+            "mailto:ops@example.com?token=secret",
+            "secret:pw@logs.internal/ingest",
+        ] {
+            let err = HttpTransport::builder()
+                .url(url)
+                .build()
+                .err()
+                .unwrap_or_else(|| panic!("{url} was accepted"));
+
+            assert!(matches!(err, BuildError::InvalidUrl(_)), "{url}: {err:?}");
+            assert!(
+                !format!("{err} {err:?}").contains("secret"),
+                "{url}: {err:?}"
+            );
+        }
     }
 
     #[test]
