@@ -1,37 +1,26 @@
-use colored::*;
+use crate::utils::ansi::paint;
 use serde_json::Value;
 
 pub fn format_json_consistently(value: &Value, indent: usize, colorize: bool) -> String {
     let indent_str = " ".repeat(indent);
+    let leaf = |text: String, color: &str| {
+        if colorize {
+            paint(color, &text)
+        } else {
+            text
+        }
+    };
     match value {
         Value::String(s) => {
             if colorize {
-                format!("'{}'", s.green())
+                format!("'{}'", paint("green", s))
             } else {
                 format!("'{}'", s)
             }
         }
-        Value::Number(n) => {
-            if colorize {
-                n.to_string().blue().to_string()
-            } else {
-                n.to_string()
-            }
-        }
-        Value::Bool(b) => {
-            if colorize {
-                b.to_string().yellow().to_string()
-            } else {
-                b.to_string()
-            }
-        }
-        Value::Null => {
-            if colorize {
-                "null".red().to_string()
-            } else {
-                "null".to_string()
-            }
-        }
+        Value::Number(n) => leaf(n.to_string(), "blue"),
+        Value::Bool(b) => leaf(b.to_string(), "yellow"),
+        Value::Null => leaf("null".to_string(), "red"),
         Value::Object(map) => {
             if map.is_empty() {
                 "{}".to_string()
@@ -46,8 +35,8 @@ pub fn format_json_consistently(value: &Value, indent: usize, colorize: bool) ->
                         formatted_value.trim()
                     ));
                 }
-                result.pop(); // Remove last newline
-                result.pop(); // Remove last comma
+                result.pop();
+                result.pop();
                 result.push_str(&format!("\n{}}}", indent_str));
                 result
             }
@@ -64,8 +53,8 @@ pub fn format_json_consistently(value: &Value, indent: usize, colorize: bool) ->
                         format_json_consistently(v, indent + 2, colorize).trim()
                     ));
                 }
-                result.pop(); // Remove last newline
-                result.pop(); // Remove last comma
+                result.pop();
+                result.pop();
                 result.push_str(&format!("\n{}]", indent_str));
                 result
             }

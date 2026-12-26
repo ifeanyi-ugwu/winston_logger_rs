@@ -80,12 +80,10 @@ pub fn cli() -> CliFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use colored::control::set_override;
     use std::collections::HashMap;
 
     #[test]
     fn test_cli_format() {
-        set_override(true);
 
         let levels = HashMap::from([
             ("info".to_string(), "info".to_string()),
@@ -105,7 +103,6 @@ mod tests {
 
     #[test]
     fn test_cli_format_with_options() {
-        set_override(true);
 
         let levels = HashMap::from([
             ("info".to_string(), "info".to_string()),
