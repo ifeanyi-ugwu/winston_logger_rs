@@ -1704,7 +1704,6 @@ version = "0.8.0-dev"
 dependencies = [
  "chrono",
  "colored",
- "criterion",
  "regex",
  "serde",
  "serde_json",
