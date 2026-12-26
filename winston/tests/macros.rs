@@ -284,3 +284,18 @@ fn log_async_macro_takes_a_variable_message_and_metadata_for_the_global_logger()
 
     assert_one_entry_with_id(&transport, "from a variable, async");
 }
+
+#[cfg(feature = "async-log")]
+winston::create_async_level_macros!(info);
+
+#[cfg(feature = "async-log")]
+#[test]
+#[serial]
+fn async_level_macro_takes_a_literal_message_and_metadata_for_the_global_logger() {
+    let transport = global_transport();
+
+    futures::executor::block_on(async { info_async!("literal", meta!(id = 1)).await });
+    winston::flush().unwrap();
+
+    assert_one_entry_with_id(&transport, "literal");
+}

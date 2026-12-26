@@ -299,15 +299,17 @@ macro_rules! create_level_macros {
 /// [`log_async!`]. Each generated macro expands to an `async {}` block —
 /// call it with `.await`. Opt-in behind the `async-log` feature.
 ///
-/// The global logger takes metadata only in the `@global` form.
+/// The global logger takes metadata directly when the message is a literal, and
+/// needs `@global` when the message is any other expression.
 ///
 /// ```no_run
 /// winston::create_async_level_macros!(error, warn, info, debug, trace);
 ///
-/// async fn run(logger: winston::Logger, region: &str) {
+/// async fn run(logger: winston::Logger, region: &str, status: String) {
 ///     info_async!(logger, "ready").await;
 ///     warn_async!("degraded").await; // global logger
-///     warn_async!(@global, "degraded", winston::meta!(region = region)).await;
+///     warn_async!("degraded", winston::meta!(region = region)).await;
+///     warn_async!(@global, status, winston::meta!(region = region)).await;
 /// }
 /// # fn main() {}
 /// ```
@@ -319,6 +321,11 @@ macro_rules! create_async_level_macros {
             $crate::paste::paste! {
                 #[macro_export]
                 macro_rules! [<$level _async>] {
+                    // Global logger, literal message and metadata. Precedes the
+                    // explicit logger arms, which match the same two tokens.
+                    ($message:literal, $meta:expr) => {
+                        $crate::log_async!($level, $message, $meta)
+                    };
                     // Explicit logger, no metadata.
                     ($logger:expr, $message:expr) => {
                         $crate::log_async!($logger, $level, $message)
