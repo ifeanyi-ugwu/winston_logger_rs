@@ -43,9 +43,12 @@ pub struct TransportStats {
     /// (policy drops); always 0 for sync `log` and when the `async-log`
     /// feature is off.
     pub cancelled_total: u64,
-    /// `log`, `flush` or `close` calls on the transport that returned
-    /// an error. The failed entry is not retried, and the transport keeps
-    /// receiving later entries.
+    /// Entries that reached the transport and were lost because the write
+    /// failed. A failed batch counts every entry in it. A failed `flush` or
+    /// `close` adds one, because the transport does not report how many entries
+    /// it affected. Failed entries are not retried, and the transport keeps
+    /// receiving later ones. For a direct sink, the entries it
+    /// [dropped](crate::Offer::Dropped); its failed flushes are not counted.
     pub failed_total: u64,
 }
 
@@ -67,7 +70,8 @@ impl TransportOp {
     }
 }
 
-/// Receives every failed transport call, on the transport's worker. It runs
+/// Receives every failed transport call, on the transport's worker, once per
+/// call: a failed batch is one report. It runs
 /// outside the logger, so it must not log through the logger it observes: each
 /// failure would log an entry that fails in turn.
 pub type ErrorHook = Arc<dyn Fn(TransportOp, &TransportError) + Send + Sync>;
@@ -82,16 +86,19 @@ pub(crate) struct TransportStatsInner {
 }
 
 impl TransportStatsInner {
-    pub(crate) fn record_failure(&self, op: TransportOp, err: &TransportError) {
-        let n = self.failed_total.fetch_add(1, Ordering::Relaxed) + 1;
+    /// `lost` is how much the failure adds to `failed_total`.
+    pub(crate) fn record_failure(&self, op: TransportOp, lost: usize, err: &TransportError) {
+        let lost = lost as u64;
+        let before = self.failed_total.fetch_add(lost, Ordering::Relaxed);
+        let n = before + lost;
         if let Some(hook) = self.on_error.get() {
             hook(op, err);
             return;
         }
         let op = op.as_str();
-        // First failure, then every 1000th, so a dead sink does not flood stderr.
-        if n == 1 || n.is_multiple_of(1000) {
-            eprintln!("[winston] transport {op} failed ({n} failures so far): {err}");
+        // First failure, then once per 1000, so a dead sink does not flood stderr.
+        if before == 0 || before / 1000 != n / 1000 {
+            eprintln!("[winston] transport {op} failed (failed_total: {n}): {err}");
         }
     }
 

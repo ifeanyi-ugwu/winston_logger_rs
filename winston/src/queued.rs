@@ -103,6 +103,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
         match msg {
             SlotMessage::Entry(entry) => {
                 let first = E::from_formatted(entry);
+                let mut entries = 1;
                 // A lone entry is written without allocating a batch.
                 let result = if !T::BATCHED {
                     transport.log(first).await
@@ -123,6 +124,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
                                     None => break,
                                 }
                             }
+                            entries = batch.len();
                             transport.log_batch(batch).await
                         }
                         Some(barrier) => {
@@ -132,12 +134,12 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
                     }
                 };
                 if let Err(err) = result {
-                    stats.record_failure(TransportOp::Log, &err);
+                    stats.record_failure(TransportOp::Log, entries, &err);
                 }
             }
             SlotMessage::Flush(ack) => {
                 if let Err(err) = transport.flush().await {
-                    stats.record_failure(TransportOp::Flush, &err);
+                    stats.record_failure(TransportOp::Flush, 1, &err);
                 }
                 let _ = ack.send(());
             }
@@ -145,7 +147,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
         }
     }
     if let Err(err) = transport.close().await {
-        stats.record_failure(TransportOp::Close, &err);
+        stats.record_failure(TransportOp::Close, 1, &err);
     }
     let _ = done.send(());
 }
