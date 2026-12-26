@@ -34,6 +34,7 @@ Releases before this file are recorded in the git tags and history.
 - The `hidden` colour name is no longer accepted. `grey`, `gray`, `inverse` and space-separated lists are.
 - `logstash` writes `@timestamp` with millisecond precision and a `Z` suffix when it generates or converts one.
 - The minimum supported Rust version is 1.88.
+- **Breaking:** `config::*::levels` returns `u8` ranks, the type the level options of `winston` take.
 
 ### Fixed
 

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Severity ranks from `error` (0, most severe) to `silly` (9): `error`,
 /// `warn`, `help`, `data`, `info`, `debug`, `prompt`, `verbose`, `input`,
 /// `silly`.
-pub fn levels() -> HashMap<String, usize> {
+pub fn levels() -> HashMap<String, u8> {
     HashMap::from([
         ("error".to_string(), 0),
         ("warn".to_string(), 1),

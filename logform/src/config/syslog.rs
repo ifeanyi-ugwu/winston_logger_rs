@@ -13,7 +13,7 @@ use std::collections::HashMap;
 /// To pad messages for these names, pass the keys to the `with_levels` method of
 /// [`pad_levels`](crate::pad_levels):
 /// `pad_levels().with_levels(syslog::levels().into_keys())`.
-pub fn levels() -> HashMap<String, usize> {
+pub fn levels() -> HashMap<String, u8> {
     HashMap::from([
         ("emerg".to_string(), 0),
         ("alert".to_string(), 1),
