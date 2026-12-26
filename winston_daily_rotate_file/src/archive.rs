@@ -15,10 +15,10 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use winston_file::FileSource;
+use winston_file::{set_aside, FileSource};
 use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery};
 
-use crate::{log_files::append_suffix, DailyRotateRotationHandle};
+use crate::DailyRotateRotationHandle;
 
 /// One pass: list rotated files, drain each into `target`, delete on success.
 ///
@@ -34,9 +34,9 @@ use crate::{log_files::append_suffix, DailyRotateRotationHandle};
 ///
 /// A file holding a line that is not a log entry ships nothing and is reported
 /// as a ship failure on every pass until the line is removed. The exception is a
-/// last line that was cut short, as a crash or a full disk leaves it: the entries
-/// before it ship, and the fragment is kept beside the log in `<file>.torn`,
-/// which `max_files` does not count.
+/// last line that was cut short, as a crash or a full disk leaves it: it is saved
+/// beside the log in `<file>.torn`, which `max_files` does not count, and then the
+/// entries before it ship.
 ///
 /// # Recommended periodic-shipping pattern
 ///
@@ -85,12 +85,8 @@ pub async fn ship_rotated_files(
         match ship_one(&path, target, batch_size).await {
             Ok((n, torn)) => {
                 stats.entries_shipped += n;
-                let kept = match &torn {
-                    Some(line) => std::fs::write(append_suffix(&path, ".torn"), line),
-                    None => Ok(()),
-                };
-                stats.torn_lines += usize::from(torn.is_some());
-                match kept.and_then(|()| std::fs::remove_file(&path)) {
+                stats.torn_lines += usize::from(torn);
+                match std::fs::remove_file(&path) {
                     Ok(()) => stats.files_shipped += 1,
                     Err(e) => {
                         // Entries are at the target but we couldn't delete the
@@ -115,7 +111,7 @@ async fn ship_one(
     path: &Path,
     target: &dyn DynIngestHandle,
     batch_size: usize,
-) -> Result<(usize, Option<Vec<u8>>), ShipError> {
+) -> Result<(usize, bool), ShipError> {
     // A failed pass is repeated, so a file that would fail partway must fail
     // before any of it reaches the target.
     let (length, torn) = split_torn_line(path)
@@ -128,11 +124,15 @@ async fn ship_one(
         .map_err(|e| ShipError::Read(e.to_string()))?
         .is_some()
     {}
+    if let Some(line) = &torn {
+        // Before shipping, for the same reason: this can fail on every pass.
+        set_aside(path, line).map_err(ShipError::SetAside)?;
+    }
 
     let receipt = pipe_to_ingest(open_rotated(path, length)?, target, batch_size)
         .await
         .map_err(|e| ShipError::Pipe(e.to_string()))?;
-    Ok((receipt.entries_shipped(), torn))
+    Ok((receipt.entries_shipped(), torn.is_some()))
 }
 
 /// The length of the file's content up to an incomplete last line, and that
@@ -202,6 +202,7 @@ pub struct ShipStats {
 enum ShipError {
     Open(std::io::Error),
     Read(String),
+    SetAside(std::io::Error),
     Pipe(String),
 }
 
@@ -210,6 +211,7 @@ impl std::fmt::Display for ShipError {
         match self {
             ShipError::Open(e) => write!(f, "open: {e}"),
             ShipError::Read(e) => write!(f, "read: {e}"),
+            ShipError::SetAside(e) => write!(f, "save the incomplete last line: {e}"),
             ShipError::Pipe(e) => write!(f, "pipe: {e}"),
         }
     }

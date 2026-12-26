@@ -180,3 +180,65 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
         "{\"level\":\"info\",\"mess"
     );
 }
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_torn_line_is_not_written_through_a_planted_symlink() {
+        let temp = TempDir::new().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let log = temp.path().join("app.log.2000-01-01");
+        std::fs::write(&log, "{\"level").unwrap();
+        symlink(&victim, temp.path().join("app.log.2000-01-01.torn")).unwrap();
+        let transport = DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .build()
+            .unwrap();
+
+        let target = Capture::default();
+        block_on(ship_rotated_files(
+            &transport.rotation_handle(),
+            &target,
+            10,
+        ))
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!log.exists());
+        let saved = temp.path().join("app.log.2000-01-01.torn.1");
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "{\"level");
+    }
+
+    #[test]
+    fn nothing_ships_while_a_torn_line_cannot_be_saved() {
+        let temp = TempDir::new().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let content = format!("{}{{\"level", line("whole"));
+        std::fs::write(logs.join("app.log.2000-01-01"), content).unwrap();
+        let transport = DailyRotateFile::builder()
+            .filename(logs.join("app.log"))
+            .build()
+            .unwrap();
+        let rotation = transport.rotation_handle();
+        let target = Capture::default();
+        let pass = || block_on(ship_rotated_files(&rotation, &target, 10)).unwrap();
+
+        set_mode(&logs, 0o555);
+        let failed: Vec<_> = (0..3).map(|_| pass().ship_failures).collect();
+        set_mode(&logs, 0o755);
+        assert!(target.0.lock().unwrap().is_empty());
+        assert_eq!(failed, [1, 1, 1]);
+
+        assert_eq!(pass().files_shipped, 1);
+        assert_eq!(*target.0.lock().unwrap(), ["whole"]);
+    }
+}
