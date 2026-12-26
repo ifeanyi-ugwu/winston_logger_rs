@@ -160,6 +160,42 @@ fn flush_writes_accepted_entries_while_a_log_async_is_suspended() {
     assert_eq!(written, 2);
 }
 
+#[cfg(feature = "async-log")]
+#[test]
+fn every_refused_log_async_returns_while_the_transport_is_closing() {
+    finishes(|| {
+        let (started_tx, started) = mpsc::channel();
+        let (let_log, may_log) = mpsc::channel::<()>();
+        let (let_close, may_close) = mpsc::channel::<()>();
+        let transport = Acting {
+            on_log: Some(Box::new(move || {
+                started_tx.send(()).unwrap();
+                may_log.recv().unwrap();
+            })),
+            on_close: Some(Box::new(move || may_close.recv().unwrap())),
+            ..Default::default()
+        };
+        let logger = Logger::builder()
+            .transport(LoggerTransport::new(transport).with_queue_capacity(1))
+            .build();
+        logger.log(entry());
+        started.recv().unwrap();
+        logger.log(entry());
+        let mut waiting = futures::future::join_all((0..32).map(|_| logger.log_async(entry())));
+        assert!(futures::FutureExt::now_or_never(&mut waiting).is_none());
+
+        let closer = std::thread::spawn({
+            let logger = logger.clone();
+            move || logger.close()
+        });
+        let_log.send(()).unwrap();
+        block_on(waiting);
+
+        let_close.send(()).unwrap();
+        closer.join().unwrap();
+    });
+}
+
 /// Runs `on_close` in the second poll of `close`.
 struct TwoPolls<F> {
     on_close: F,

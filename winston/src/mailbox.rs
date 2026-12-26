@@ -199,7 +199,10 @@ impl<T> MailboxSender<T> {
         let capacity = self.inner.capacity;
         let receiver_dropped = &self.inner.receiver_dropped;
         let mut state = self.inner.state.lock();
-        while state.queue.len() >= capacity && !receiver_dropped.load(Ordering::Acquire) {
+        while state.queue.len() >= capacity
+            && !state.sealed
+            && !receiver_dropped.load(Ordering::Acquire)
+        {
             if state.parked == 0 {
                 state.taken = 0;
                 state.since = Instant::now();
@@ -247,8 +250,8 @@ impl<T> MailboxSender<T> {
     }
 
     /// Push the last message without waiting for room. Only barriers are
-    /// accepted after it. Errors if the mailbox is already sealed or the
-    /// receiver dropped.
+    /// accepted after it, and waiting producers are refused. Errors if the
+    /// mailbox is already sealed or the receiver dropped.
     pub(crate) fn push_last(&self, msg: T) -> Result<(), SendError<T>> {
         let mut state = self.inner.state.lock();
         if state.sealed || self.inner.receiver_dropped.load(Ordering::Acquire) {
@@ -258,12 +261,17 @@ impl<T> MailboxSender<T> {
         state.queue.push_back(msg);
         drop(state);
         self.inner.consumer_waker.wake();
+        // The consumer wakes producers as it takes messages. It can be stuck on
+        // one, and fewer can be left than there are async producers waiting.
+        self.inner.producer_condvar.notify_all();
+        #[cfg(feature = "async-log")]
+        self.inner.room.notify(usize::MAX);
         Ok(())
     }
 
     /// Async push that awaits room, yielding the task (not parking the thread)
-    /// while a `Block`-policy mailbox is full. Errors only if the receiver
-    /// dropped while waiting.
+    /// while a `Block`-policy mailbox is full. Errors if the mailbox is sealed
+    /// or the receiver drops.
     ///
     /// Cancellation-safe: dropping the returned future before it resolves
     /// abandons the send — the entry is not enqueued (ADR 0009's cancellation
@@ -751,6 +759,61 @@ mod tests {
 
             assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         });
+    }
+
+    #[test]
+    fn sealing_refuses_parked_producers_at_once() {
+        finishes(|| {
+            let (tx, _rx) = channel::<u32>(1);
+            tx.try_push(0).unwrap();
+            let tx = Arc::new(tx);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            for i in 0..3 {
+                let (tx, done_tx) = (Arc::clone(&tx), done_tx.clone());
+                std::thread::spawn(move || done_tx.send(tx.push_blocking(i).is_err()));
+            }
+            while tx.inner.state.lock().parked < 3 {
+                std::thread::yield_now();
+            }
+
+            tx.push_last(9).unwrap();
+
+            for _ in 0..3 {
+                assert_eq!(done_rx.recv(), Ok(true));
+            }
+        });
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    fn sealing_refuses_waiting_async_producers_at_once() {
+        use futures::FutureExt;
+        use std::future::Future;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Woken(AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, _rx) = channel::<u32>(1);
+        tx.try_push(0).unwrap();
+        let mut waiting: Vec<_> = (0..3).map(|i| Box::pin(tx.send(i))).collect();
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = Arc::clone(&woken).into();
+        let mut cx = Context::from_waker(&waker);
+        for send in &mut waiting {
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+        }
+
+        tx.push_last(9).unwrap();
+
+        assert_eq!(woken.0.load(Ordering::SeqCst), 3);
+        for send in waiting {
+            assert!(matches!(send.now_or_never(), Some(Err(_))));
+        }
     }
 
     #[test]
