@@ -8,19 +8,20 @@ use std::{
     },
 };
 
-use futures::channel::{mpsc as fmpsc, oneshot};
-use futures::future::{BoxFuture, Shared};
+use futures::channel::mpsc as fmpsc;
+use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
 use winston_transport::{DynQueryHandle, TransportError};
 
 use crate::{
+    completion::{self, Completion, Reporter},
     delivery::{is_delivering, mark_close},
     logger::TransportHandle,
     logger_levels::LoggerLevels,
     logger_transport::Backend,
     logger_transport::LoggerTransport,
-    queued::{Queued, WorkerDone},
+    queued::Queued,
     sink::{Fanout, Offer, Sink},
 };
 
@@ -245,7 +246,7 @@ pub(crate) struct Route {
     pub(crate) sink: Arc<dyn Sink<FormattedEntry>>,
     /// Set for a queued route. Its worker drains the queue and closes the
     /// transport once `sink` is dropped, so it needs no call to close.
-    worker_done: Option<WorkerDone>,
+    worker_done: Option<Completion>,
     /// Whether the transport wants a rendered line; see `TransportEntry::RENDERS`.
     pub(crate) renders: bool,
 }
@@ -641,46 +642,40 @@ fn min_severity(
     max_severity
 }
 
-/// Resolves when a set of routes has finished closing.
-pub(crate) type Completion = Shared<BoxFuture<'static, ()>>;
-
 /// Routes that no longer receive entries and have to be closed.
 pub(crate) struct Retired {
-    /// A direct route carries the sender that reports its close.
-    routes: Vec<(Arc<Route>, Option<oneshot::Sender<()>>)>,
-    completion: Completion,
+    /// A direct route carries the reporter of its close.
+    routes: Vec<(Arc<Route>, Option<Reporter>)>,
+    completions: Vec<Completion>,
 }
 
 impl Retired {
     pub(crate) fn new(routes: Vec<Arc<Route>>) -> Self {
-        let mut done = Vec::with_capacity(routes.len());
+        let mut completions = Vec::with_capacity(routes.len());
         let routes = routes
             .into_iter()
             .map(|route| {
                 let (reporter, closed) = match &route.worker_done {
                     Some(worker_done) => (None, worker_done.clone()),
                     None => {
-                        let (reporter, closed) = oneshot::channel();
-                        (Some(reporter), closed.shared())
+                        let (reporter, closed) = completion::channel();
+                        (Some(reporter), closed)
                     }
                 };
-                done.push(closed);
+                completions.push(closed);
                 (route, reporter)
             })
             .collect();
-        let completion = async move {
-            futures::future::join_all(done).await;
-        };
         Self {
             routes,
-            completion: completion.boxed().shared(),
+            completions,
         }
     }
 
-    /// Resolves when every route is closed, whoever closes it, and also when a
-    /// close is abandoned or a worker dies.
-    pub(crate) fn completion(&self) -> Completion {
-        self.completion.clone()
+    /// One per route, done when it is closed, whoever closes it, and also when
+    /// its close is abandoned or its worker dies.
+    pub(crate) fn completions(&self) -> &[Completion] {
+        &self.completions
     }
 
     /// Flush and close every route in parallel, then drop its stats entry. One
@@ -698,7 +693,7 @@ impl Retired {
 
     /// Blocking [`close`](Retired::close). On a thread that is delivering an
     /// entry it does not wait, because that thread can be the one that drains a
-    /// queue. [`completion`](Retired::completion) then tells when it is over.
+    /// queue. [`completions`](Retired::completions) then tell when it is over.
     pub(crate) fn close_sync(self, spawn_fn: &SpawnFn, stats_map: &TransportStatsMap) {
         if self.routes.is_empty() {
             return;
@@ -725,12 +720,12 @@ impl Retired {
     }
 }
 
-async fn close_route(route: Arc<Route>, done: Option<oneshot::Sender<()>>) {
+async fn close_route(route: Arc<Route>, done: Option<Reporter>) {
     match done {
         None => route.sink.close().await,
         Some(done) => {
             mark_close(route.sink.close()).await;
-            let _ = done.send(());
+            drop(done);
         }
     }
 }

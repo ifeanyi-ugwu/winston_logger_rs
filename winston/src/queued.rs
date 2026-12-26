@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::channel::oneshot;
-use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, StreamExt};
+use futures::future::BoxFuture;
+use futures::StreamExt;
 use logform::FormattedEntry;
 use winston_transport::{Transport, TransportEntry};
 
 use crate::{
+    completion::{self, Completion, Reporter},
     delivery::{is_delivering, MarkedWorker},
     logger::TransportHandle,
     logger_options::OverflowPolicy,
@@ -26,7 +27,7 @@ use crate::{
 pub(crate) type TransportWorkerBuilder = Box<
     dyn FnOnce(
             MailboxReceiver<SlotMessage>,
-            oneshot::Sender<()>,
+            Reporter,
             Arc<TransportStatsInner>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
         + Send,
@@ -87,7 +88,7 @@ impl SlotMessage {
 async fn worker<E: TransportEntry, T: Transport<E>>(
     mut transport: T,
     mut mailbox_rx: MailboxReceiver<SlotMessage>,
-    done: oneshot::Sender<()>,
+    done: Reporter,
     stats: Arc<TransportStatsInner>,
 ) {
     // A barrier read while collecting a batch is handled after the batch.
@@ -149,17 +150,15 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
     if let Err(err) = transport.close().await {
         stats.record_failure(TransportOp::Close, 1, &err);
     }
-    let _ = done.send(());
+    drop(done);
 }
-
-/// Resolves when a worker has exited, with an error if it did not finish.
-pub(crate) type WorkerDone = Shared<oneshot::Receiver<()>>;
 
 struct QueuedInner {
     handle: Option<TransportHandle>,
     overflow: OverflowPolicy,
     mailbox_tx: MailboxSender<SlotMessage>,
-    worker_done: WorkerDone,
+    /// Done when the worker has closed the transport or died.
+    worker_done: Completion,
     stats: Arc<TransportStatsInner>,
     /// Edge-trigger state for `BackpressureEvent`. Not synchronised across
     /// concurrent producers: the swap on every push gives at least one
@@ -211,15 +210,15 @@ impl Queued {
         event_senders: Option<EventSenders>,
     ) -> Self {
         let (mailbox_tx, mailbox_rx) = mailbox::channel::<SlotMessage>(capacity);
-        let (done_tx, done_rx) = oneshot::channel();
-        let worker = builder(mailbox_rx, done_tx, Arc::clone(&stats));
+        let (done, worker_done) = completion::channel();
+        let worker = builder(mailbox_rx, done, Arc::clone(&stats));
         spawn(Box::pin(MarkedWorker::new(worker)));
         Self {
             inner: Arc::new(QueuedInner {
                 handle,
                 overflow,
                 mailbox_tx,
-                worker_done: done_rx.shared(),
+                worker_done,
                 stats,
                 was_saturated: AtomicBool::new(false),
                 event_senders,
@@ -227,9 +226,9 @@ impl Queued {
         }
     }
 
-    /// Resolves when the worker has closed the transport and exited. Holding it
-    /// does not keep the queue open.
-    pub(crate) fn worker_done(&self) -> WorkerDone {
+    /// Done when the worker has closed the transport or died. Holding it does not
+    /// keep the queue open.
+    pub(crate) fn worker_done(&self) -> Completion {
         self.inner.worker_done.clone()
     }
 
@@ -318,7 +317,7 @@ impl Sink<FormattedEntry> for Queued {
         Box::pin(async move {
             self.flush().await;
             let _ = self.inner.mailbox_tx.push_last(SlotMessage::Close);
-            let _ = self.worker_done().await;
+            self.inner.worker_done.wait().await;
         })
     }
 }

@@ -1,16 +1,16 @@
 use crate::{
+    completion::Completion,
     delivery::{in_close, is_delivering},
     logger_builder::LoggerBuilder,
     logger_options::{LoggerOptions, OverflowPolicy},
     logger_transport::{IntoLoggerTransport, LoggerTransport},
     pipeline::{
-        self, build_route, BackpressureEvent, Completion, EventSenders, Retired, Routing,
-        TransportStats, TransportStatsMap,
+        self, build_route, BackpressureEvent, EventSenders, Retired, Routing, TransportStats,
+        TransportStatsMap,
     },
 };
 use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
-use futures::FutureExt;
 use logform::{LogInfo, Meta};
 use std::{
     collections::VecDeque,
@@ -237,7 +237,7 @@ impl Core {
             // A route in it can be one that is closing, whose worker ends only
             // when nothing can send to it.
             drop(routing);
-            futures::future::join_all(unfinished).await;
+            wait_for(&unfinished).await;
         });
         Ok(())
     }
@@ -251,24 +251,23 @@ impl Core {
     }
 
     /// Record a close that a later `flush` or `close` waits for.
-    fn track(&self, completion: Completion) {
+    fn track(&self, retired: &Retired) {
         let mut closing = self.closing.lock();
-        closing.retain(|c| c.clone().now_or_never().is_none());
-        closing.push(completion);
+        closing.retain(|c| !c.is_done());
+        closing.extend_from_slice(retired.completions());
     }
 
     /// Closes that have started and not finished.
     fn unfinished(&self) -> Vec<Completion> {
-        let mut closing = self.closing.lock().clone();
-        closing.retain(|c| c.clone().now_or_never().is_none());
-        closing
+        let closing = self.closing.lock();
+        closing.iter().filter(|c| !c.is_done()).cloned().collect()
     }
 
     /// Returns at once on a thread that a close can be waiting for.
     async fn wait_for_unfinished(&self) {
         let unfinished = self.unfinished();
         if !unfinished.is_empty() && !is_delivering() && !in_close() {
-            futures::future::join_all(unfinished).await;
+            wait_for(&unfinished).await;
         }
     }
 
@@ -286,7 +285,7 @@ impl Core {
         let cur = self.routing.load_full();
         let retired = Retired::new(cur.routes.clone());
         // Tracked first, so whoever sees the logger closed finds it.
-        self.track(retired.completion());
+        self.track(&retired);
         self.is_closed.store(true, Ordering::Release);
         self.routing.store(Arc::new(cur.with_routes(Vec::new())));
         Some(retired)
@@ -422,7 +421,7 @@ impl Core {
     fn retire(&self, routes: Vec<Arc<pipeline::Route>>) -> Retired {
         let retired = Retired::new(routes);
         if is_delivering() {
-            self.track(retired.completion());
+            self.track(&retired);
         }
         retired
     }
@@ -527,6 +526,10 @@ impl Core {
             self.routing.load_full().drain_buffer_to_routes();
         }
     }
+}
+
+async fn wait_for(closing: &[Completion]) {
+    futures::future::join_all(closing.iter().map(Completion::wait)).await;
 }
 
 impl Drop for Core {

@@ -1,3 +1,4 @@
+mod completion;
 mod delivery;
 mod global;
 mod log_macros;
