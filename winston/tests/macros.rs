@@ -359,3 +359,29 @@ mod caller_without_serde_json {
         assert!(logs.iter().all(|log| log.meta.contains_key("id")));
     }
 }
+
+mod level_lists_with_a_trailing_comma {
+    use super::common::MockTransport;
+    use winston::Logger;
+
+    winston::create_log_methods!(info, warn,);
+    winston::create_level_macros!(warn,);
+
+    #[test]
+    fn generate_the_same_methods_and_macros() {
+        let transport = MockTransport::new();
+        let logger = Logger::builder().transport(transport.clone()).build();
+
+        logger.info("method", None);
+        logger.warn("last method", None);
+        warn!(logger, "macro");
+        logger.flush().unwrap();
+
+        let levels: Vec<_> = transport
+            .get_logs()
+            .into_iter()
+            .map(|log| log.level)
+            .collect();
+        assert_eq!(levels, ["info", "warn", "warn"]);
+    }
+}

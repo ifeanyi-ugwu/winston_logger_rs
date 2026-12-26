@@ -219,7 +219,7 @@ macro_rules! meta {
 /// ```
 #[macro_export]
 macro_rules! create_log_methods {
-    ($($level:ident),*) => {
+    ($($level:ident),* $(,)?) => {
         pub trait LoggerMethods {
             $(
                 fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>);
@@ -342,7 +342,7 @@ macro_rules! create_async_log_methods {
 /// ```
 #[macro_export]
 macro_rules! create_level_macros {
-    ($($level:ident),*) => {
+    ($($level:ident),* $(,)?) => {
         $(
             macro_rules! $level {
                 // using the @global is unclean, this would still allow them pass in string literals naturally whilst keeping the @global arm for flexibility of passing the message via an expression

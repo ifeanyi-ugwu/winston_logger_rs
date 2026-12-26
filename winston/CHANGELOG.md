@@ -54,5 +54,6 @@ Releases before this file are recorded in the git tags and history.
 - Logging after `close` no longer blocks the caller for good once the queue fills.
 - `flush` called from several threads no longer returns before the caller's own entries are written.
 - Macros from `create_level_macros!` called without metadata compile in expression position, such as a `match` arm.
+- `create_log_methods!` and `create_level_macros!` accept a trailing comma after the last level.
 
 [Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston-v0.8.2...HEAD
