@@ -429,7 +429,8 @@ mod display_tests {
             .with_meta("host", "example.com");
 
         let display = format!("{}", log);
-        // meta is a HashMap so key order isn't guaranteed — check parts separately
+        // serde_json sorts the keys unless the build enables its preserve_order
+        // feature, so compare parsed values.
         assert!(display.starts_with("ERROR Connection failed "));
         let json_part = &display["ERROR Connection failed ".len()..];
         let parsed: serde_json::Value = serde_json::from_str(json_part).unwrap();
