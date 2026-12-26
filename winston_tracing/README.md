@@ -120,10 +120,11 @@ location. A field of that name recorded on the event replaces it, and one record
 span around the event does not. `module_path` appears only when it differs from
 `target`. `span` is the name of the closest span, unless a `span` field was recorded.
 
-A field named `level` becomes `meta_level`, because the entry has a level of its own, and
-a span field named `message` becomes `meta_message`. An error is one string with its
-sources, such as `query failed: connection refused`. Values JSON cannot hold, such as
-NaN and 128-bit integers, are strings.
+A field named `level` becomes `meta_level`, because the entry has a level of its own,
+and a span field named `message` becomes `meta_message`. Recording both `level` and
+`meta_level` on one event keeps only the last. An error is one string with its sources,
+such as `query failed: connection refused`. Values JSON cannot hold, such as NaN and
+128-bit integers, are strings.
 
 **The `log` crate.** Records bridged by `tracing-log` keep their own target and
 location.
@@ -135,8 +136,10 @@ crate leave out every event and span entry that comes from a transport's worker,
 Other layers still see them, so put a `fmt` layer beside this one to watch a transport.
 
 The check looks at the current thread. Work a transport hands to another thread or task,
-such as `spawn_blocking` or an HTTP client's connection task, is not covered. Exclude it by
-target:
+such as `spawn_blocking` or an HTTP client's connection task, is not covered. On a
+`WinstonLayer` it can deadlock: a transport that awaits a helper thread never makes room in
+its full `Block` queue, and the helper waits for that room to log its event. Exclude such
+work by target:
 
 ```rust,no_run
 use tracing_subscriber::{filter::filter_fn, prelude::*};
@@ -149,9 +152,11 @@ tracing_subscriber::registry()
     .init();
 ```
 
-When the application calls `Logger::log` itself, events from the logger's formats and from
-a `Sink` of your own are not recognised. A format's event is logged as one more entry, and
-a sink that emits an event while it holds its lock deadlocks.
+When the application calls `Logger::log` itself, events from the logger's formats and
+from a `Sink` of your own are not recognised. A format's event is logged as one more
+entry, and a sink that emits an event while it holds its lock deadlocks. If your `Sink`
+runs a worker task of its own, events from that task are not recognised whoever logs the
+entry; exclude them by target.
 
 A transport cannot forward entries to these layers by emitting them as `tracing` events,
 since they come from a worker. Hand them to the other `Logger` instead, and await
