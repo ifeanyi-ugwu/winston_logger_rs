@@ -202,7 +202,74 @@ fn restarts_that_log_nothing_do_not_push_out_files_with_entries() {
     }
 
     assert_eq!(messages(&temp.path().join(today("app.log"))), ["kept"]);
-    assert_eq!(names(temp.path()).len(), 2, "{:?}", names(temp.path()));
+}
+
+#[test]
+fn empty_files_of_earlier_dates_are_deleted_and_not_counted() {
+    let temp = TempDir::new().unwrap();
+    for (name, content) in [
+        ("app.log.2000-01-01", line("kept")),
+        ("app.log.2000-01-02", String::new()),
+        ("app.log.2000-01-03", String::new()),
+    ] {
+        std::fs::write(temp.path().join(name), content).unwrap();
+    }
+    let _transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_files(2)
+        .build()
+        .unwrap();
+    assert_eq!(
+        names(temp.path()),
+        ["app.log.2000-01-01".to_owned(), today("app.log")]
+    );
+}
+
+#[test]
+fn a_transport_that_starts_leaves_the_empty_file_of_another_alone() {
+    let temp = TempDir::new().unwrap();
+    let build = || {
+        DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .max_files(14)
+            .zipped_archive(true)
+            .build()
+            .unwrap()
+    };
+    let mut first = build();
+    let mut second = build();
+    for i in 0..100 {
+        block_on(first.log(entry(&i.to_string()))).unwrap();
+    }
+    block_on(second.log(entry("second"))).unwrap();
+
+    let mut found: Vec<_> = names(temp.path())
+        .iter()
+        .flat_map(|name| messages(&temp.path().join(name)))
+        .collect();
+    assert_eq!(found.pop().as_deref(), Some("second"));
+    let expected: Vec<_> = (0..100).map(|i| i.to_string()).collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn an_empty_file_is_neither_rotated_by_size_nor_compressed() {
+    let temp = TempDir::new().unwrap();
+    // Left by a run that logged nothing.
+    std::fs::write(temp.path().join(today("app.log")), "").unwrap();
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    for message in ["one", "two"] {
+        block_on(transport.log(entry(message))).unwrap();
+    }
+    assert_eq!(names(temp.path()).len(), 3, "{:?}", names(temp.path()));
+    let archives = names(temp.path());
+    let archives: Vec<_> = archives.iter().filter(|n| n.ends_with(".gz")).collect();
+    assert_eq!(archives, [&format!("{}.gz", today("app.log_1"))]);
 }
 
 /// Reads every archive the moment it appears.
@@ -240,6 +307,28 @@ fn an_archive_is_complete_as_soon_as_it_has_its_name() {
 mod unix {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn logging_goes_on_in_a_new_file_when_the_current_one_was_deleted() {
+        let temp = TempDir::new().unwrap();
+        let mut transport = DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .build()
+            .unwrap();
+        let current = temp.path().join(today("app.log"));
+        block_on(transport.log(entry("one"))).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        for message in ["two", "three"] {
+            block_on(transport.log(entry(message))).unwrap();
+        }
+        assert_eq!(messages(&current), ["two", "three"]);
+
+        std::fs::remove_file(&current).unwrap();
+        set_mode(temp.path(), 0o555);
+        let refused = block_on(transport.log(entry("four")));
+        set_mode(temp.path(), 0o755);
+        assert!(refused.is_err());
+    }
 
     fn set_mode(path: &std::path::Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();

@@ -74,12 +74,17 @@ impl LogFiles {
 
     /// Every rotated file nobody has claimed, oldest first.
     pub fn rotated(&self) -> io::Result<Vec<PathBuf>> {
+        let files = self.rotated_by_name()?;
+        Ok(files.into_iter().map(|(path, _)| path).collect())
+    }
+
+    fn rotated_by_name(&self) -> io::Result<Vec<(PathBuf, GeneratedName)>> {
         let state = self.state.lock();
         let mut files = self.names.scan()?;
         files.retain(|(path, _)| *path != state.active && !state.claimed.contains(&key(path)));
         drop(state);
         files.sort_by(|(_, a), (_, b)| a.cmp(b));
-        Ok(files.into_iter().map(|(path, _)| path).collect())
+        Ok(files)
     }
 
     /// `None` if the file is active, claimed by someone else or gone.
@@ -97,23 +102,29 @@ impl LogFiles {
     }
 
     /// Delete the oldest rotated files until `max_files` are left, counting the
-    /// active one, which is always kept. Empty files go first and do not count: a
-    /// process that starts and logs nothing leaves one, and must not push out a
-    /// file with entries.
-    pub fn prune(self: &Arc<Self>, max_files: u32) {
-        let rotated = match self.rotated() {
+    /// active one, which is always kept.
+    ///
+    /// Empty files do not count: a process that starts and logs nothing leaves
+    /// one, and must not push out a file with entries. They are deleted once
+    /// their date has passed. Until then one can be the file of another transport
+    /// that has yet to log.
+    pub fn prune(self: &Arc<Self>, max_files: u32, now: &DateTime<Utc>) {
+        let rotated = match self.rotated_by_name() {
             Ok(rotated) => rotated,
             Err(e) => return report(format_args!("Failed to list old log files: {e}")),
         };
-        let (empty, filled): (Vec<_>, Vec<_>) = rotated
-            .iter()
-            .partition(|path| path.metadata().is_ok_and(|m| m.len() == 0));
+        let current = self.names.period(now);
+        let (empty, filled): (Vec<_>, Vec<_>) =
+            rotated.into_iter().partition(|(path, _)| is_empty(path));
+        let empty = empty
+            .into_iter()
+            .filter(|(_, name)| Some(name.date) < current);
         let kept = (max_files as usize).saturating_sub(1);
-        for path in filled.iter().rev().skip(kept).chain(&empty) {
-            let Some(_claim) = self.claim(path) else {
+        for (path, _) in filled.into_iter().rev().skip(kept).chain(empty) {
+            let Some(_claim) = self.claim(&path) else {
                 continue;
             };
-            if let Err(e) = remove_file(path) {
+            if let Err(e) = remove_file(&path) {
                 report(format_args!(
                     "Failed to remove old log file {}: {e}",
                     path.display()
@@ -123,13 +134,17 @@ impl LogFiles {
     }
 
     /// Compress every rotated file that is not compressed yet, which includes
-    /// any that an earlier attempt failed on.
+    /// any that an earlier attempt failed on. An archive of an empty file would
+    /// count as one with entries in [`prune`](Self::prune).
     pub fn compress_rotated(self: &Arc<Self>) {
         let rotated = match self.rotated() {
             Ok(rotated) => rotated,
             Err(e) => return report(format_args!("Failed to list rotated log files: {e}")),
         };
-        for path in rotated.iter().filter(|path| **path == key(path)) {
+        for path in rotated
+            .iter()
+            .filter(|path| **path == key(path) && !is_empty(path))
+        {
             let Some(_claim) = self.claim(path) else {
                 continue;
             };
@@ -187,11 +202,11 @@ fn create_file(names: &FileNames, now: &DateTime<Utc>) -> io::Result<(File, Path
     // Past every index in use for this date, even if lower ones are free: the
     // index is what orders the files of one date.
     let date = names.date(now);
-    let day = names.parse(&names.name(&date, 0)).map(|name| name.date);
+    let period = names.period(now);
     let mut index = names
         .scan()?
         .into_iter()
-        .filter(|(_, name)| Some(name.date) == day)
+        .filter(|(_, name)| Some(name.date) == period)
         .map(|(_, name)| name.index.saturating_add(1))
         .max()
         .unwrap_or(0);
@@ -204,6 +219,10 @@ fn create_file(names: &FileNames, now: &DateTime<Utc>) -> io::Result<(File, Path
             Err(e) => return Err(e),
         }
     }
+}
+
+fn is_empty(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.len() == 0)
 }
 
 fn key(path: &Path) -> PathBuf {

@@ -56,8 +56,8 @@ fn main() {
 | `filename` | required | Name the files are built from. May include a directory. |
 | `dirname` | working directory | Directory `filename` is resolved in. An absolute `filename` ignores it. |
 | `date_pattern` | `%Y-%m-%d` | [strftime pattern](https://docs.rs/chrono/latest/chrono/format/strftime/). A new file starts when its output changes. |
-| `max_size` | none | Bytes at which a new file starts. |
-| `max_files` | none | Files to keep, counting the current one. Older empty files are deleted and not counted. |
+| `max_size` | none | Bytes at which a new file starts. A larger entry gets a file of its own. |
+| `max_files` | none | Files to keep, counting the current one. Empty files are not counted, and are deleted once their date has passed. |
 | `zipped_archive` | `false` | Compress a file with gzip once it is rotated. |
 | `utc` | `false` | Take dates in UTC in place of local time. |
 
@@ -81,7 +81,8 @@ that is another one plus `_<number>`, such as `app` and `app_1`. Give those logg
 different names or separate directories.
 
 **One process per filename.** A second process or transport with the same filename and
-directory would treat this one's current file as rotated.
+directory treats this one's current file as rotated once it has entries, and can
+compress, ship or delete it. On Unix the next write notices and starts a new file.
 
 **Durability.** A logged entry is with the operating system when the write returns, and
 survives a crash of the process. `flush` and `close` also wait for the disk, which

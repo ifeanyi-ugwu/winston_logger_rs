@@ -102,6 +102,11 @@ impl FileNames {
         date.unwrap_or_default()
     }
 
+    /// The start of the period `now` is in, as [`parse`](Self::parse) gives it.
+    pub fn period(&self, now: &DateTime<Utc>) -> Option<NaiveDateTime> {
+        self.parse_date(&self.date(now))
+    }
+
     pub fn name(&self, date: &str, index: u64) -> String {
         match index {
             0 => format!("{}.{date}", self.base),

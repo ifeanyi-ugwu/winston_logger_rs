@@ -53,9 +53,10 @@ fn child() {
     let set_mode = |mode| {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
     };
+    block_on(transport.log(entry("one"))).unwrap();
     set_mode(0o555);
-    let result = block_on(transport.log(entry("one")));
+    let result = block_on(transport.log(entry("two")));
     set_mode(0o755);
     result.unwrap();
-    assert_eq!(messages(&dir.join(today("app.log"))), ["one"]);
+    assert_eq!(messages(&dir.join(today("app.log"))), ["one", "two"]);
 }

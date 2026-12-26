@@ -32,11 +32,13 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// Entries waiting in the queue go out together in one write per file. `flush`
 /// and `close` also wait for the disk.
 ///
-/// A new file is started when the rendered date changes or the entry would take
-/// the file to `max_size`. If the new file cannot be created, entries keep going
-/// to the current one, the failure is reported on stderr, and the rotation is
-/// tried again a second later. Compression and `max_files` retention run as part
-/// of a rotation, and retention also when the transport is built.
+/// A new file is started when the rendered date changes, when the entry would
+/// take a file that is not empty to `max_size`, or, on Unix, when the file was
+/// deleted. If the new file cannot be created, entries keep going to the current
+/// one, the failure is reported on stderr, and the rotation is tried again a
+/// second later. With the current one deleted, `log` fails until then.
+/// Compression and `max_files` retention run as part of a rotation, and retention
+/// also when the transport is built.
 ///
 /// The open file is shared with the ingest handles taken from the transport, so
 /// their batches are subject to the same rotation and never split a line.
@@ -64,7 +66,7 @@ impl DailyRotateFile {
             ));
         }
         if let Some(max_files) = options.max_files {
-            files.prune(max_files);
+            files.prune(max_files, &now);
         }
 
         Ok(DailyRotateFile {
@@ -103,16 +105,23 @@ impl ActiveFile {
     fn write(&mut self, lines: impl IntoIterator<Item = String>) -> std::io::Result<()> {
         let now = Utc::now();
         let date = self.files.names().date(&now);
+        if self.is_deleted()? && !self.rotate(&now) {
+            return Err(std::io::Error::other(
+                "the log file was deleted and a new one could not be created",
+            ));
+        }
         let mut size = self.writer.get_ref().metadata()?.len();
         let mut chunk = String::new();
         let mut delivered = false;
 
         for line in lines {
             let length = line.len() as u64;
-            let full = self
-                .options
-                .max_size
-                .is_some_and(|max| size + length >= max);
+            // A new file would be as full as an empty one.
+            let full = size > 0
+                && self
+                    .options
+                    .max_size
+                    .is_some_and(|max| size + length >= max);
             if (full || self.date != date)
                 && self.write_chunk(&mut chunk, &mut delivered)?
                 && self.rotate(&now)
@@ -124,6 +133,22 @@ impl ActiveFile {
         }
         self.write_chunk(&mut chunk, &mut delivered)?;
         Ok(())
+    }
+
+    /// Whether the open file has lost its name, for example to the retention of
+    /// another transport. Writes to it succeed, and nobody can read them.
+    #[cfg(unix)]
+    fn is_deleted(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        // Some network filesystems have no link count and report 0.
+        let links = self.writer.get_ref().metadata()?.nlink();
+        Ok(links == 0 && !self.files.active().exists())
+    }
+
+    #[cfg(not(unix))]
+    fn is_deleted(&self) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     /// Move `chunk` to the file and return whether the file has all of it.
@@ -167,7 +192,7 @@ impl ActiveFile {
         self.date = self.files.names().date(now);
 
         if let Some(max_files) = self.options.max_files {
-            self.files.prune(max_files);
+            self.files.prune(max_files, now);
         }
         if self.options.zipped_archive {
             self.files.compress_rotated();
