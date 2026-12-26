@@ -2,15 +2,12 @@
 
 mod common;
 
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, OnceLock,
 };
 
-use common::Capture;
+use common::{finishes, Capture};
 use logform::FormattedEntry;
 use tracing_subscriber::prelude::*;
 use winston::{default_spawner, Medium, Transport, TransportResult};
@@ -140,12 +137,57 @@ fn close_async_finishes_when_a_full_queues_worker_shares_the_thread() {
         tracing::info!("queued or dropped");
     }
 
-    let (done, finished) = mpsc::channel();
-    std::thread::spawn(move || {
+    finishes("close_async", move || {
         let worker = spawned.try_next().unwrap().unwrap();
         // `join` polls the close before the worker has made any room.
         futures::executor::block_on(futures::future::join(layer.close_async(), worker));
-        let _ = done.send(());
     });
-    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
+}
+
+/// Calls into the layer that feeds it before each write.
+struct CallsItsLayer {
+    inner: Capture,
+    layer: Arc<OnceLock<DirectLayer>>,
+    call: fn(&DirectLayer),
+}
+
+impl Transport for CallsItsLayer {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        (self.call)(self.layer.get().unwrap());
+        self.inner.log(entry).await
+    }
+}
+
+fn written_while_calling(call: fn(&DirectLayer)) -> Vec<String> {
+    let (capture, slot) = (Capture::default(), Arc::new(OnceLock::new()));
+    let layer = DirectLayer::builder(default_spawner())
+        .transport(CallsItsLayer {
+            inner: capture.clone(),
+            layer: Arc::clone(&slot),
+            call,
+        })
+        .build();
+    let _ = slot.set(layer.clone());
+    let _guard = tracing_subscriber::registry()
+        .with(layer.clone())
+        .set_default();
+
+    for message in ["one", "two"] {
+        tracing::info!("{message}");
+        let layer = layer.clone();
+        finishes("flush", move || layer.flush());
+    }
+    capture.messages()
+}
+
+#[test]
+fn flush_from_a_transport_does_nothing() {
+    assert_eq!(written_while_calling(DirectLayer::flush), ["one", "two"]);
+}
+
+#[test]
+fn close_from_a_transport_does_nothing() {
+    assert_eq!(written_while_calling(DirectLayer::close), ["one", "two"]);
 }

@@ -9,7 +9,9 @@ use reentry::MutedTask;
 use std::sync::Arc;
 use tracing::{span, Event, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
-use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn, TransportStats};
+use winston::{
+    is_delivering, Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn, TransportStats,
+};
 use winston_transport::Transport;
 
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
@@ -78,14 +80,21 @@ impl DirectLayer {
 
     /// Block until every event emitted so far has been written by every
     /// transport and flushed. Clones share the sinks, so keep a clone before
-    /// handing the layer to the subscriber. Do not call this from a transport:
-    /// it would wait for its own worker.
+    /// handing the layer to the subscriber.
+    ///
+    /// Called from a transport or a [`WriteSink`](winston::WriteSink)'s writer
+    /// ([`is_delivering`] is `true`), this returns at once without flushing. A
+    /// worker cannot wait for itself.
     pub fn flush(&self) {
+        if is_delivering() {
+            return;
+        }
         futures::executor::block_on(self.flush_async());
     }
 
     /// Async twin of [`flush`](Self::flush). It yields while the transports
-    /// drain, so their workers can share the caller's thread.
+    /// drain, so their workers can share the caller's thread. A transport of
+    /// this layer must not await it: its worker would wait for itself forever.
     pub async fn flush_async(&self) {
         MutedTask(self.sink.flush()).await;
     }
@@ -115,14 +124,20 @@ impl DirectLayer {
     ///
     /// This blocks the calling thread, so it never returns where the
     /// transports' workers need that thread to run, as on a current-thread
-    /// async runtime. Use [`close_async`](Self::close_async) there. Do not call
-    /// this from a transport.
+    /// async runtime. Use [`close_async`](Self::close_async) there.
+    ///
+    /// Called from a transport or a [`WriteSink`](winston::WriteSink)'s writer
+    /// ([`is_delivering`] is `true`), this returns at once and closes nothing.
     pub fn close(&self) {
+        if is_delivering() {
+            return;
+        }
         futures::executor::block_on(self.close_async());
     }
 
     /// Async twin of [`close`](Self::close). It yields while the transports
-    /// drain, so their workers can share the caller's thread.
+    /// drain, so their workers can share the caller's thread. A transport of
+    /// this layer must not await it: its worker would wait for itself forever.
     pub async fn close_async(&self) {
         MutedTask(self.sink.close()).await;
     }
