@@ -57,8 +57,10 @@ impl FileNames {
             .and_then(|date| names.parse(&names.name(&date, 0)));
         if recognised.is_none() {
             return Err(invalid(format!(
-                "date pattern {:?} must be a valid strftime pattern that includes the year \
-                 and no path separator",
+                "date pattern {:?} cannot be used: files are ordered by the date in their \
+                 name, so what the pattern renders must be readable back as a date. It has to \
+                 include the year, use %p with a 12-hour %I and %Z only with UTC dates, and \
+                 contain no path separator",
                 options.date_pattern
             )));
         }
