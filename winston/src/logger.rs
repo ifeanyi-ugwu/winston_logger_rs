@@ -12,12 +12,9 @@ use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
 use futures::future::join_all;
 use logform::{LogInfo, Meta};
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 use winston_transport::{DynQueryHandle, LogQuery, Transport, TransportError};
 
@@ -116,9 +113,8 @@ pub(crate) struct Core {
     /// and `store` the routing. `log()` never takes it.
     admin_lock: parking_lot::Mutex<()>,
 
-    /// Entries logged before any transport was admitted. Also held by the
-    /// `Routing` (same `Arc`).
-    pub(crate) buffer: Arc<Mutex<VecDeque<Arc<LogInfo>>>>,
+    /// Also held by the `Routing` (same `Arc`).
+    pub(crate) hold: Arc<pipeline::Hold>,
 
     is_closed: AtomicBool,
 
@@ -140,7 +136,7 @@ impl Core {
     fn new(options: Option<LoggerOptions>, spawn_fn: pipeline::SpawnFn) -> Self {
         let options = options.unwrap_or_default();
 
-        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let hold = Arc::new(pipeline::Hold::default());
         let stats_map: TransportStatsMap =
             Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
         let event_senders: EventSenders = Arc::new(Mutex::new(Vec::new()));
@@ -156,19 +152,22 @@ impl Core {
             }
         }
 
+        if !routes.is_empty() {
+            hold.release();
+        }
         let routing = ArcSwap::from_pointee(Routing::new(
             routes,
             options.format,
             options.level,
             options.levels,
-            Arc::clone(&buffer),
+            Arc::clone(&hold),
             Arc::clone(&event_senders),
         ));
 
         Core {
             routing,
             admin_lock: parking_lot::Mutex::new(()),
-            buffer,
+            hold,
             is_closed: AtomicBool::new(false),
             closing: parking_lot::Mutex::new(Vec::new()),
             spawn_fn,
@@ -194,7 +193,7 @@ impl Core {
         if !routing.is_level_enabled(&entry.level) {
             return;
         }
-        routing.process_entry(Arc::new(entry));
+        self.process(routing, entry);
     }
 
     #[cfg(feature = "async-log")]
@@ -206,14 +205,27 @@ impl Core {
         if !routing.is_level_enabled(&entry.level) {
             return;
         }
-        routing.process_entry_async(Arc::new(entry)).await;
+        let mut routing = routing;
+        let mut entry = Arc::new(entry);
+        while let Err(back) = routing.process_entry_async(entry).await {
+            entry = back;
+            routing = self.routing.load_full();
+        }
     }
 
     fn logi(&self, entry: LogInfo) {
         if self.is_closed() {
             return;
         }
-        self.routing.load_full().process_entry(Arc::new(entry));
+        self.process(self.routing.load_full(), entry);
+    }
+
+    fn process(&self, mut routing: Arc<Routing>, entry: LogInfo) {
+        let mut entry = Arc::new(entry);
+        while let Err(back) = routing.process_entry(entry) {
+            entry = back;
+            routing = self.routing.load_full();
+        }
     }
 
     fn flush(&self) -> Result<(), FlushError> {
@@ -288,6 +300,9 @@ impl Core {
         // Tracked first, so whoever sees the logger closed finds it.
         self.track(&retired);
         self.is_closed.store(true, Ordering::Release);
+        // Before the empty routing is published, so that an entry which sees it
+        // is discarded rather than retried.
+        self.hold.close();
         self.routing.store(Arc::new(cur.with_routes(Vec::new())));
         Some(retired)
     }
@@ -376,35 +391,43 @@ impl Core {
         let handle = TransportHandle::new();
         let logger_transport = transport.into_logger_transport();
 
-        // Admit the route: build it, then publish a routing with it appended.
-        let (was_first, added) = {
+        let (routing, held) = {
             let _admin = self.admin_lock.lock();
+            if self.is_closed() {
+                return handle;
+            }
             let cur = self.routing.load_full();
-            let was_first = cur.routes.is_empty();
-            let added = if let Some(route) = build_route(
+            let Some(route) = build_route(
                 &self.spawn_fn,
                 &self.stats_map,
                 &self.event_senders,
                 handle,
                 logger_transport,
-            ) {
-                let mut routes = cur.routes.clone();
-                routes.push(route);
-                self.routing.store(Arc::new(cur.with_routes(routes)));
-                true
-            } else {
-                false
+            ) else {
+                return handle;
             };
-            (was_first, added)
+            let mut routes = cur.routes.clone();
+            routes.push(route);
+            self.publish(cur.with_routes(routes))
         };
-
-        // First-route admit: drain any pre-transport buffer through it.
-        // Done outside the admin lock so a slow Block sink doesn't stall it.
-        if was_first && added {
-            self.routing.load_full().drain_buffer_to_routes();
-        }
+        // Outside the admin lock so a slow Block sink doesn't stall it.
+        routing.drain(held);
 
         handle
+    }
+
+    /// Store `routing` and take the held entries it has routes for. Call with
+    /// the admin lock held, on an open logger.
+    fn publish(&self, routing: Routing) -> (Arc<Routing>, Vec<Arc<LogInfo>>) {
+        let routing = Arc::new(routing);
+        if routing.routes.is_empty() {
+            self.hold.open();
+            self.routing.store(Arc::clone(&routing));
+            return (routing, Vec::new());
+        }
+        self.routing.store(Arc::clone(&routing));
+        let held = self.hold.release();
+        (routing, held)
     }
 
     fn transport_stats(&self, handle: TransportHandle) -> Option<TransportStats> {
@@ -448,7 +471,9 @@ impl Core {
             }
             taken.map(|route| {
                 let retired = self.retire(vec![route]);
-                self.routing.store(Arc::new(cur.with_routes(kept)));
+                if !self.is_closed() {
+                    self.publish(cur.with_routes(kept));
+                }
                 retired
             })
         };
@@ -467,8 +492,11 @@ impl Core {
         // Merge, build and publish under one admin lock hold, so a concurrent
         // add/remove can't land between reading the current routing and
         // storing the new one.
-        let (retired, replaced) = {
+        let (retired, routing, held) = {
             let _admin = self.admin_lock.lock();
+            if self.is_closed() {
+                return;
+            }
             let cur = self.routing.load_full();
 
             // `None` replaces nothing; `Some` (including empty) replaces the routes.
@@ -497,7 +525,6 @@ impl Core {
                 ),
             };
 
-            let replaced = replace_transports.is_some();
             let (routes, old_routes) = match replace_transports {
                 Some(new_transports) => {
                     let mut routes = Vec::new();
@@ -514,22 +541,19 @@ impl Core {
             };
 
             let retired = self.retire(old_routes);
-            self.routing.store(Arc::new(Routing::new(
+            let (routing, held) = self.publish(Routing::new(
                 routes,
                 format,
                 level,
                 levels,
-                Arc::clone(&self.buffer),
+                Arc::clone(&self.hold),
                 Arc::clone(&self.event_senders),
-            )));
-            (retired, replaced)
+            ));
+            (retired, routing, held)
         };
 
         retired.close_sync(&self.spawn_fn, &self.stats_map);
-        if replaced {
-            // Drain any pre-transport buffer through the new route list.
-            self.routing.load_full().drain_buffer_to_routes();
-        }
+        routing.drain(held);
     }
 }
 
@@ -836,6 +860,11 @@ impl Logger {
         }
     }
 
+    /// Attach a transport.
+    ///
+    /// While the logger has no transport it holds the first 1024 entries for
+    /// the next one and drops later ones, reporting both on stderr. After
+    /// [`close`](Logger::close) nothing is attached and nothing is delivered.
     pub fn add_transport(&self, transport: impl IntoLoggerTransport) -> TransportHandle {
         self.core.add_transport(transport)
     }
@@ -1432,7 +1461,7 @@ mod tests {
             logger.logi(LogInfo::new("info", "after close, unfiltered"));
 
             assert_eq!(
-                logger.core.buffer.lock().unwrap().len(),
+                logger.core.hold.len(),
                 0,
                 "entries logged after close accumulate in the no-transport buffer"
             );
@@ -1598,8 +1627,7 @@ mod tests {
 
         logger.flush().unwrap();
 
-        let buffer = logger.core.buffer.lock().unwrap();
-        assert_eq!(buffer.len(), 1);
+        assert_eq!(logger.core.hold.len(), 1);
     }
 
     #[test]
@@ -1612,9 +1640,7 @@ mod tests {
             logger.log(LogInfo::new("info", "Buffered"));
             logger.flush().unwrap();
 
-            let buffer = logger.core.buffer.lock().unwrap();
-            assert_eq!(buffer.len(), 1);
-            drop(buffer);
+            assert_eq!(logger.core.hold.len(), 1);
 
             let transport = TestTransport::new();
             logger.add_transport(transport.clone());
