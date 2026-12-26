@@ -99,7 +99,26 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 ```
 
 - `TransportError` is winston's own type. An `Err` from `log` is reported and the
-  transport continues.
+  transport continues. `source()` and `downcast_ref` give the wrapped error, and
+  `TransportError::permanent` marks a failure that repeating the call cannot clear.
+- `Err` from `log`, `log_batch` or `flush` means that nothing from that call was delivered
+  and that the transport holds no partial state from it. Repeating the call with the same
+  input neither loses nor duplicates an entry, as far as the backend allows. A transport
+  does not collect entries across `log` calls; batching belongs to the queue. `flush`
+  empties write buffers only. There are two exceptions:
+  - `log_batch` on a transport without `BATCHED`. The default writes entry by entry, so its
+    `Err` leaves the entries before the failed one delivered, also through `Retry`. The
+    Logger calls `log_batch` only on a `BATCHED` transport, so only direct callers see this.
+  - A transport may deliver the entries it can and return a permanent error that names the
+    rejected ones, such as `RejectedEntries` in `winston_mongodb`. The transport documents
+    this and whether a repeat would write the delivered entries again. `Retry` never repeats
+    a permanent error, so it adds no duplicates.
+- `DynIngestHandle::ingest` is at least once. `Ok` means the store acknowledged every
+  entry. After an `Err` any part of the batch may have been written, so the caller keeps its
+  copy and repeats the whole batch.
+- A network transport sets `BATCHED`, makes `log_batch` all or nothing from the caller's
+  view apart from rejected entries, classifies its failures as permanent or transient, and
+  never fails a write because of optional setup such as an index.
 - There is no `start`. A transport that needs a connection opens it lazily on the first
   `log` and retries on the next, so a failed startup recovers.
 - `Queryable` and `Ingestible` are optional capabilities. `Transport` carries neither.
@@ -110,7 +129,9 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 - `log_batch` receives the entries that were already queued when the worker woke, up to
   64. It applies only to a transport that sets `BATCHED = true`, which a store with a bulk
   path does. Every other transport gets one `log` call per entry, so each failure is
-  reported on its own and the worker does no extra queue read.
+  reported on its own and the worker does no extra queue read. The default `log_batch`
+  stops at the first error.
+- The default `close` calls `flush`.
 - `winston_transport` has no streams dependency.
 
 ### L3 Queue
@@ -185,8 +206,29 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
   line, and an "N entries dropped" record on recovery.
 - **Errors go to an `on_error` hook**, defaulting to rate-limited stderr, and never
   through the logger. A failing console counts its own failure and does not report it.
-- **`Retry` is an opt-in wrapper** with a time limit. The builder warns on `Retry` plus
-  `Block`.
+- **`Retry` is an opt-in wrapper** with a time limit per outage. The window opens at the
+  first failure and every call shares it. Once it is spent, each call makes one attempt,
+  so a full queue behind a dead endpoint does not hold `close` for the limit once per
+  entry.
+  - Writes and flushes have separate windows, because a write into a buffer or a flush of
+    an empty one returns `Ok` while the endpoint is down.
+  - An outage ends when a call of that kind succeeds. Any `Ok` from `flush` counts, since
+    `Retry` cannot tell whether there was anything to flush.
+  - It also ends when `Retry` is idle for longer than the limit between the last transient
+    failure of that kind and the next call of that kind. Time inside a call is not idle,
+    including a call of the other kind and one that ends in a permanent error. A call that
+    its caller drops half-way is not counted as idle either. Time between calls is idle,
+    including the time the `on_error` hook takes on the worker. A draining queue therefore
+    leaves no such gap, unless the time between calls adds up to more than the limit.
+  - A permanent error is never retried and does not change the outage: a transport may raise
+    it before any I/O, so it says nothing about the endpoint.
+  - While no call succeeds, `close` waits for at most two windows, plus one attempt per call
+    and one closing attempt that is not retried, unless the time between calls (for example
+    a slow `on_error` hook) adds up to more than the limit. That restores a window, and so
+    does each success, so an endpoint that fails on and off can hold it for longer too.
+  - The wait does not block the executor and needs no particular runtime. The worker is held
+    during it, so under `Block` a producer waits for the rest of the window. Nothing checks
+    for that pairing.
 - **`init_guarded` returns a `#[must_use]` guard** that flushes and closes on drop. A
   static is never dropped, so without the guard queued lines and buffered writer
   contents are lost at exit. `init` keeps returning `()`: a guard returned from it would
@@ -203,18 +245,22 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
 No crate except `winston_streams` depends on `whatwg_streams` at run time. Crates that
 test through a `WritableStream` use it as a dev-dependency. `winston_streams` provides:
 
-- `TransportSink`: drives a `Transport` through a `WritableStream`.
+- `TransportSink`: drives a `Transport` through a `WritableStream`. A stream has no call
+  that reaches `Transport::flush`, so the sink flushes the transport when the stream is
+  aborted or a write fails.
 - `BoxedQuerySource` and `readable`: expose a query source as a `ReadableStream`.
 - `SinkTransport`: runs a `WritableSink` as a `Transport`. A `WritableSink` needs a
   controller that only a running stream can supply, so the adapter builds a
   `WritableStream` around the sink and writes through its writer. A stream error is
-  terminal, so a failed sink fails every later write.
+  terminal, so a failed sink fails every later write, with a permanent error.
 - `transform_stream`: runs a `Format<LogInfo>` as a `TransformStream`.
 
 `Logger::query` pulls each source directly. The proxy drains (`pipe_to_ingest`,
 `fan_out_to_ingests`, `ship_rotated_files`) are plain async loops that read one entry,
 batch and ingest, so they take no spawner. They no longer read ahead of the target. The
 receipt types (`DrainReceipt`, `FanOutStats`) and `content_id` stay in `winston_transport`.
+Only a completed drain yields a `DrainReceipt`. `FanOutStats` keeps each target's last
+error, and a source that fails part-way returns a `FanOutError` holding the stats so far.
 `FileRotateHandle::rotate_and_drain` returns a `FileDrain` holding a query source, and
 `winston_streams::readable` turns it into a stream.
 

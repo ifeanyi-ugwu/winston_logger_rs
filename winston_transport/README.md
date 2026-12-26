@@ -41,8 +41,19 @@ impl Transport for Stderr {
   structured store that does not want a rendered line.
 - An `Err` from `log`, `flush` or `close` is reported and counted. The transport
   keeps receiving entries.
+- An `Err` means that nothing from the call was delivered and that the transport kept
+  no part of it, so the same call can be repeated. Do not collect entries across `log`
+  calls to send later; use `log_batch`. Two exceptions:
+  the default `log_batch` stops at the first error and leaves the entries before it
+  delivered, and a transport may deliver what it can and name the rejected entries in a
+  permanent error.
+- Build an error with `TransportError::permanent` when repeating the call cannot help,
+  such as a rejected payload, and with `TransportError::other` otherwise. An error hook
+  reaches the original error through `downcast_ref`.
 - There is no `start`. Open a connection on the first `log` and retry on the next.
-- Set `BATCHED = true` and override `log_batch` when the store has a bulk write.
+- Set `BATCHED = true` and override `log_batch` when the store has a bulk write. Both
+  are needed: without `BATCHED` the override is never called.
+- `close` calls `flush` unless overridden.
 
 ## Capabilities
 
@@ -58,14 +69,36 @@ Neither is part of `Transport`. `winston::LoggerTransport::queryable` requires
 
 `Retry::new(transport, limit)` re-runs a failed `log`, `flush` or `log_batch` with
 doubling delays until it succeeds or `limit` passes, then returns the last error.
-Retries sleep the transport's worker thread, so pair it with a `Remote` transport.
+
+- `limit` covers a whole outage, not one call. Once it is spent, each call makes one
+  attempt.
+- Writes and flushes have separate outages. An outage ends when a call of that kind
+  succeeds, and any `Ok` from `flush` counts, whether or not there was something to flush.
+- It also ends when more than `limit` of idle time passes between the last transient
+  failure of that kind and the next call of that kind. Time inside a call is not idle,
+  including a call of the other kind and one that ends in a permanent error. A call that
+  its caller drops half-way is not counted as idle either. Time between calls is idle,
+  including the time a logger's `on_error` hook takes.
+- `Logger::close` waits for the queue to drain. While no call succeeds, that takes at most
+  twice `limit`, plus one attempt per call and one closing attempt that is not retried,
+  unless the time between calls (for example a slow `on_error` hook) adds up to more than
+  `limit`. That restores a window, and so does each success, so an endpoint that fails on
+  and off can take longer too.
+- A `TransportError::permanent` error is never retried and does not change the outage.
+- The wait works on any executor and does not block it. It does hold the transport's
+  worker, so pair `Retry` with a `Remote` transport.
+- `limit` does not cut an attempt short. A transport that can hang needs its own timeout.
+- `initial_delay` (50 ms) and `max_delay` (5 s) tune the backoff.
 
 ## Copying between transports
 
 `proxy::pipe_to_ingest` drains a query source into an ingest handle in batches and
 returns a `DrainReceipt` on full success. `proxy::fan_out_to_ingests` broadcasts one
-source to several targets. `content_id` derives a stable key so an idempotent target
-can absorb a re-ship. The delivery model is at-least-once; see the
+source to several targets and reports what each received, with its last error;
+`FanOutStats::into_drain_receipt` yields a receipt when every target took everything.
+Those two are the only sources of a receipt, which an operation that deletes the
+source data requires. `content_id` derives a stable key so an idempotent target can
+absorb a re-ship. The delivery model is at-least-once; see the
 [`proxy`](src/proxy.rs) module docs.
 
 ## Streams

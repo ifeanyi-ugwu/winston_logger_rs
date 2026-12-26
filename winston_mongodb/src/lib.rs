@@ -670,6 +670,27 @@ mod tests {
     };
     use whatwg_streams::{CountQueuingStrategy, ReadableStream, WritableStream};
     use winston_streams::{BoxedQuerySource, TransportSink};
+    use winston_transport::proxy::pipe_to_ingest;
+
+    #[derive(Default)]
+    struct CaptureIngest(Mutex<Vec<LogInfo>>);
+
+    impl CaptureIngest {
+        fn messages(&self) -> Vec<String> {
+            let entries = self.0.lock().unwrap();
+            entries.iter().map(|entry| entry.message.clone()).collect()
+        }
+    }
+
+    impl DynIngestHandle for CaptureIngest {
+        fn ingest<'s>(
+            &'s self,
+            logs: Vec<LogInfo>,
+        ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
+            self.0.lock().unwrap().extend(logs);
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     fn fe(level: &str, msg: impl Into<String>) -> FormattedEntry {
         FormattedEntry::new(LogInfo::new(level, msg), None)
@@ -806,12 +827,10 @@ mod tests {
         assert_eq!(messages(handle.query(&page).unwrap()).await, ["a2"]);
 
         let (source, token) = handle.query_consuming(&starts_with_a);
-        let shipped = messages(source).await;
-        assert_eq!(shipped, ["a1", "a2", "a3"]);
-        token
-            .delete_consumed(DrainReceipt::new(shipped.len()))
-            .await
-            .expect("delete");
+        let capture = CaptureIngest::default();
+        let receipt = pipe_to_ingest(source, &capture, 8).await.expect("move");
+        assert_eq!(capture.messages(), ["a1", "a2", "a3"]);
+        token.delete_consumed(receipt).await.expect("delete");
         assert_eq!(
             messages(handle.query(&LogQuery::all()).unwrap()).await,
             ["b"]
@@ -836,17 +855,12 @@ mod tests {
                 .expect("ingest");
         }
 
-        let (mut source, token) = handle.query_consuming(&LogQuery::all());
-        let mut shipped = 0;
-        while source.next_dyn().await.expect("read").is_some() {
-            shipped += 1;
-        }
-        let deleted = token
-            .delete_consumed(DrainReceipt::new(shipped))
+        let (source, token) = handle.query_consuming(&LogQuery::all());
+        let receipt = pipe_to_ingest(source, &CaptureIngest::default(), 8)
             .await
-            .expect("delete_consumed");
-
-        assert_eq!((shipped, deleted), (2, 2));
+            .expect("move");
+        assert_eq!(receipt.entries_shipped(), 2);
+        assert_eq!(token.delete_consumed(receipt).await.expect("delete"), 2);
         let mut left = handle.query(&LogQuery::all()).expect("query");
         assert!(left.next_dyn().await.expect("read").is_none());
     }
@@ -940,9 +954,7 @@ mod tests {
         let target = transport("logs_move_target").idempotent_ingest_handle();
 
         let copy = handle.query(&LogQuery::all()).expect("query");
-        winston_transport::proxy::pipe_to_ingest(copy, &*target, 8)
-            .await
-            .expect("copy");
+        let _ = pipe_to_ingest(copy, &*target, 8).await.expect("copy");
         let (moved, token) = handle.query_consuming(&LogQuery::all());
         let receipt = winston_transport::proxy::pipe_to_ingest(moved, &*target, 8)
             .await

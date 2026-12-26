@@ -4263,10 +4263,9 @@ dependencies = [
  "logform",
  "parse_datetime",
  "record_filter",
- "regex",
- "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
