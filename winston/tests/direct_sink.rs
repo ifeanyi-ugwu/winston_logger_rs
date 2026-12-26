@@ -6,6 +6,7 @@ use logform::{FormattedEntry, LogInfo};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use winston::{
     default_spawner, Fanout, Logger, LoggerTransport, Offer, OverflowPolicy, Queued, Sink,
     WriteSink,
@@ -168,6 +169,103 @@ fn a_direct_sink_that_panics_in_close_leaves_the_others_closed() {
             logger.close();
 
             assert!(closed.load(Ordering::SeqCst));
+        }
+    });
+}
+
+/// Panics in `flush` and in `close`.
+struct PanicsInFlushAndClose {
+    /// Panic in the method itself, not in the future it returns.
+    at_once: bool,
+}
+
+impl PanicsInFlushAndClose {
+    fn fail(&self) -> BoxFuture<'_, ()> {
+        if self.at_once {
+            panic!("sink");
+        }
+        Box::pin(async { panic!("sink") })
+    }
+}
+
+impl Sink<FormattedEntry> for PanicsInFlushAndClose {
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        Offer::Accepted
+    }
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.fail()
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.fail()
+    }
+}
+
+/// Sets a flag only after several polls, so a caller that stops waiting on it
+/// early leaves the flag unset.
+#[derive(Clone, Default)]
+struct Slow {
+    flushed: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
+fn set_after_polls(flag: &AtomicBool) -> BoxFuture<'_, ()> {
+    let mut left = 3;
+    Box::pin(futures::future::poll_fn(move |cx| {
+        if left > 0 {
+            left -= 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        flag.store(true, Ordering::SeqCst);
+        Poll::Ready(())
+    }))
+}
+
+impl Sink<FormattedEntry> for Slow {
+    fn offer(&self, _: FormattedEntry) -> Offer {
+        Offer::Accepted
+    }
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        set_after_polls(&self.flushed)
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        set_after_polls(&self.closed)
+    }
+}
+
+#[test]
+fn a_fanout_child_that_panics_leaves_the_others_flushed_and_closed() {
+    common::finishes(|| {
+        for at_once in [false, true] {
+            let survivor = Slow::default();
+            let fanout = Fanout::new(vec![
+                Arc::new(PanicsInFlushAndClose { at_once }) as Arc<dyn Sink<FormattedEntry>>,
+                Arc::new(survivor.clone()),
+            ]);
+
+            futures::executor::block_on(fanout.flush());
+            assert!(survivor.flushed.load(Ordering::SeqCst));
+
+            futures::executor::block_on(fanout.close());
+            assert!(survivor.closed.load(Ordering::SeqCst));
+        }
+    });
+}
+
+#[test]
+fn a_direct_sink_that_panics_in_flush_leaves_the_others_flushed() {
+    common::finishes(|| {
+        for at_once in [false, true] {
+            let survivor = Slow::default();
+            let logger = Logger::builder()
+                .transport(LoggerTransport::from_sink(PanicsInFlushAndClose {
+                    at_once,
+                }))
+                .transport(LoggerTransport::from_sink(survivor.clone()))
+                .build();
+
+            assert!(logger.flush().is_ok());
+            assert!(survivor.flushed.load(Ordering::SeqCst));
         }
     });
 }

@@ -567,4 +567,57 @@ mod calls_with_a_trailing_comma {
         assert_eq!(transport.log_count(), 2);
         assert_eq!(global.log_count(), 3);
     }
+
+    #[test]
+    #[serial]
+    fn log_accepts_it_after_a_metadata_expression() {
+        let global = super::global_transport();
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        let message = "variable";
+
+        winston::log!(logger, info, "m", meta!(id = 1),);
+        winston::log!(info, "m", meta!(id = 1),);
+        winston::log!(@global, info, message, meta!(id = 1),);
+        logger.flush().unwrap();
+        winston::flush().unwrap();
+
+        assert_eq!(transport.log_count(), 1);
+        assert_eq!(global.log_count(), 2);
+        let entries = transport.get_logs().into_iter().chain(global.get_logs());
+        for entry in entries {
+            assert!(entry.meta.contains_key("id"), "{entry:?}");
+        }
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    #[serial]
+    fn log_async_accepts_it_after_a_metadata_expression() {
+        let global = super::global_transport();
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        let message = "variable";
+
+        futures::executor::block_on(async {
+            winston::log_async!(logger, info, "m", meta!(id = 1),).await;
+            winston::log_async!(info, "m", meta!(id = 1),).await;
+            winston::log_async!(@global, info, message, meta!(id = 1),).await;
+        });
+        logger.flush().unwrap();
+        winston::flush().unwrap();
+
+        assert_eq!(transport.log_count(), 1);
+        assert_eq!(global.log_count(), 2);
+        let entries = transport.get_logs().into_iter().chain(global.get_logs());
+        for entry in entries {
+            assert!(entry.meta.contains_key("id"), "{entry:?}");
+        }
+    }
 }

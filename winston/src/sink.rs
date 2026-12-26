@@ -5,10 +5,12 @@
 //! writers are all sinks or wrap one, so any of them composes with any other.
 
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use futures::FutureExt;
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
 use parking_lot::Mutex;
 
@@ -119,6 +121,9 @@ pub trait Pending: Send {
 /// closed, and [`Offer::Accepted`] otherwise, even when a child filtered or
 /// dropped the entry. A waited offer settles as [`Settled::Closed`] if every
 /// child was closed, and [`Settled::Accepted`] otherwise.
+///
+/// A child that panics in `flush` or `close` does not stop the others from
+/// finishing theirs, and the panic does not reach the caller.
 pub struct Fanout<E> {
     sinks: Vec<Arc<dyn Sink<E>>>,
 }
@@ -175,16 +180,27 @@ where
     }
 
     fn flush(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            futures::future::join_all(self.sinks.iter().map(|s| s.flush())).await;
-        })
+        Box::pin(for_each_child(&self.sinks, |s| s.flush()))
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            futures::future::join_all(self.sinks.iter().map(|s| s.close())).await;
-        })
+        Box::pin(for_each_child(&self.sinks, |s| s.close()))
     }
+}
+
+/// Runs `run` on every child. A panic ends that child's part only: the others
+/// still have to finish.
+async fn for_each_child<'a, E>(
+    sinks: &'a [Arc<dyn Sink<E>>],
+    run: impl Fn(&'a dyn Sink<E>) -> BoxFuture<'a, ()>,
+) {
+    let run = &run;
+    // `run` is called inside the async block so that a panic in the method
+    // itself is caught, as well as one in the future it returns.
+    let parts = sinks
+        .iter()
+        .map(|sink| AssertUnwindSafe(async move { run(&**sink).await }).catch_unwind());
+    futures::future::join_all(parts).await;
 }
 
 /// The pending children of one [`Fanout`] offer.
