@@ -282,7 +282,8 @@ fn reported_names_are_bounded_and_escaped() {
     let stderr = stderr_of("reported_names_are_bounded_and_escaped", || {
         let logger = custom_logger();
         logger.is_level_enabled("forged\n[winston] line");
-        logger.is_level_enabled(&"é".repeat(100));
+        // Each é is two bytes, so the cut at 64 falls inside one.
+        logger.is_level_enabled(&format!("a{}", "é".repeat(100)));
         for i in 0..40 {
             logger.is_level_enabled(&format!("level-{i}"));
         }
@@ -321,4 +322,20 @@ fn the_log_backend_reports_an_unknown_entry_level() {
         log::info!("again");
     });
     assert_eq!(reports_of(&stderr, "info"), 1, "{stderr}");
+}
+
+#[test]
+fn delivery_reports_an_unknown_level_that_skipped_the_pre_filter() {
+    let case = "delivery_reports_an_unknown_level_that_skipped_the_pre_filter";
+    let stderr = stderr_of(case, || {
+        let unfiltered = custom_logger();
+        unfiltered.logi(LogInfo::new("info", "unfiltered"));
+
+        // Held under the standard table, delivered under one without `info`.
+        let held = Logger::new(None);
+        held.log(LogInfo::new("info", "held"));
+        held.configure(LoggerOptions::new().levels(custom()));
+        held.add_transport(MockTransport::new());
+    });
+    assert_eq!(reports_of(&stderr, "info"), 2, "{stderr}");
 }
