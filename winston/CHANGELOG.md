@@ -44,6 +44,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones. Set `with_overflow_policy` to block for a remote one.
 - **Breaking:** `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.
 - While there is no transport, only the first 1024 entries are held for the next one. Later ones are dropped, and the count is reported on stderr.
+- **Breaking:** An entry with an empty message and no metadata is delivered instead of discarded.
 - The minimum supported Rust version is 1.88.
 
 ### Fixed

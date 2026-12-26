@@ -248,14 +248,28 @@ fn test_metadata_preservation() {
 }
 
 #[test]
-fn test_empty_message_filtered() {
+fn an_empty_message_is_delivered() {
     let transport = MockTransport::new();
     let logger = Logger::builder().transport(transport.clone()).build();
 
     log!(logger, info, "");
     wait_for_logs(&logger);
 
-    assert_eq!(transport.log_count(), 0);
+    let logs = transport.logs.lock().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].message, "");
+}
+
+#[cfg(feature = "async-log")]
+#[test]
+fn an_empty_message_is_delivered_by_log_async() {
+    let transport = MockTransport::new();
+    let logger = Logger::builder().transport(transport.clone()).build();
+
+    futures::executor::block_on(logger.log_async(LogInfo::new("info", "")));
+    wait_for_logs(&logger);
+
+    assert_eq!(transport.log_count(), 1);
 }
 
 /// A worker owns its transport, so a writer that cannot be shared between

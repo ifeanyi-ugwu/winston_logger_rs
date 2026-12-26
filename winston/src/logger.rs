@@ -1637,21 +1637,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_message_handling() {
-        finishes(|| {
-            let logger = Logger::new(None);
-            let transport = TestTransport::new();
-            logger.add_transport(transport.clone());
-
-            logger.log(LogInfo::new("info", ""));
-            logger.flush().unwrap();
-
-            let logs = transport.get_logs();
-            assert_eq!(logs.len(), 0);
-        });
-    }
-
-    #[test]
     fn test_configure_updates_level() {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("error")));

@@ -702,12 +702,9 @@ impl Routing {
         }
     }
 
-    /// Empty-message gate, holding with no transport, dispatch. `Err` returns
-    /// the entry when this routing has no transport and a newer one does.
+    /// Holds the entry while there is no transport, else dispatches it. `Err`
+    /// returns the entry when this routing has no transport and a newer one does.
     pub(crate) fn process_entry(&self, entry: Arc<LogInfo>) -> Result<(), Arc<LogInfo>> {
-        if entry.message.is_empty() && entry.meta.is_empty() {
-            return Ok(());
-        }
         if self.routes.is_empty() {
             return self.hold.push(entry);
         }
@@ -721,9 +718,6 @@ impl Routing {
         &self,
         entry: Arc<LogInfo>,
     ) -> Result<(), Arc<LogInfo>> {
-        if entry.message.is_empty() && entry.meta.is_empty() {
-            return Ok(());
-        }
         if self.routes.is_empty() {
             return self.hold.push(entry);
         }

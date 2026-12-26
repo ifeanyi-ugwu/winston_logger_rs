@@ -90,18 +90,6 @@ fn test_invalid_log_level() {
 }
 
 #[test]
-fn test_empty_message_handling() {
-    let transport = MockTransport::new();
-    let logger = Logger::builder().transport(transport.clone()).build();
-
-    logger.log(LogInfo::new("info", ""));
-    logger.flush().unwrap();
-
-    // Empty messages should be filtered
-    assert_eq!(transport.log_count(), 0);
-}
-
-#[test]
 fn test_large_message() {
     let transport = MockTransport::new();
     let logger = Logger::builder().transport(transport.clone()).build();
