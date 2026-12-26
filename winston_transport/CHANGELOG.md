@@ -12,8 +12,8 @@ Releases before this file are recorded in the git tags and history.
 ### Added
 
 - `Queryable` and `Ingestible` traits for reading entries back and accepting batches.
-- `Retry`, a wrapper that retries failed writes for a bounded time.
-- `TransportError`, which separates permanent errors from ones worth retrying.
+- `Retry`, a wrapper that retries failed writes for a bounded time, and waits as long as a transient error asks.
+- `TransportError`, which separates permanent errors from ones worth retrying and can carry a delay with `with_retry_after`.
 - `proxy` module to copy entries between transports (`pipe_to_ingest`, `fan_out_to_ingests`, `DrainReceipt`, `content_id`). It replaces the `winston_proxy_transport` crate.
 - `LogQuery::all`, which reads every entry, oldest first.
 

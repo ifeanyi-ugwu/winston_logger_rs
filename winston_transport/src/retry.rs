@@ -6,17 +6,23 @@ use std::{
 use futures::channel::oneshot;
 
 use crate::{
-    DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportResult,
+    DynIngestHandle, DynQueryHandle, Ingestible, Medium, Queryable, Transport, TransportError,
+    TransportResult,
 };
 
 /// Shortest pause between attempts, so a zero delay cannot spin the worker.
 const MIN_DELAY: Duration = Duration::from_millis(1);
 
+/// Longest [`retry_after`](TransportError::retry_after) that is honoured in full, so
+/// that one bad value cannot stop a transport for good.
+const MAX_HOLD: Duration = Duration::from_secs(60 * 60);
+
 /// Retries a failed `log`, `log_batch` or `flush` with exponential backoff.
 ///
 /// An outage starts at the first failure, and its retries share one window of
 /// `limit`, however many calls fail during it. Once the window is spent, each
-/// call makes one attempt and returns its error, so a full queue behind a dead
+/// call makes at most one attempt and returns its
+/// error, so a full queue behind a dead
 /// endpoint drains at the cost of one attempt per call and `Logger::close` is
 /// not held up for `limit` per entry.
 ///
@@ -34,6 +40,17 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 ///   Logger's `on_error` hook takes on the worker. A queue that drains against a
 ///   dead endpoint therefore does not end the outage, unless the time between
 ///   calls adds up to more than `limit` before the next transient failure.
+///
+/// A transient error can ask for a delay with
+/// [`retry_after`](TransportError::retry_after). `Retry` then pauses for that long,
+/// or for its backoff if that is longer. A delay longer than what is left of the
+/// window is not waited out: the call returns the error. Until the delay has passed,
+/// later calls of the same kind do not reach the transport. Each waits out the rest
+/// if it fits its window, and otherwise returns the same error. A call held back this
+/// way counts as a transient failure, so it does not end the outage. An endpoint that
+/// usually asks for more than `limit` therefore loses the entries written during the
+/// delay, each reported as an error. A delay over one hour counts as one hour. The
+/// attempt made by `close` is not held back.
 ///
 /// A [permanent](crate::TransportError::permanent) error is never retried and
 /// does not change the outage. A transport may raise one before any I/O, for an
@@ -69,9 +86,20 @@ pub struct Retry<T> {
     idle_since: Instant,
 }
 
-/// The current run of transient failures, if there is one.
+/// The retry state of one kind of call.
 #[derive(Default)]
-struct Outage(Option<Failures>);
+struct Outage {
+    /// The current run of transient failures, if there is one.
+    failures: Option<Failures>,
+    /// Kept apart from `failures`: the destination's delay outlasts an outage
+    /// that ends by idleness.
+    hold: Option<Hold>,
+}
+
+struct Hold {
+    until: Instant,
+    error: TransportError,
+}
 
 struct Failures {
     first: Instant,
@@ -81,25 +109,42 @@ struct Failures {
 
 impl Outage {
     fn end(&mut self) {
-        self.0 = None;
+        self.failures = None;
     }
 
     fn add_idle(&mut self, gap: Duration) {
-        if let Some(failures) = &mut self.0 {
+        if let Some(failures) = &mut self.failures {
             failures.idle += gap;
         }
     }
 
     fn end_if_idle_beyond(&mut self, limit: Duration) {
-        if self.0.as_ref().is_some_and(|f| f.idle > limit) {
+        if self.failures.as_ref().is_some_and(|f| f.idle > limit) {
             self.end();
         }
+    }
+
+    /// Remember the delay a transient error asks for.
+    fn hold(&mut self, error: &TransportError) {
+        if let Some(delay) = error.retry_after() {
+            self.hold = Some(Hold {
+                until: now() + delay.min(MAX_HOLD),
+                error: error.clone(),
+            });
+        }
+    }
+
+    /// The error to return without an attempt, while a delay is still running.
+    fn held(&self) -> Option<TransportError> {
+        let hold = self.hold.as_ref()?;
+        let left = hold.until.saturating_duration_since(now());
+        (!left.is_zero()).then(|| hold.error.clone().with_retry_after(left))
     }
 
     /// What is left of the window after a failure, or `None` once it is spent.
     fn remaining(&mut self, limit: Duration) -> Option<Duration> {
         let now = now();
-        let failures = self.0.get_or_insert(Failures {
+        let failures = self.failures.get_or_insert(Failures {
             first: now,
             idle: Duration::ZERO,
         });
@@ -123,7 +168,7 @@ impl Drop for Running<'_> {
 
 impl<T> Retry<T> {
     /// Retry for at most `limit` per outage. The delay starts at 50 ms and
-    /// doubles per attempt up to 5 s.
+    /// doubles per attempt up to 5 s. A delay the destination asks for can be longer.
     pub fn new(inner: T, limit: Duration) -> Self {
         Self {
             inner,
@@ -143,7 +188,8 @@ impl<T> Retry<T> {
         self
     }
 
-    /// The longest pause between two attempts, at least 1 ms.
+    /// The longest backoff between two attempts, at least 1 ms. It does not shorten
+    /// a delay the destination asks for.
     pub fn max_delay(mut self, delay: Duration) -> Self {
         self.max_delay = delay.max(MIN_DELAY);
         self
@@ -195,7 +241,19 @@ macro_rules! retrying {
         };
         let mut delay = $self.initial_delay.min($self.max_delay);
         loop {
-            match $call.await {
+            let result = match $self.$outage.held() {
+                Some(err) => Err(err),
+                None => {
+                    let result = $call.await;
+                    if let Err(err) = &result {
+                        if !err.is_permanent() {
+                            $self.$outage.hold(err);
+                        }
+                    }
+                    result
+                }
+            };
+            match result {
                 Ok(()) => {
                     $self.$outage.end();
                     break Ok(());
@@ -205,7 +263,11 @@ macro_rules! retrying {
                     let Some(remaining) = $self.$outage.remaining($self.limit) else {
                         break Err(err);
                     };
-                    sleep(delay.min(remaining)).await;
+                    let asked = err.retry_after().unwrap_or_default().min(MAX_HOLD);
+                    if asked > remaining {
+                        break Err(err);
+                    }
+                    sleep(delay.min(remaining).max(asked)).await;
                     delay = delay.saturating_mul(2).min($self.max_delay);
                 }
             }
@@ -723,6 +785,126 @@ mod tests {
         current_thread_runtime()
             .block_on(write_while_another_task_runs())
             .unwrap();
+    }
+
+    /// Fails until `up_at`, asking for `asks` each time.
+    struct Limited {
+        asks: Duration,
+        up_at: Instant,
+        permanent: bool,
+        attempts: Vec<Instant>,
+    }
+
+    impl Transport for Limited {
+        const MEDIUM: Medium = Medium::Remote;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            let at = now();
+            self.attempts.push(at);
+            if at >= self.up_at {
+                return Ok(());
+            }
+            let err = if self.permanent { refused() } else { down() };
+            Err(err.with_retry_after(self.asks))
+        }
+    }
+
+    const fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn limited(asks: Duration, up_after: Duration, limit: Duration) -> (Instant, Retry<Limited>) {
+        let start = use_virtual_time();
+        let inner = Limited {
+            asks,
+            up_at: start + up_after,
+            permanent: false,
+            attempts: Vec::new(),
+        };
+        (start, Retry::new(inner, limit))
+    }
+
+    #[test]
+    fn an_asked_delay_is_waited_out_past_the_maximum_delay() {
+        let (start, mut t) = limited(secs(7), secs(1), secs(30));
+        block_on(t.log(entry("x"))).unwrap();
+        assert_eq!(t.inner.attempts, [start, start + secs(7)]);
+    }
+
+    #[test]
+    fn a_delay_as_long_as_the_window_gets_a_last_attempt() {
+        let (start, mut t) = limited(secs(30), secs(30), secs(30));
+        block_on(t.log(entry("x"))).unwrap();
+        assert_eq!(t.inner.attempts, [start, start + secs(30)]);
+    }
+
+    #[test]
+    fn calls_do_not_reach_the_transport_until_the_delay_has_passed() {
+        let (start, mut t) = limited(secs(60), secs(1), secs(30));
+        for _ in 0..100 {
+            block_on(t.log(entry("x"))).unwrap_err();
+        }
+        assert_eq!(t.inner.attempts, [start]);
+        assert_eq!(now(), start, "waited for a delay longer than the window");
+
+        advance(secs(60));
+        block_on(t.log(entry("x"))).unwrap();
+    }
+
+    #[test]
+    fn a_held_call_waits_out_a_delay_that_fits_its_window() {
+        let (start, mut t) = limited(secs(60), secs(1), secs(30));
+        block_on(t.log(entry("x"))).unwrap_err();
+        advance(secs(35));
+        block_on(t.log(entry("x"))).unwrap();
+        assert_eq!(t.inner.attempts, [start, start + secs(60)]);
+    }
+
+    #[test]
+    fn a_delayed_write_does_not_hold_back_a_flush() {
+        let (_, mut t) = limited(secs(60), secs(60), secs(30));
+        block_on(t.log(entry("x"))).unwrap_err();
+        block_on(t.flush()).unwrap();
+    }
+
+    #[test]
+    fn an_absurd_delay_counts_as_an_hour() {
+        let (start, mut t) = limited(Duration::MAX, secs(1), secs(30));
+        block_on(t.log(entry("x"))).unwrap_err();
+        advance(secs(3599));
+        t.limit = Duration::ZERO;
+        block_on(t.log(entry("x"))).unwrap_err();
+        advance(secs(1));
+        block_on(t.log(entry("x"))).unwrap();
+        assert_eq!(t.inner.attempts, [start, start + secs(3600)]);
+    }
+
+    #[test]
+    fn a_delay_on_a_permanent_error_holds_nothing_back() {
+        let (_, mut t) = limited(secs(60), secs(60), secs(30));
+        t.inner.permanent = true;
+        for _ in 0..3 {
+            block_on(t.log(entry("x"))).unwrap_err();
+        }
+        assert_eq!(t.inner.attempts.len(), 3);
+    }
+
+    #[test]
+    fn a_dropped_wait_leaves_the_delay_running() {
+        // In real time, since virtual time cannot drop a call half-way through a pause.
+        let asks = Duration::from_millis(200);
+        let start = Instant::now();
+        let inner = Limited {
+            asks,
+            up_at: start + Duration::from_millis(1),
+            permanent: false,
+            attempts: Vec::new(),
+        };
+        let mut t = Retry::new(inner, secs(5));
+        assert!(t.log(entry("x")).now_or_never().is_none());
+        block_on(t.log(entry("x"))).unwrap();
+        assert_eq!(t.inner.attempts.len(), 2);
+        assert!(t.inner.attempts[1] - t.inner.attempts[0] >= asks);
     }
 
     #[test]

@@ -106,7 +106,8 @@ if let Some(http) = err.downcast_ref::<winston_http::HttpError>() {
 - Redirects are never followed, whatever `configure_client` sets. A followed
   redirect turns the POST into a GET and drops the body, so a 3xx is an error.
   Point the URL at the final address.
-- `retry_after` holds a `Retry-After` given in seconds. `Retry` does not read it.
+- `retry_after` holds a `Retry-After` given in seconds; a date is ignored. On a
+  transient answer `Retry` waits that long, up to one hour.
 - A write fails permanently when no tokio runtime is running, when the runtime it
   used has shut down and none other is running, and when the runtime lacks its
   time and IO drivers. Build runtimes with `enable_all`, which `#[tokio::main]`
@@ -116,11 +117,15 @@ if let Some(http) = err.downcast_ref::<winston_http::HttpError>() {
 
 ## Timeouts and Retry
 
-`Retry` bounds the waiting between attempts, not the attempts. Once its window is
-spent, each queued batch still gets one attempt of up to `timeout`, so closing the
-Logger against an endpoint that hangs takes up to the number of queued batches times
-`timeout`. Set `timeout` well below the `Retry` limit, and expect a longer
-`close` when the queue is full.
+`Retry` bounds the waiting between attempts, not the attempts. A `Retry-After`
+longer than what is left of its window stops requests until it has passed, and the
+batches written meanwhile are lost and reported: with a 30 s limit, a 60 s delay
+loses what is logged during it, unless logging pauses for longer than the limit.
+Once the window is spent, each queued batch still gets one attempt of up to
+`timeout` unless a requested delay is still running, so closing the Logger against
+an endpoint that hangs takes up to the number of queued batches times `timeout`.
+Set `timeout` well below the `Retry` limit, and expect a longer `close` when the
+queue is full.
 
 ## Runtimes
 

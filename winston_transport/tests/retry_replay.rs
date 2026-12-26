@@ -317,3 +317,65 @@ fn slow_refusals_do_not_reopen_the_window_of_a_dead_endpoint() {
     assert!(per_round[0] >= 2, "{per_round:?}");
     assert_eq!(per_round[1..], [1, 1, 1, 1]);
 }
+
+/// The call, start, end and delay asked for of an attempt. `None` is a success.
+type Asked = (usize, Duration, Duration, Option<Duration>);
+
+/// Random delays, some longer than the window.
+struct Asking {
+    rng: Rng,
+    epoch: Instant,
+    trace: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Transport for Asking {
+    const MEDIUM: Medium = Medium::Remote;
+
+    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        let started = self.epoch.elapsed();
+        let asked = match self.rng.below(4) {
+            0 => None,
+            1 => Some(Duration::from_millis(100 + self.rng.below(100))),
+            _ => Some(Duration::from_millis(1 + self.rng.below(8))),
+        };
+        let call = entry.info.message.parse().unwrap();
+        self.trace
+            .lock()
+            .unwrap()
+            .push((call, started, self.epoch.elapsed(), asked));
+        match asked {
+            None => Ok(()),
+            Some(delay) => Err(TransportError::from("busy").with_retry_after(delay)),
+        }
+    }
+}
+
+#[test]
+fn no_attempt_is_made_before_the_delay_asked_for() {
+    const WINDOW: Duration = Duration::from_millis(60);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let transport = Asking {
+        rng: Rng(104_729),
+        epoch: Instant::now(),
+        trace: Arc::clone(&trace),
+    };
+    let mut retry = Retry::new(transport, WINDOW).initial_delay(Duration::from_millis(1));
+    current_thread_runtime().block_on(async {
+        for call in 0..300 {
+            let _ = retry.log(entry(call.to_string())).await;
+            if call % 7 == 0 {
+                thread::sleep(Duration::from_millis(70));
+            }
+        }
+    });
+    let trace = trace.lock().unwrap();
+    let mut waited_out = 0;
+    for pair in trace.windows(2) {
+        let [(call, _, ended, asked), (next_call, started, ..)] = [pair[0], pair[1]];
+        if let Some(delay) = asked {
+            assert!(started >= ended + delay, "{pair:?}");
+            waited_out += usize::from(call == next_call);
+        }
+    }
+    assert!(waited_out > 20, "gave up on delays that fit: {waited_out}");
+}
