@@ -30,14 +30,15 @@ pub(crate) fn mute() -> Muted {
     }
 }
 
+/// Whether the current thread is running an output path.
+pub(crate) fn in_output() -> bool {
+    is_delivering() || MUTED.get()
+}
+
 /// Mute the current thread, or return `None` when the call comes from inside
 /// an output path.
 pub(crate) fn enter() -> Option<Muted> {
-    if is_delivering() {
-        return None;
-    }
-    let muted = mute();
-    (!muted.outer).then_some(muted)
+    (!in_output()).then(mute)
 }
 
 impl Drop for Muted {

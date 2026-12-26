@@ -332,7 +332,9 @@ impl WinstonLayer {
         {
             return;
         }
-        self.logger.log(span_entry(&span, closing));
+        if let Some(entry) = span_entry(&span, closing) {
+            self.logger.log(entry);
+        }
     }
 }
 

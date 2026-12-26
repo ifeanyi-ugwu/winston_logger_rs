@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use logform::{FormattedEntry, LogInfo, Meta};
 use tracing::{field::Field, span, Event, Subscriber};
@@ -68,4 +72,17 @@ impl<S: Subscriber> Layer<S> for Recorder {
         event.record(&mut message);
         self.0.lock().unwrap().push(message.0);
     }
+}
+
+/// Runs `f` on its own thread and fails if it does not finish.
+pub fn finishes(what: &str, f: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "{what} did not finish"
+    );
 }

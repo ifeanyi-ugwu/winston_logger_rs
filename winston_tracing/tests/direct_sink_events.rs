@@ -3,14 +3,9 @@
 
 mod common;
 
-use std::{
-    io,
-    sync::{mpsc, Arc},
-    thread,
-    time::Duration,
-};
+use std::{io, sync::Arc};
 
-use common::Recorder;
+use common::{finishes, Recorder};
 use logform::LogInfo;
 use tracing_subscriber::prelude::*;
 use winston::{Logger, LoggerTransport, WriteSink};
@@ -40,17 +35,11 @@ fn a_writers_events_do_not_come_back_through_the_layer() {
         .with(neighbour.clone())
         .init();
 
-    let (done, finished) = mpsc::channel();
     let used = Arc::clone(&logger);
-    thread::spawn(move || {
+    finishes("log or flush", move || {
         used.log(LogInfo::new("info", "written directly"));
         used.flush().unwrap();
-        let _ = done.send(());
     });
-    assert!(
-        finished.recv_timeout(Duration::from_secs(5)).is_ok(),
-        "log or flush did not finish"
-    );
 
     let seen = neighbour.seen();
     assert!(seen.iter().any(|s| s == "from the writer"), "{seen:?}");

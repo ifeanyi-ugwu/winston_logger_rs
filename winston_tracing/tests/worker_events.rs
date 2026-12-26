@@ -3,12 +3,11 @@
 mod common;
 
 use std::{
-    sync::{mpsc, Arc, OnceLock},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     thread,
-    time::Duration,
 };
 
-use common::{Capture, Recorder};
+use common::{finishes, Capture, Recorder};
 use logform::FormattedEntry;
 use tracing::{dispatcher, Dispatch};
 use tracing_subscriber::prelude::*;
@@ -33,19 +32,6 @@ impl Transport for Chatty {
         });
         self.inner.log(entry).await
     }
-}
-
-/// Runs `f` on its own thread and fails if it does not finish.
-fn finishes(what: &str, f: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel();
-    thread::spawn(move || {
-        f();
-        let _ = done.send(());
-    });
-    assert!(
-        finished.recv_timeout(Duration::from_secs(5)).is_ok(),
-        "{what} did not finish"
-    );
 }
 
 #[test]
@@ -116,7 +102,7 @@ fn a_logger_transport_that_emits_on_a_full_queue_does_not_wait_for_itself() {
     let dispatch = Arc::new(OnceLock::new());
     let (started, on_start) = mpsc::sync_channel(8);
     let (go, wait) = mpsc::channel::<()>();
-    let wait = std::sync::Mutex::new(wait);
+    let wait = Mutex::new(wait);
     let transport = Chatty {
         inner: capture.clone(),
         dispatch: Arc::clone(&dispatch),
@@ -143,4 +129,72 @@ fn a_logger_transport_that_emits_on_a_full_queue_does_not_wait_for_itself() {
     assert_eq!(capture.messages(), ["being written", "fills the queue"]);
     // The transport's event was left out, not dropped by the full queue.
     assert_eq!(logger.transport_stats(handle).unwrap().dropped_total, 0);
+}
+
+/// Opens a span for each write and has another thread drop it.
+struct HandsOffSpan {
+    inner: Capture,
+    dispatch: Arc<OnceLock<Dispatch>>,
+    started: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Transport for HandsOffSpan {
+    const MEDIUM: Medium = Medium::Local;
+
+    async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+        let _ = self.started.send(());
+        // Returns at once when the test has dropped its end.
+        let _ = self.go.lock().unwrap().recv();
+        let dispatch = self.dispatch.get().unwrap();
+        let span = dispatcher::with_default(dispatch, || tracing::info_span!("write"));
+        thread::spawn(move || drop(span)).join().unwrap();
+        self.inner.log(entry).await
+    }
+}
+
+/// Logs one event that starts being written and one that waits behind it.
+fn log_two_through_hands_off_span(capacity: usize) -> Vec<String> {
+    let capture = Capture::default();
+    let dispatch = Arc::new(OnceLock::new());
+    let (started, on_start) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let transport = HandsOffSpan {
+        inner: capture.clone(),
+        dispatch: Arc::clone(&dispatch),
+        started,
+        go: Mutex::new(wait),
+    };
+    let logger = Arc::new(
+        Logger::builder()
+            .transport(LoggerTransport::new(transport).with_queue_capacity(capacity))
+            .build(),
+    );
+    let layer = Arc::clone(&logger)
+        .layer()
+        .with_span_events(SpanEvents::default().on_new().on_close());
+    let subscriber = tracing_subscriber::registry().with(layer);
+    dispatch.set(Dispatch::new(subscriber)).unwrap();
+
+    dispatcher::with_default(dispatch.get().unwrap(), || {
+        tracing::info!("first");
+        on_start.recv().unwrap();
+        tracing::info!("second");
+    });
+    drop(go);
+    finishes("flush", move || {
+        logger.flush().unwrap();
+        logger.flush().unwrap();
+    });
+    capture.messages()
+}
+
+#[test]
+fn a_transports_span_closed_on_another_thread_is_not_logged() {
+    assert_eq!(log_two_through_hands_off_span(1024), ["first", "second"]);
+}
+
+#[test]
+fn a_transports_span_closed_on_another_thread_does_not_wait_on_a_full_queue() {
+    assert_eq!(log_two_through_hands_off_span(1), ["first", "second"]);
 }

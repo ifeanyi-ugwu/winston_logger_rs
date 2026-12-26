@@ -6,12 +6,10 @@ mod common;
 
 use std::{
     fmt, io,
-    sync::{mpsc, Arc, Mutex, OnceLock},
-    thread,
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use common::{Capture, Recorder};
+use common::{finishes, Capture, Recorder};
 use futures::future::BoxFuture;
 use logform::{FinalizeExt, Format, FormattedEntry, LogInfo};
 use tracing_subscriber::prelude::*;
@@ -114,19 +112,6 @@ fn installed() -> &'static Installed {
             neighbour,
         }
     })
-}
-
-/// Runs `f` on its own thread and fails if it does not finish.
-fn finishes(what: &str, f: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel();
-    thread::spawn(move || {
-        f();
-        let _ = done.send(());
-    });
-    assert!(
-        finished.recv_timeout(Duration::from_secs(5)).is_ok(),
-        "{what} did not finish"
-    );
 }
 
 /// One test, because the subscriber and its captures are process-wide.

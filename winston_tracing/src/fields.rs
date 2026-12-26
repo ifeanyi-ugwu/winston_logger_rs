@@ -14,6 +14,8 @@ use tracing_subscriber::{
     registry::{LookupSpan, Scope, SpanRef},
 };
 
+use crate::reentry;
+
 pub(crate) fn level_name(level: &Level) -> &'static str {
     match *level {
         Level::ERROR => "error",
@@ -29,6 +31,9 @@ pub(crate) fn level_name(level: &Level) -> &'static str {
 /// this and the others read it.
 pub(crate) struct SpanData {
     created: Instant,
+    /// Opened by an output path. The thread that closes the span can be one
+    /// that is not running it, so the close cannot be recognised by itself.
+    from_output: bool,
     /// A `Vec` rather than a [`Meta`] so that copying one field at a time into
     /// an entry keeps its key borrowed.
     fields: Vec<(MetaKey, Value)>,
@@ -61,6 +66,7 @@ where
     }
     let mut data = SpanData {
         created: Instant::now(),
+        from_output: reentry::in_output(),
         fields: Vec::new(),
     };
     attrs.record(&mut FieldVisitor(|key, value| {
@@ -121,13 +127,17 @@ where
 
 /// Build the entry for a span opening or closing: the span's own fields, then
 /// its location, then the fields of the spans around it. `span` names the
-/// enclosing span, because the message is this span's name.
-pub(crate) fn span_entry<'a, S>(span: &SpanRef<'a, S>, closing: bool) -> LogInfo
+/// enclosing span, because the message is this span's name. `None` for a span
+/// that an output path opened.
+pub(crate) fn span_entry<'a, S>(span: &SpanRef<'a, S>, closing: bool) -> Option<LogInfo>
 where
     S: LookupSpan<'a>,
 {
     let mut meta = Meta::new();
     if let Some(data) = span.extensions().get::<SpanData>() {
+        if data.from_output {
+            return None;
+        }
         data.copy_into(&mut meta);
         // Added before the enclosing spans' fields: a `duration_ms` recorded
         // on one of them is not this span's.
@@ -141,7 +151,11 @@ where
     if let Some(parent) = span.parent() {
         inherit(&mut meta, parent.scope());
     }
-    LogInfo::from_parts(level_name(metadata.level()), metadata.name(), meta)
+    Some(LogInfo::from_parts(
+        level_name(metadata.level()),
+        metadata.name(),
+        meta,
+    ))
 }
 
 /// Copy the fields and name of each span in `scope`, innermost first.
