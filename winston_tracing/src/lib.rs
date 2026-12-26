@@ -69,7 +69,8 @@ impl DirectLayer {
     /// [`transport`](DirectLayerBuilder::transport).
     pub const QUEUE_CAPACITY: usize = 1024;
 
-    /// Starts a layer with no format and no sinks, at [`LevelFilter::TRACE`].
+    /// Starts a layer with no sinks and no format, at [`LevelFilter::TRACE`]. Without a
+    /// format, sinks and transports get each entry unrendered.
     ///
     /// `spawn_fn` runs the worker of each [`transport`](DirectLayerBuilder::transport),
     /// and is called as the transport is added.
@@ -305,7 +306,8 @@ pub struct SpanEvents {
 impl SpanEvents {
     /// Emits an entry when a span is created, not each time it is entered. Of the
     /// span's own fields it has those set at creation, not those recorded later. It
-    /// has the span's level. Off by default.
+    /// has the span's level and is left out if the logger does not log that level. Off
+    /// by default.
     pub fn on_new(mut self) -> Self {
         self.new = true;
         self
@@ -313,8 +315,8 @@ impl SpanEvents {
 
     /// Emits an entry when a span closes, not each time it is exited: its last handle
     /// is dropped and its child spans have closed. It has the fields recorded during
-    /// the span's life, the [`duration_ms`](SpanEvents) and the span's level. Off by
-    /// default.
+    /// the span's life and the [`duration_ms`](SpanEvents). It has the span's level and
+    /// is left out if the logger does not log that level. Off by default.
     pub fn on_close(mut self) -> Self {
         self.close = true;
         self
