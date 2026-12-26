@@ -57,12 +57,14 @@ fn main() {
 | `dirname` | working directory | Directory `filename` is resolved in. An absolute `filename` ignores it. |
 | `date_pattern` | `%Y-%m-%d` | [strftime pattern](https://docs.rs/chrono/latest/chrono/format/strftime/). A new file starts when its output changes. |
 | `max_size` | none | Bytes at which a new file starts. |
-| `max_files` | none | Files to keep, counting the current one. |
+| `max_files` | none | Files to keep, counting the current one. Older empty files are deleted and not counted. |
 | `zipped_archive` | `false` | Compress a file with gzip once it is rotated. |
 | `utc` | `false` | Take dates in UTC in place of local time. |
 
 `build` returns an error if the file cannot be created or the date pattern is not
-usable. The pattern must include the year, and cannot contain a path separator.
+usable. Files are ordered by the date in their name, so what the pattern renders must be
+readable back as a date: include the year, use `%p` with a 12-hour `%I`, and use `%Z`
+only with `utc(true)`. It cannot contain a path separator.
 
 ## What to know before you adopt it
 
@@ -80,12 +82,21 @@ directory would treat this one's current file as rotated.
 survives a crash of the process. `flush` and `close` also wait for the disk, which
 protects against a power loss and can take milliseconds.
 
+If the disk fills up in the middle of a write, the rest of that write is held in memory
+and goes out first once there is room. A crash before that loses it, although `log`
+succeeded.
+
 **Failures.** If a new file cannot be created, entries keep going to the current one,
-and the rotation is tried again after a second. Problems with rotation, compression and
-retention are reported on stderr.
+which grows past `max_size` for as long as that lasts. The rotation is tried again once a
+second. Problems with rotation, compression and retention are reported on stderr.
 
 **Blocking.** Compression runs on the transport's worker as part of the rotation.
-Entries logged meanwhile wait in the queue.
+Entries logged meanwhile wait in the queue. A call to an ingest handle waits too, and
+blocks the thread its executor runs it on.
+
+**Speed.** Each call to `log` is one write to the operating system. The logger groups
+queued entries into one write. Code that drives the transport directly should pass
+entries to `log_batch`.
 
 **No queries.** Entries cannot be read back through the logger.
 
@@ -97,7 +108,7 @@ it. The files must hold JSON lines, so log with the `json` format. Call it on a 
 MongoDB.
 
 Delivery is at least once. A pass that fails partway leaves the file, and the next one
-sends all of it again. A last line that a crash cut short is moved to `<file>.torn`,
+sends all of it again. A last line that a crash cut short is saved in `<file>.torn`,
 which `max_files` does not count.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).

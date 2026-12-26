@@ -64,6 +64,15 @@ is to be queried.
 is visible to a query and survives a crash of the process. `flush` and `close` also wait
 for the disk, which protects against a power loss and can take milliseconds.
 
+If the disk fills up in the middle of a write, the rest of that write is held in memory
+and goes out first once there is room. A crash before that loses it, although `log`
+succeeded. When the file is opened again, a last line that is not a complete JSON entry
+is moved to `<filename>.torn`.
+
+**Speed.** Each call to `log` is one write to the operating system. The logger groups
+queued entries into one write. Code that drives the transport directly should pass
+entries to `log_batch`.
+
 **Size.** The file grows without limit, and a query reads it from the start.
 
 ## Moving entries elsewhere
