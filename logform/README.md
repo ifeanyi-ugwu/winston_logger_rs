@@ -276,11 +276,15 @@ assert_eq!(format.finalize(&LogInfo::new("info", "hi")).unwrap(), "info - hi");
 ### `pretty_print`
 
 Strings print in single quotes with quotes, backslashes and control characters
-escaped, so a value cannot add a line to the output. The line and paragraph
-separators (U+2028, U+2029), the zero-width space and byte order mark (U+200B,
-U+FEFF) and the bidirectional controls (U+061C, U+200E, U+200F, U+202A to
-U+202E, U+2066 to U+2069) are printed as `\u{202e}` and the
-like, in keys and values alike.
+escaped, so a value cannot add a line to the output. Characters that reorder
+text or print as nothing are written as `\u{202e}` and the like, in keys and
+values alike: the soft hyphen (U+00AD), the combining grapheme joiner (U+034F),
+the line and paragraph separators and bidirectional controls (U+061C,
+U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F), the filler characters
+(U+115F, U+1160, U+17B4, U+17B5, U+3164, U+FFA0), the Mongolian selectors
+(U+180B to U+180F), the byte order mark (U+FEFF), the interlinear annotation
+marks (U+FFF9 to U+FFFB) and the tag block (U+E0000 to U+E007F). Variation
+selectors are kept.
 
 A key prints bare when it is a plain word and in single quotes when it is
 empty or holds whitespace, a control character, `:`, `,`, a quote, a backslash
@@ -288,8 +292,10 @@ or a bracket, so a key cannot read as two fields.
 
 Colour sequences pass through only in the `level` and `message` values, the two
 fields `colorize` writes, and only when every parameter is one `colorize`
-emits: reset, the styles above, and the 16 foreground and background colours.
-Conceal (`ESC[8m`), extended colours (`ESC[38;5;Nm`), any other sequence, and
+emits, in plain decimal: reset, the styles above, and the 16 foreground and
+background colours. A colour still open at the end of a value is closed with a
+reset. Conceal (`ESC[8m`), extended colours (`ESC[38;5;Nm`), zero-padded codes
+(`ESC[031m`), any other sequence, and
 every sequence in a key or another value are printed with the escape character
 as `\x1b`.
 

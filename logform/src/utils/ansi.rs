@@ -105,10 +105,12 @@ pub fn colour_sgr_len(s: &str) -> Option<usize> {
     let params = &s[2..len - 1];
     let allowed = !params.is_empty()
         && params.split(';').all(|p| {
+            // The decimal form `colorize` writes: `031` or `+31` is not it.
             matches!(
                 p.parse::<u8>(),
-                Ok(0..=5 | 7 | 9 | 30..=37 | 40..=47 | 90..=97 | 100..=107)
-            ) && !p.starts_with('+')
+                Ok(n @ (0..=5 | 7 | 9 | 30..=37 | 40..=47 | 90..=97 | 100..=107))
+                    if p == n.to_string()
+            )
         });
     allowed.then_some(len)
 }
@@ -177,7 +179,16 @@ mod tests {
             );
         }
         assert_eq!(colour_sgr_len("\x1b[0m"), Some(4));
-        for other in ["\x1b[8m", "\x1b[38;5;1m", "\x1b[m", "\x1b[1;8m", "\x1b[K"] {
+        for other in [
+            "\x1b[8m",
+            "\x1b[38;5;1m",
+            "\x1b[m",
+            "\x1b[1;8m",
+            "\x1b[K",
+            "\x1b[031m",
+            "\x1b[00m",
+            "\x1b[1;01m",
+        ] {
             assert_eq!(colour_sgr_len(other), None, "{other:?}");
         }
     }

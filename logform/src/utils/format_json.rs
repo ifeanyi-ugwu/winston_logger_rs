@@ -14,15 +14,23 @@ fn quote(s: &str, sgr: bool) -> String {
     out
 }
 
-/// Characters that move or reorder text without being control characters:
-/// the line and paragraph separators and the bidirectional controls.
+/// Characters that move or reorder text, or print as nothing, without being
+/// control characters: line and paragraph separators, bidirectional controls,
+/// zero-width and joiner characters, invisible operators, filler characters
+/// and the tag block. Variation selectors are left alone because emoji need
+/// them.
 fn is_layout_control(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {
     let mut chars = s.char_indices();
+    let mut open = false;
     while let Some((i, c)) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -32,6 +40,7 @@ fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {
             '\t' => out.push_str("\\t"),
             '\x1b' => match sgr.then(|| colour_sgr_len(&s[i..])).flatten() {
                 Some(len) => {
+                    open = s[i + 2..i + len - 1].rsplit(';').next() != Some("0");
                     out.push_str(&s[i..i + len]);
                     chars.nth(len - 2);
                 }
@@ -41,6 +50,9 @@ fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {
             c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
             c => out.push(c),
         }
+    }
+    if open {
+        out.push_str("\x1b[0m");
     }
 }
 
@@ -158,6 +170,46 @@ mod tests {
         assert!(out.contains("message: '\x1b[31mred\x1b[0m'"), "{out:?}");
         assert!(out.contains("other: '\\x1b[31mred'"), "{out:?}");
         assert!(out.contains("message: '\\x1b[1m'"), "{out:?}");
+    }
+
+    #[test]
+    fn a_colour_left_open_is_reset_at_the_end_of_the_value() {
+        let open = json!({"message": "\x1b[31mred"});
+        assert_eq!(
+            format_json(&open, false, &["message"]),
+            "{\n  message: '\x1b[31mred\x1b[0m'\n}"
+        );
+        let closed = json!({"message": "\x1b[31mred\x1b[0m"});
+        assert_eq!(
+            format_json(&closed, false, &["message"]),
+            "{\n  message: '\x1b[31mred\x1b[0m'\n}"
+        );
+    }
+
+    #[test]
+    fn non_canonical_colour_codes_are_escaped() {
+        let out = format_json(&json!({"message": "\x1b[031mx"}), false, &["message"]);
+        assert!(out.contains("\\x1b[031mx"), "{out:?}");
+    }
+
+    #[test]
+    fn invisible_characters_are_escaped_in_values_and_keys() {
+        for c in [
+            '\u{ad}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{3164}',
+            '\u{e0041}',
+        ] {
+            let escaped = format!("\\u{{{:04x}}}", c as u32);
+            let value = format_json(&json!(format!("a{c}b")), false, &[]);
+            assert_eq!(value, format!("'a{escaped}b'"));
+            let keyed = format_json(&json!({ format!("a{c}b"): 1 }), false, &[]);
+            assert!(keyed.contains(&format!("'a{escaped}b'")), "{keyed:?}");
+        }
+        assert_eq!(format_json(&json!("\u{fe0f}"), false, &[]), "'\u{fe0f}'");
     }
 
     #[test]
