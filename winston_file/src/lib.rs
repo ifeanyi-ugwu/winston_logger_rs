@@ -4,9 +4,9 @@
 //! file per day or per size, use `winston_daily_rotate_file`.
 //!
 //! [`FileTransport`] is the transport, which `winston` re-exports as
-//! `winston::transports::File`. To query it through a `Logger`, register it with
-//! `LoggerTransport::queryable`. Its docs cover durability and the limits on
-//! sharing a file between processes.
+//! `winston::transports::File`. Its docs cover durability and the limits on sharing
+//! a file between processes. To query it through a `Logger`, register it with
+//! `LoggerTransport::queryable`.
 //!
 //! [`FileTransport::rotate_handle`] gives a [`FileRotateHandle`], which renames the
 //! file and drains the old one as a [`FileDrain`]. Take it before the logger takes
