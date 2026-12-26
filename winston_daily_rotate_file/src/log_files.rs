@@ -8,6 +8,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use parking_lot::Mutex;
+use winston_file::create_beside;
 
 use crate::file_names::{FileNames, GeneratedName};
 
@@ -246,7 +247,12 @@ fn compress(path: &Path) -> io::Result<()> {
 
 fn write_archive(path: &Path, partial: &Path) -> io::Result<()> {
     let mut input = File::open(path)?;
-    let mut encoder = GzEncoder::new(File::create(partial)?, Compression::default());
+    match remove_file(partial) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let output = create_beside(partial, &input.metadata()?)?;
+    let mut encoder = GzEncoder::new(output, Compression::default());
     io::copy(&mut input, &mut encoder)?;
     // The original, which a `flush` may have promised is on disk, is deleted
     // next.

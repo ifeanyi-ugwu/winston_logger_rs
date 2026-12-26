@@ -181,6 +181,37 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
     );
 }
 
+/// Reads every archive the moment it appears.
+#[test]
+fn an_archive_is_complete_as_soon_as_it_has_its_name() {
+    use std::io::Read;
+
+    let temp = TempDir::new().unwrap();
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1_000_000)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    let archive = temp.path().join(format!("{}.gz", today("app.log")));
+    let reader = std::thread::spawn(move || loop {
+        if let Ok(file) = std::fs::File::open(&archive) {
+            let mut content = String::new();
+            return flate2::read::GzDecoder::new(file)
+                .read_to_string(&mut content)
+                .map(|_| content.len());
+        }
+        std::thread::yield_now();
+    });
+
+    // About 0.9 MB in the first file, then one entry that rotates it.
+    let batch = (0..9_000).map(|i| entry(&format!("{i:060}"))).collect();
+    block_on(transport.log_batch(batch)).unwrap();
+    block_on(transport.log(entry(&"x".repeat(200_000)))).unwrap();
+    let read = reader.join().unwrap();
+    assert!(read.is_ok(), "read a partial archive: {read:?}");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -188,6 +219,29 @@ mod unix {
 
     fn set_mode(path: &std::path::Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn compression_does_not_write_through_a_planted_symlink() {
+        let temp = TempDir::new().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let logs = temp.path().join("logs");
+        let mut transport = DailyRotateFile::builder()
+            .filename(logs.join("app.log"))
+            .max_size(40)
+            .zipped_archive(true)
+            .build()
+            .unwrap();
+        symlink(&victim, logs.join(format!("{}.gz.tmp", today("app.log")))).unwrap();
+
+        for message in ["a", "b"] {
+            block_on(transport.log(entry(message))).unwrap();
+        }
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        let archive = logs.join(format!("{}.gz", today("app.log")));
+        assert!(std::fs::symlink_metadata(archive).unwrap().is_file());
     }
 
     #[test]
@@ -240,5 +294,23 @@ mod unix {
 
         assert_eq!(pass().files_shipped, 1);
         assert_eq!(*target.0.lock().unwrap(), ["whole"]);
+    }
+
+    #[test]
+    fn an_archive_keeps_the_permissions_of_the_log() {
+        let temp = TempDir::new().unwrap();
+        let mut transport = DailyRotateFile::builder()
+            .filename(temp.path().join("app.log"))
+            .max_size(40)
+            .zipped_archive(true)
+            .build()
+            .unwrap();
+        set_mode(&temp.path().join(today("app.log")), 0o600);
+        for message in ["a", "b"] {
+            block_on(transport.log(entry(message))).unwrap();
+        }
+        let archive = temp.path().join(format!("{}.gz", today("app.log")));
+        let mode = std::fs::metadata(archive).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
