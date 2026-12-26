@@ -33,6 +33,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Fixed
 
+- An `Authorization` entry in `headers` replaces the credentials in the URL. Before, both were sent.
 - A redirect is an error. Before, a redirected POST could be repeated as a GET without its body and count as delivered.
 - A batch that fails to send is no longer discarded with only a line on standard error; the error reaches the logger and can be retried with `Retry`.
 
