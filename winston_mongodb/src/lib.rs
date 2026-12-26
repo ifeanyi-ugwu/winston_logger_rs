@@ -171,9 +171,7 @@ impl Transport for MongoDBTransport {
 
 impl Queryable for MongoDBTransport {
     fn query_handle(&self) -> Box<dyn DynQueryHandle> {
-        Box::new(MongoDBQueryHandle {
-            options: self.options.clone(),
-        })
+        Box::new(self.consume_handle())
     }
 }
 
@@ -187,6 +185,14 @@ impl Ingestible for MongoDBTransport {
 }
 
 impl MongoDBTransport {
+    /// The query handle with [`query_consuming`](MongoDBQueryHandle::query_consuming),
+    /// for moving entries out of MongoDB.
+    pub fn consume_handle(&self) -> MongoDBQueryHandle {
+        MongoDBQueryHandle {
+            options: self.options.clone(),
+        }
+    }
+
     /// Like [`Transport::ingest_handle`], but each document is keyed on its
     /// [`winston_transport::content_id`] as `_id`. Re-ingesting the same
     /// logical entry then collides on `_id` and is a no-op — so a re-ship
@@ -748,7 +754,7 @@ mod tests {
         let client = Client::with_uri_str(&options.connection_string)
             .await
             .unwrap();
-        let coll: Collection<LogDocument> = client
+        let coll: Collection<Document> = client
             .database(&options.database)
             .collection(&options.collection);
         let filter = doc! { "message": "writes_through_writable_stream" };
@@ -791,9 +797,7 @@ mod tests {
         let (_mongo, uri) = mongo_setup().await;
         let transport =
             MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_residual").build();
-        let handle = MongoDBQueryHandle {
-            options: transport.options.clone(),
-        };
+        let handle = transport.consume_handle();
 
         async fn messages(mut source: Box<dyn DynQuerySource>) -> Vec<String> {
             let mut messages = Vec::new();
@@ -842,9 +846,7 @@ mod tests {
         let (_mongo, uri) = mongo_setup().await;
         let transport =
             MongoDBTransport::builder(uri, "winston_mongodb_test_db", "logs_consume_ids").build();
-        let handle = MongoDBQueryHandle {
-            options: transport.options.clone(),
-        };
+        let handle = transport.consume_handle();
         for (ingest, message) in [
             (transport.ingest_handle(), "generated id"),
             (transport.idempotent_ingest_handle(), "content id"),
@@ -948,17 +950,13 @@ mod tests {
             .ingest(vec![LogInfo::new("info", "once")])
             .await
             .expect("ingest");
-        let handle = MongoDBQueryHandle {
-            options: source.options.clone(),
-        };
+        let handle = source.consume_handle();
         let target = transport("logs_move_target").idempotent_ingest_handle();
 
         let copy = handle.query(&LogQuery::all()).expect("query");
         let _ = pipe_to_ingest(copy, &*target, 8).await.expect("copy");
         let (moved, token) = handle.query_consuming(&LogQuery::all());
-        let receipt = winston_transport::proxy::pipe_to_ingest(moved, &*target, 8)
-            .await
-            .expect("move");
+        let receipt = pipe_to_ingest(moved, &*target, 8).await.expect("move");
         token.delete_consumed(receipt).await.expect("delete");
 
         let stored = collection("logs_move_target")
@@ -978,23 +976,20 @@ mod tests {
             .ingest(vec![LogInfo::new("info", "identified")])
             .await
             .expect("ingest");
-        let handle = MongoDBQueryHandle {
-            options: transport.options.clone(),
-        };
+        let handle = transport.consume_handle();
         // A plain filter runs on the server and a regex is applied here.
         let pushed = LogQuery::all();
         let residual = LogQuery::all().search_term("^ident.").unwrap();
 
         for query in [pushed, residual] {
             let asked = query.clone().fields(vec!["_id"]);
-            for (query, expected) in [(query, false), (asked, true)] {
-                for mut source in [
-                    handle.query(&query).expect("query"),
-                    handle.query_consuming(&query).0,
-                ] {
-                    let entry = source.next_dyn().await.expect("read").expect("an entry");
-                    assert_eq!(entry.meta.contains_key("_id"), expected, "{query:?}");
-                }
+            for (mut source, expected) in [
+                (handle.query(&query).expect("query"), false),
+                (handle.query_consuming(&query).0, false),
+                (handle.query(&asked).expect("query"), true),
+            ] {
+                let entry = source.next_dyn().await.expect("read").expect("an entry");
+                assert_eq!(entry.meta.contains_key("_id"), expected, "{query:?}");
             }
         }
     }
@@ -1013,7 +1008,7 @@ mod tests {
             let client = Client::with_uri_str(&options.connection_string)
                 .await
                 .unwrap();
-            let coll: Collection<LogDocument> = client
+            let coll: Collection<Document> = client
                 .database(&options.database)
                 .collection(&options.collection);
             coll.delete_many(doc! { "message": { "$regex": "^query_streams_results" } })
@@ -1061,7 +1056,7 @@ mod tests {
         let client = Client::with_uri_str(&options.connection_string)
             .await
             .unwrap();
-        let coll: Collection<LogDocument> = client
+        let coll: Collection<Document> = client
             .database(&options.database)
             .collection(&options.collection);
         coll.delete_many(doc! { "message": { "$regex": "^query_streams_results" } })
@@ -1085,7 +1080,7 @@ mod tests {
         let client = Client::with_uri_str(&options.connection_string)
             .await
             .unwrap();
-        let coll: Collection<LogDocument> = client
+        let coll: Collection<Document> = client
             .database(&options.database)
             .collection(&options.collection);
         coll.delete_many(doc! { "message": { "$regex": "^ingest_handle_inserts" } })
@@ -1110,7 +1105,7 @@ mod tests {
             .unwrap();
         let mut found = Vec::new();
         while let Some(doc) = cursor.try_next().await.unwrap() {
-            found.push(doc.message);
+            found.push(doc.get_str("message").unwrap().to_owned());
         }
         found.sort();
         assert_eq!(
@@ -1143,17 +1138,15 @@ mod tests {
         let client = Client::with_uri_str(&options.connection_string)
             .await
             .unwrap();
-        let coll: Collection<LogDocument> = client
+        let coll: Collection<Document> = client
             .database(&options.database)
             .collection(&options.collection);
         coll.delete_many(doc! { "message": { "$regex": "^consume_test" } })
             .await
             .unwrap();
 
-        let ingest = MongoDBIngestHandle {
-            options: options.clone(),
-            idempotent: false,
-        };
+        let transport = MongoDBTransport::new(options.clone());
+        let ingest = transport.ingest_handle();
         ingest
             .ingest(vec![
                 LogInfo::new("info", "consume_test a"),
@@ -1166,35 +1159,19 @@ mod tests {
         // Open the consuming source over those three and drain it via the
         // real `pipe_to_ingest` into a capture sink — that yields the
         // `DrainReceipt` `delete_consumed` requires.
-        let handle = MongoDBQueryHandle {
-            options: options.clone(),
-        };
+        let handle = transport.consume_handle();
         let mut q = LogQuery::new();
         q.levels = vec!["info".to_string()];
         // Note: this query matches *all* info docs; we rely on the regex
         // cleanup above to keep the collection scoped to this test's data.
         let (source, token) = handle.query_consuming(&q);
 
-        let drained = Arc::new(Mutex::new(Vec::<LogInfo>::new()));
-        struct CaptureIngest(Arc<Mutex<Vec<LogInfo>>>);
-        impl DynIngestHandle for CaptureIngest {
-            fn ingest<'s>(
-                &'s self,
-                logs: Vec<LogInfo>,
-            ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
-                let store = Arc::clone(&self.0);
-                Box::pin(async move {
-                    store.lock().unwrap().extend(logs);
-                    Ok(())
-                })
-            }
-        }
-        let capture = CaptureIngest(Arc::clone(&drained));
-        let receipt = winston_transport::proxy::pipe_to_ingest(source, &capture, 8)
+        let capture = CaptureIngest::default();
+        let receipt = pipe_to_ingest(source, &capture, 8)
             .await
             .expect("pipe_to_ingest");
         assert_eq!(receipt.entries_shipped(), 3);
-        assert_eq!(drained.lock().unwrap().len(), 3);
+        assert_eq!(capture.messages().len(), 3);
 
         // Insert a fourth doc AFTER the cursor was drained — it must survive
         // the delete because its _id wasn't recorded.
@@ -1218,7 +1195,7 @@ mod tests {
             .unwrap();
         let mut remaining = Vec::new();
         while let Some(d) = cursor.try_next().await.unwrap() {
-            remaining.push(d.message);
+            remaining.push(d.get_str("message").unwrap().to_owned());
         }
         assert_eq!(remaining, vec!["consume_test d_after".to_string()]);
 
@@ -1244,7 +1221,7 @@ mod tests {
         let client = Client::with_uri_str(&options.connection_string)
             .await
             .unwrap();
-        let coll: Collection<bson::Document> = client
+        let coll: Collection<Document> = client
             .database(&options.database)
             .collection(&options.collection);
         coll.delete_many(doc! { "message": { "$regex": "^idem_test" } })
