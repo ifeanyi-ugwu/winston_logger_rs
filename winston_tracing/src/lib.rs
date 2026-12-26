@@ -1,188 +1,18 @@
+mod fields;
 mod reentry;
 
 pub use reentry::muted_spawner;
 
+use fields::{add_location, event_entry, level_name, record_span, store_span, SpanData};
 use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
-use std::{sync::Arc, time::Instant};
-use tracing::{span, Event, Level, Subscriber};
+use std::sync::Arc;
+use tracing::{span, Event, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
 use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn};
 use winston_transport::Transport;
 
 /// Mailbox depth of each transport added with [`DirectLayerBuilder::transport`].
 const DIRECT_QUEUE_CAPACITY: usize = 1024;
-
-/// What the layers of this crate keep on a span. Extensions are keyed by type
-/// and shared by the whole registry, so the first layer to see a span stores
-/// this and the others read it.
-struct SpanData {
-    created: Instant,
-    fields: Meta,
-}
-
-fn store_span<S>(attrs: &span::Attributes<'_>, id: &span::Id, ctx: &Context<'_, S>)
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    let span = ctx.span(id).expect("span not found, this is a bug");
-    if span.extensions().get::<SpanData>().is_some() {
-        return;
-    }
-    let mut fields = Meta::new();
-    // Seed with the span name so child events know which span they fired in.
-    fields.insert("span", serde_json::Value::String(span.name().to_string()));
-    attrs.record(&mut FieldVisitor(&mut fields));
-    span.extensions_mut().insert(SpanData {
-        created: Instant::now(),
-        fields,
-    });
-}
-
-fn record_span<S>(id: &span::Id, values: &span::Record<'_>, ctx: &Context<'_, S>)
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    let span = ctx.span(id).expect("span not found, this is a bug");
-    // Collected before taking the lock: a value's `Debug` can emit an event,
-    // and that event reads this span.
-    let mut fields = Meta::new();
-    values.record(&mut FieldVisitor(&mut fields));
-    let mut extensions = span.extensions_mut();
-    if let Some(data) = extensions.get_mut::<SpanData>() {
-        for (key, value) in fields {
-            data.fields.insert(key, value);
-        }
-    }
-}
-
-fn map_level(level: &Level) -> &'static str {
-    match *level {
-        Level::ERROR => "error",
-        Level::WARN => "warn",
-        Level::INFO => "info",
-        Level::DEBUG => "debug",
-        Level::TRACE => "trace",
-    }
-}
-
-fn insert_location(meta: &mut Meta, m: &tracing::Metadata<'_>) {
-    meta.insert("target", serde_json::Value::String(m.target().to_string()));
-    if let Some(file) = m.file() {
-        meta.insert("file", serde_json::Value::String(file.to_string()));
-    }
-    if let Some(line) = m.line() {
-        meta.insert("line", serde_json::Value::Number(line.into()));
-    }
-}
-
-/// Build a [`LogInfo`] from a tracing event, merging ancestor span fields.
-fn build_log_info<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> LogInfo
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    let level = map_level(event.metadata().level()).to_string();
-    let mut fields = Meta::new();
-
-    // Walk ancestor spans outermost → innermost so that more specific
-    // (closer) spans override broader context. Cloning the span's `Meta`
-    // preserves each key's `Cow` — static field names stay borrowed.
-    if let Some(scope) = ctx.event_scope(event) {
-        let spans: Vec<_> = scope.collect();
-        for span in spans.iter().rev() {
-            if let Some(data) = span.extensions().get::<SpanData>() {
-                for (k, v) in data.fields.clone() {
-                    fields.insert(k, v);
-                }
-            }
-        }
-    }
-
-    event.record(&mut FieldVisitor(&mut fields));
-
-    // "message" is tracing's conventional field name for the primary log line.
-    let message = fields
-        .remove("message")
-        .map(|v| match v {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
-        })
-        .unwrap_or_default();
-
-    insert_location(&mut fields, event.metadata());
-
-    LogInfo::from_parts(level, message, fields)
-}
-
-struct FieldVisitor<'a>(&'a mut Meta);
-
-impl tracing::field::Visit for FieldVisitor<'_> {
-    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-        let number = serde_json::Number::from_f64(value).unwrap_or_else(|| 0.into());
-        self.0
-            .insert(field.name(), serde_json::Value::Number(number));
-    }
-
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.0
-            .insert(field.name(), serde_json::Value::Number(value.into()));
-    }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0
-            .insert(field.name(), serde_json::Value::Number(value.into()));
-    }
-
-    fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
-        // serde_json::Number doesn't support i128; store as string to avoid silent truncation.
-        self.0
-            .insert(field.name(), serde_json::Value::String(value.to_string()));
-    }
-
-    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
-        self.0
-            .insert(field.name(), serde_json::Value::String(value.to_string()));
-    }
-
-    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.0.insert(field.name(), serde_json::Value::Bool(value));
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0
-            .insert(field.name(), serde_json::Value::String(value.to_string()));
-    }
-
-    fn record_error(
-        &mut self,
-        field: &tracing::field::Field,
-        value: &(dyn std::error::Error + 'static),
-    ) {
-        // Walk the source chain; a single-entry chain is stored as a plain string
-        // so existing consumers that expect a string field don't break.
-        let mut chain: Vec<serde_json::Value> = vec![serde_json::Value::String(value.to_string())];
-        let mut source = value.source();
-        while let Some(err) = source {
-            chain.push(serde_json::Value::String(err.to_string()));
-            source = err.source();
-        }
-        let val = if chain.len() == 1 {
-            chain.remove(0)
-        } else {
-            serde_json::Value::Array(chain)
-        };
-        self.0.insert(field.name(), val);
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        // tracing::field::Empty implements Debug as "Empty" — skip it rather than
-        // polluting every log entry with a spurious "Empty" string.
-        let s = format!("{value:?}");
-        if s == "Empty" {
-            return;
-        }
-        self.0.insert(field.name(), serde_json::Value::String(s));
-    }
-}
 
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
 /// directly into one or more sinks — no [`Logger`] required.
@@ -300,7 +130,7 @@ impl DirectLayerBuilder {
     /// every event, and spans of any level still contribute their fields to
     /// the events inside them.
     ///
-    /// Takes a [`Level`] or a [`LevelFilter`]. Parse a configured name with
+    /// Takes a [`Level`](tracing::Level) or a [`LevelFilter`]. Parse a configured name with
     /// `"warn".parse::<LevelFilter>()`, which rejects unknown names.
     pub fn level(mut self, level: impl Into<LevelFilter>) -> Self {
         self.max_level = level.into();
@@ -335,7 +165,7 @@ where
         let Some(_muted) = reentry::enter() else {
             return;
         };
-        self.sink.offer(build_log_info(event, &ctx)).block();
+        self.sink.offer(event_entry(event, &ctx)).block();
     }
 }
 
@@ -496,10 +326,13 @@ where
                 return;
             };
             let mut meta = Meta::new();
-            attrs.record(&mut FieldVisitor(&mut meta));
+            let span = ctx.span(id).expect("span not found, this is a bug");
+            if let Some(data) = span.extensions().get::<SpanData>() {
+                data.copy_into(&mut meta);
+            }
             let metadata = attrs.metadata();
-            insert_location(&mut meta, metadata);
-            let level = map_level(metadata.level()).to_string();
+            add_location(&mut meta, metadata);
+            let level = level_name(metadata.level()).to_string();
             self.logger
                 .log(LogInfo::from_parts(level, metadata.name(), meta));
         }
@@ -524,21 +357,18 @@ where
             .get::<SpanData>()
             .map(|data| data.created.elapsed().as_millis() as u64);
 
-        let mut meta = if let Some(data) = extensions.get::<SpanData>() {
-            let mut f = data.fields.clone();
-            f.remove("span");
-            f
-        } else {
-            Meta::new()
-        };
+        let mut meta = Meta::new();
+        if let Some(data) = extensions.get::<SpanData>() {
+            data.copy_into(&mut meta);
+        }
 
         if let Some(ms) = elapsed_ms {
             meta.insert("duration_ms", serde_json::json!(ms));
         }
 
         let metadata = span.metadata();
-        insert_location(&mut meta, metadata);
-        let level = map_level(metadata.level()).to_string();
+        add_location(&mut meta, metadata);
+        let level = level_name(metadata.level()).to_string();
         self.logger
             .log(LogInfo::from_parts(level, span.name().to_string(), meta));
     }
@@ -547,12 +377,12 @@ where
         // Building the entry copies every field in scope, so check first.
         if self
             .logger
-            .is_level_enabled(map_level(event.metadata().level()))
+            .is_level_enabled(level_name(event.metadata().level()))
         {
             let Some(_muted) = reentry::enter() else {
                 return;
             };
-            self.logger.log(build_log_info(event, &ctx));
+            self.logger.log(event_entry(event, &ctx));
         }
     }
 }
@@ -996,44 +826,5 @@ mod tests {
             captured.lock().unwrap().is_empty(),
             "span lifecycle must not emit by default"
         );
-    }
-
-    #[test]
-    fn error_source_chain_is_captured() {
-        #[derive(Debug)]
-        struct Inner;
-        impl std::fmt::Display for Inner {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "inner cause")
-            }
-        }
-        impl std::error::Error for Inner {}
-
-        #[derive(Debug)]
-        struct Outer(Inner);
-        impl std::fmt::Display for Outer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "outer error")
-            }
-        }
-        impl std::error::Error for Outer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-
-        let (logger, captured) = make_logger_and_capture();
-        let _guard = tracing_subscriber::registry()
-            .with(Arc::clone(&logger).layer())
-            .set_default();
-
-        let err = Outer(Inner);
-        tracing::error!(err = &err as &dyn std::error::Error, "request failed");
-        logger.flush().unwrap();
-
-        let logs = captured.lock().unwrap();
-        let chain = logs[0].meta["err"].as_array().expect("should be array");
-        assert_eq!(chain[0], serde_json::json!("outer error"));
-        assert_eq!(chain[1], serde_json::json!("inner cause"));
     }
 }

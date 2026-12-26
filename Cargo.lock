@@ -4245,9 +4245,11 @@ name = "winston_tracing"
 version = "0.2.0-dev"
 dependencies = [
  "futures",
+ "log",
  "logform",
  "serde_json",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "winston",
  "winston_transport",
