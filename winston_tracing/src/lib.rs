@@ -86,6 +86,12 @@ impl DirectLayer {
     }
 
     /// Async twin of [`flush`](Self::flush).
+    ///
+    /// While a transport's queue is full this parks the thread instead of
+    /// yielding. If the transport's worker needs the same thread, as on a
+    /// current-thread runtime, neither proceeds. Spawn the workers elsewhere,
+    /// for example with [`default_spawner`](winston::default_spawner), to
+    /// avoid it.
     pub async fn flush_async(&self) {
         MutedTask::new(self.sink.flush()).await;
     }
@@ -113,14 +119,16 @@ impl DirectLayer {
     /// layer.close();
     /// ```
     ///
-    /// This blocks the calling thread. Where the transports' workers need that
-    /// thread to run, as on a current-thread async runtime, use
-    /// [`close_async`](Self::close_async).
+    /// This blocks the calling thread, so it never returns where the
+    /// transports' workers need that thread to run, as on a current-thread
+    /// async runtime. [`close_async`](Self::close_async) lets them run, with
+    /// the limit described there.
     pub fn close(&self) {
         futures::executor::block_on(self.close_async());
     }
 
-    /// Async twin of [`close`](Self::close).
+    /// Async twin of [`close`](Self::close). It has the same limit as
+    /// [`flush_async`](Self::flush_async) when a transport's queue is full.
     pub async fn close_async(&self) {
         MutedTask::new(self.sink.close()).await;
     }
@@ -280,17 +288,26 @@ impl SpanEvents {
 /// A [`tracing_subscriber::Layer`] that routes tracing events into a Winston [`Logger`].
 ///
 /// Span fields are collected and merged into every event that fires within the span,
-/// with child span fields overriding parent fields, and event fields overriding both.
+/// with child span fields overriding parent fields, and event fields and the event's
+/// source location overriding both.
 ///
 /// The logger's level is read for each entry, so a change made with
 /// [`Logger::configure`] applies from the next event. It limits this layer
 /// alone: neighbouring layers still see every event, and spans of any level
 /// still contribute their fields. To skip verbose callsites for the whole
-/// subscriber, add a [`LevelFilter`] as a layer of its own.
+/// subscriber, add a [`LevelFilter`] as a layer of its own. The filter then
+/// caps what a raised logger level can let through.
 ///
 /// If a transport can emit tracing events, build the logger with
 /// [`muted_spawner`]. Without it, a transport whose queue is full can wait for
 /// itself.
+///
+/// Only calls made by this layer and by muted workers are covered. When a
+/// direct sink, such as a [`WriteSink`](winston::WriteSink) registered with
+/// [`LoggerTransport::from_sink`](winston::LoggerTransport::from_sink), has a
+/// writer that emits tracing events, calling [`Logger::log`] or
+/// [`Logger::flush`] directly deadlocks: the event comes back through this
+/// layer to a sink that is still locked.
 ///
 /// Use this when the application also logs through the same [`Logger`], or needs
 /// levels and formats per transport, reconfiguration at runtime, or entries for

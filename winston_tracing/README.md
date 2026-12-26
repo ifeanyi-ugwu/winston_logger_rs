@@ -87,12 +87,18 @@ logger.close();
 
 **Shutdown.** An installed subscriber is never dropped. Keep a clone of the
 `DirectLayer`, or an `Arc` of the `Logger`, and call `close()` before the process
-exits, or queued entries are lost. On an async runtime use `close_async()`.
+exits, or queued entries are lost. On an async runtime use `close_async()`. It parks the
+thread while a queue is full, so on a current-thread runtime give the transports workers
+of their own, as `default_spawner` does. Workers sharing the runtime's only thread could
+not empty the queue, and the call would hang.
 
 **Levels.** A layer's level limits that layer alone. Other layers still see every
-event, and spans of any level still contribute their fields. The cost is that
-`tracing` evaluates verbose events this layer goes on to discard. Add a `LevelFilter`
-to the registry to switch them off for every layer:
+event, and spans of any level still contribute their fields. The cost is that `tracing`
+evaluates verbose events this layer goes on to discard, and `tracing::enabled!` is true
+at every level unless another layer says otherwise. Add a `LevelFilter` to the registry
+to switch verbose events off for every layer. `tracing` caches that filter's answer, and
+it caps the logger: raising the `Logger`'s level at runtime does not bring back events
+the filter excludes.
 
 ```rust,no_run
 use tracing_subscriber::{filter::LevelFilter, fmt, prelude::*};
@@ -111,10 +117,13 @@ tracing_subscriber::registry()
 ```
 
 **Fields.** An event's fields win over those of its spans, and a closer span wins over
-an outer one. `span`, `target`, `module_path`, `file` and `line` are filled in when no
-field of that name was recorded; `module_path` only when it differs from `target`. A
-field named `level` becomes `field.level`, because the entry has a level of its own, and
-a span field named `message` becomes `field.message`. An error is one string with its
+an outer one. `target`, `module_path`, `file` and `line` give the event's source
+location. A field of that name recorded on the event replaces it, and one recorded on a
+span around the event does not. `module_path` appears only when it differs from
+`target`. `span` is the name of the closest span, unless a `span` field was recorded.
+
+A field named `level` becomes `meta_level`, because the entry has a level of its own, and
+a span field named `message` becomes `meta_message`. An error is one string with its
 sources, such as `query failed: connection refused`. Values JSON cannot hold, such as
 NaN and 128-bit integers, are strings.
 
@@ -127,6 +136,12 @@ itself; a `Logger` needs `muted_spawner`, as above. Work a transport hands to an
 task, such as an HTTP client's connection, is not covered. The
 [`muted_spawner`](https://docs.rs/winston_tracing/latest/winston_tracing/fn.muted_spawner.html)
 documentation shows how to exclude it by target.
+
+Calling `Logger::log` or `Logger::flush` yourself is not covered either. If the logger
+has a direct sink (`LoggerTransport::from_sink`) whose writer emits tracing events, and
+`WinstonLayer` is installed, such a call deadlocks.
+
+**Rust version.** Rust 1.88 or later.
 
 **Dropped entries.** `DirectLayer::transport_stats` counts them per transport. For a
 `Logger`, use `Logger::transport_stats`.
