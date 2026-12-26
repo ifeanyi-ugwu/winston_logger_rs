@@ -3,7 +3,7 @@ use crate::LogInfo;
 use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, Local, SecondsFormat, TimeZone as _, Utc};
 use serde_json::Value;
-use std::fmt::{self, Write};
+use std::fmt;
 
 /// The clock a [`Timestamp`] formats in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,7 +46,7 @@ impl std::error::Error for InvalidTimestampFormat {}
 /// local time.
 #[derive(Clone, Default)]
 pub struct Timestamp {
-    format: Option<String>,
+    format: Option<Vec<Item<'static>>>,
     alias: Option<String>,
     zone: TimeZone,
 }
@@ -61,12 +61,9 @@ impl Timestamp {
     /// rendering a fixed date, which also rejects specifiers chrono parses but
     /// cannot write.
     pub fn with_format(mut self, format: &str) -> Result<Self, InvalidTimestampFormat> {
-        if !renders(format) {
-            return Err(InvalidTimestampFormat {
-                format: format.to_string(),
-            });
-        }
-        self.format = Some(format.to_string());
+        self.format = Some(parse(format).ok_or_else(|| InvalidTimestampFormat {
+            format: format.to_string(),
+        })?);
         Ok(self)
     }
 
@@ -82,8 +79,8 @@ impl Timestamp {
 
     fn render(&self, now: DateTime<Utc>) -> String {
         match (&self.format, self.zone) {
-            (Some(pattern), TimeZone::Utc) => strftime(now, pattern),
-            (Some(pattern), TimeZone::Local) => strftime(now.with_timezone(&Local), pattern),
+            (Some(items), TimeZone::Utc) => strftime(now, items),
+            (Some(items), TimeZone::Local) => strftime(now.with_timezone(&Local), items),
             (None, TimeZone::Utc) => now.to_rfc3339_opts(SecondsFormat::Millis, true),
             (None, TimeZone::Local) => now
                 .with_timezone(&Local)
@@ -105,34 +102,35 @@ impl Timestamp {
     }
 }
 
-/// Whether chrono can both parse `pattern` and write every specifier in it, for
-/// a UTC and a fixed-offset date.
-fn renders(pattern: &str) -> bool {
+/// The items of `pattern`, if chrono can both parse it and write every
+/// specifier in it, for a UTC and a fixed-offset date.
+fn parse(pattern: &str) -> Option<Vec<Item<'static>>> {
+    let items = StrftimeItems::new(pattern).parse_to_owned().ok()?;
     let utc = Utc.with_ymd_and_hms(2024, 5, 1, 12, 0, 0).unwrap();
     let local = utc.with_timezone(&Local);
-    !StrftimeItems::new(pattern).any(|item| matches!(item, Item::Error))
-        && try_strftime(utc, pattern).is_some()
-        && try_strftime(local, pattern).is_some()
+    try_strftime(utc, &items)?;
+    try_strftime(local, &items)?;
+    Some(items)
 }
 
-fn try_strftime<Tz: chrono::TimeZone>(at: DateTime<Tz>, pattern: &str) -> Option<String>
+fn try_strftime<Tz: chrono::TimeZone>(at: DateTime<Tz>, items: &[Item<'static>]) -> Option<String>
 where
     Tz::Offset: fmt::Display,
 {
-    let mut out = String::new();
-    write!(out, "{}", at.format_with_items(StrftimeItems::new(pattern))).ok()?;
+    // `Display` would render into a second `String` and copy it here.
+    let mut out = String::with_capacity(32);
+    at.format_with_items(items.iter()).write_to(&mut out).ok()?;
     Some(out)
 }
 
 /// `format()` panics on a bad specifier through its `Display` impl, so the
-/// items are written by hand. `with_format` has already rendered the pattern
-/// with `renders`; the fallback covers a specifier that fails only for a
-/// particular instant.
-fn strftime<Tz: chrono::TimeZone>(at: DateTime<Tz>, pattern: &str) -> String
+/// items are written by hand. `with_format` has already rendered them; the
+/// fallback covers a specifier that fails only for a particular instant.
+fn strftime<Tz: chrono::TimeZone>(at: DateTime<Tz>, items: &[Item<'static>]) -> String
 where
     Tz::Offset: fmt::Display,
 {
-    try_strftime(at.clone(), pattern)
+    try_strftime(at.clone(), items)
         .unwrap_or_else(|| at.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 

@@ -27,6 +27,8 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `colorize` no longer turns on colour output for the `colored` crate across the whole process. Call `colored::control::set_override(true)` if other output relied on it.
 - The default timestamp has millisecond precision and a `Z` suffix, for example `2024-05-01T12:00:00.123Z`.
 - `timestamp()` without a format keeps a `timestamp` the entry already has.
+- A timestamp format is parsed once, by `with_format`, and no longer on every entry.
+- chrono 0.4.40 or later is required.
 - `simple` prints `padding` and `splat` metadata like any other key.
 - `colorize`, `pad_levels` and `cli` cover the levels of both the `cli` and `rust` sets by default, which can change padding widths.
 - The `hidden` colour name is no longer accepted. `grey`, `gray`, `inverse` and space-separated lists are.
