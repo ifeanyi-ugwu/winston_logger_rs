@@ -412,6 +412,16 @@ mod tests {
         });
     }
 
+    /// With a pattern of one second, an empty file is left as well if a second
+    /// passes before the first write.
+    fn files_with_entries(dir: &std::path::Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.metadata().unwrap().len() > 0)
+            .collect()
+    }
+
     #[test]
     fn a_rotation_that_cannot_empty_the_old_file_keeps_it_and_its_entries() {
         let temp_dir = setup_temp_dir();
@@ -487,10 +497,7 @@ mod tests {
             writer.close().await.expect("close");
         });
 
-        let files: Vec<_> = fs::read_dir(temp_dir.path())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .collect();
+        let files = files_with_entries(temp_dir.path());
         assert_eq!(files.len(), 2, "Expected two log files after date rotation");
     }
 
@@ -668,25 +675,12 @@ mod tests {
             writer.close().await.expect("close");
         });
 
-        // Three writes across two rotation boundaries → three log files on
-        // disk (one per second). After `close()`, the most recently active
-        // file is the third one.
-        let on_disk: Vec<_> = fs::read_dir(temp_dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .map(|e| e.path())
-            .collect();
-        assert_eq!(on_disk.len(), 3, "expected three rotated files on disk");
-
-        // The handle should list two of those three — everything except the
-        // last-active.
+        // The last file is still the active one after `close()`.
+        let on_disk = files_with_entries(temp_dir.path());
+        assert_eq!(on_disk.len(), 3, "{on_disk:?}");
         let rotated = rotation.list_rotated_files().expect("list_rotated_files");
-        assert_eq!(
-            rotated.len(),
-            2,
-            "expected 2 rotated (non-active) files, got: {rotated:?}"
-        );
+        let listed = on_disk.iter().filter(|path| rotated.contains(path));
+        assert_eq!(listed.count(), 2, "{rotated:?}");
 
         // None of the listed files should be the active path.
         let active = rotation.files.active();
