@@ -43,7 +43,7 @@ where
     /// entry type with a [`Transport`] implementation.
     ///
     /// The transport's [`MEDIUM`](Transport::MEDIUM) is `Local`, so by default a full
-    /// queue blocks the caller. Each entry is written as one line. The writer is
+    /// queue blocks the caller. Each entry is written followed by a newline. The writer is
     /// flushed only when the logger flushes or closes, so a buffering writer holds
     /// lines until then. The transport cannot be queried.
     pub fn new(writer: W) -> Self {

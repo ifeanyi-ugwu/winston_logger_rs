@@ -150,11 +150,9 @@ pub enum BackpressureEvent {
     /// [`OverflowPolicy`](crate::OverflowPolicy) applies to it and to every later
     /// entry that finds the mailbox full.
     Saturated {
-        /// The transport whose queue this is, for
-        /// [`Logger::transport_stats`](crate::Logger::transport_stats) or
-        /// [`Logger::remove_transport`](crate::Logger::remove_transport).
-        /// Construction returns no handle for the transports it is given, and
-        /// this field is one way to learn theirs.
+        /// The transport with the full queue. A transport given to the logger's
+        /// builder or options gets no handle returned, and this is one way to
+        /// learn it.
         handle: TransportHandle,
     },
     /// An entry found room after `Saturated`. Draining alone does not emit this,
@@ -162,11 +160,7 @@ pub enum BackpressureEvent {
     /// entry. An entry that a `Block` slot waited to enqueue does not emit it
     /// either.
     Recovered {
-        /// The transport whose queue this is, for
-        /// [`Logger::transport_stats`](crate::Logger::transport_stats) or
-        /// [`Logger::remove_transport`](crate::Logger::remove_transport).
-        /// Construction returns no handle for the transports it is given, and
-        /// this field is one way to learn theirs.
+        /// The transport whose queue has room again.
         handle: TransportHandle,
     },
 }

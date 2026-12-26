@@ -151,20 +151,20 @@ macro_rules! log_async {
 
 /// Builds entry metadata from `key = value` pairs.
 ///
-/// Pass the result where a metadata expression is taken: the
-/// `log!(logger, info, message, metadata)` form of [`log!`], the macros from
-/// [`create_level_macros!`](crate::create_level_macros), and, wrapped in `Some`, the methods from
-/// [`create_log_methods!`](crate::create_log_methods). The inline `key = value` form of [`log!`] takes values
-/// that convert into `serde_json::Value`. `meta!` takes any `Serialize` value,
-/// such as a user-defined struct.
+/// Pass the result where a metadata expression is taken: the `metadata` forms of
+/// [`log!`], the macros from
+/// [`create_level_macros!`](crate::create_level_macros), and, wrapped in `Some`,
+/// the methods from [`create_log_methods!`](crate::create_log_methods). The inline
+/// `key = value` form of [`log!`] takes values that convert into
+/// `serde_json::Value`. `meta!` takes any `Serialize` value, such as a
+/// user-defined struct.
 ///
 /// The result is a `Vec<(&'static str, serde_json::Value)>` in the order
 /// written. The calling crate does not need a `serde_json` dependency. A key is
 /// the identifier as written, so `r#type` keeps its `r#` prefix. A repeated key
 /// appears twice, and the later value wins when the pairs are added to an
 /// entry. A value is moved in; pass a reference to keep it. A NaN or infinite
-/// float becomes
-/// `null`. At least one pair is required.
+/// float becomes `null`. At least one pair is required.
 ///
 /// Written inline in a logging macro call, `meta!` runs only if the level is
 /// enabled. Built beforehand, or passed to a generated method, it always runs.
@@ -199,10 +199,10 @@ macro_rules! meta {
 ///
 /// A disabled level builds no entry, but the caller has already evaluated the
 /// arguments. [`log!`] and the macros from
-/// [`create_level_macros!`](crate::create_level_macros) skip that work. The
-/// macro does not check the names against the logger's level table, and entries
-/// at a level the table lacks are dropped. A level that shares its name with a
-/// `Logger` method, such as `log`, `flush` or `close`, is shadowed by that
+/// [`create_level_macros!`](crate::create_level_macros) skip that work. The names
+/// are not checked at compile time. Entries at a level the logger's table lacks
+/// are dropped, and the name is reported on stderr. A level that shares its name
+/// with a `Logger` method, such as `log`, `flush` or `close`, is shadowed by that
 /// method under dot-call syntax.
 ///
 /// ```
@@ -244,12 +244,11 @@ macro_rules! create_log_methods {
     };
 }
 
-/// Async twin of [`create_log_methods!`](crate::create_log_methods): generates
-/// an `AsyncLoggerMethods` trait (and its impl on [`Logger`](crate::Logger))
-/// with an
+/// Async twin of [`create_log_methods!`]: generates an `AsyncLoggerMethods`
+/// trait (and its impl on [`Logger`](crate::Logger)) with an
 /// `async fn ${level}_async` per level, dispatching through `log_async`. The
 /// `_async` suffix keeps them from colliding with the sync
-/// [`create_log_methods!`](crate::create_log_methods) methods; call them with `.await`. Opt-in behind the
+/// [`create_log_methods!`] methods; call them with `.await`. Opt-in behind the
 /// `async-log` feature.
 ///
 /// The trait is defined where the macro is invoked. Import it from there to
@@ -322,9 +321,9 @@ macro_rules! create_async_log_methods {
 ///
 /// The message and metadata are evaluated only if the level is enabled. The logger
 /// expression is evaluated twice when the entry is logged, so pass a variable. The
-/// names are not checked against the logger's level table, and entries at a level
-/// the table lacks are dropped. A generated macro that is never invoked raises
-/// `unused_macros` in the calling crate.
+/// names are not checked at compile time. Entries at a level the logger's table
+/// lacks are dropped, and the name is reported on stderr. A generated macro that is
+/// never invoked raises `unused_macros` in the calling crate.
 ///
 /// # Panics
 /// The global logger forms panic if the global logger is not initialized.
@@ -394,8 +393,7 @@ macro_rules! create_level_macros {
     };
 }
 
-/// Async twin of [`create_level_macros!`](crate::create_level_macros): for each
-/// `$level`, generates a
+/// Async twin of [`create_level_macros!`]: for each `$level`, generates a
 /// `${level}_async!` macro (e.g. `info` → `info_async!`) that dispatches through
 /// [`log_async!`]. Each generated macro expands to an `async {}` block —
 /// call it with `.await`. Opt-in behind the `async-log` feature.

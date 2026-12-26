@@ -235,8 +235,8 @@ impl<S> Formatted<S> {
     /// [`Logger`](crate::Logger), which applies formats itself.
     ///
     /// `format` runs both its transforms and its finalizer on every offer, on the
-    /// offering thread. With `None`, a text sink such as [`WriteSink`] writes the
-    /// level, the message and the metadata as JSON. Several sinks can share one
+    /// offering thread. With `None`, a text sink such as [`WriteSink`] writes
+    /// `info message {"key":1}`, the metadata alone being JSON. Several sinks can share one
     /// pipeline through the `Arc`, but each `Formatted` renders separately. To render
     /// once for several destinations, wrap a [`Fanout`] in one `Formatted`.
     pub fn new(format: Option<Arc<FormatPipeline>>, inner: S) -> Self {
