@@ -128,7 +128,11 @@ impl IntoIterator for Meta {
 
 impl<K: Into<MetaKey>> FromIterator<(K, Value)> for Meta {
     fn from_iter<I: IntoIterator<Item = (K, Value)>>(iter: I) -> Self {
-        Self(iter.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        let mut meta = Meta::new();
+        for (key, value) in iter {
+            meta.insert(key, value);
+        }
+        meta
     }
 }
 
@@ -144,6 +148,21 @@ impl std::ops::Index<&str> for Meta {
     fn index(&self, key: &str) -> &Value {
         self.get(key)
             .unwrap_or_else(|| panic!("no metadata entry for key `{key}`"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn collecting_duplicate_keys_keeps_the_last_value_once() {
+        let meta: Meta = [("a", json!(1)), ("b", json!(2)), ("a", json!(3))]
+            .into_iter()
+            .collect();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta["a"], json!(3));
     }
 }
 
