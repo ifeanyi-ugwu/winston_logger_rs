@@ -1,8 +1,9 @@
 //! Proxying: moving log entries from one transport to another.
 //!
-//! Built on the [`Transport`](crate::Transport) trait's three handle kinds —
-//! `query_handle` (non-destructive read), `ingest_handle` (write), and the
-//! transport-specific *destructive* reads
+//! Built on the handles a transport hands out: `query_handle` from
+//! [`Queryable`](crate::Queryable) (non-destructive read), `ingest_handle` from
+//! [`Ingestible`](crate::Ingestible) (write), and the transport-specific
+//! *destructive* reads
 //! ([`FileRotateHandle::rotate_and_drain`](../../winston_file/struct.FileRotateHandle.html#method.rotate_and_drain),
 //! [`MongoDBQueryHandle::query_consuming`](../../winston_mongodb/struct.MongoDBQueryHandle.html#method.query_consuming)).
 //!
@@ -19,8 +20,8 @@
 //!   dedups on a stable key). The target absorbs the re-ship, so it converges
 //!   with no net duplicates.
 //!
-//! There is no fourth option without distributed-transaction machinery the
-//! stream layer can't provide. So: the building blocks are at-least-once
+//! There is no fourth option without distributed-transaction machinery these
+//! helpers can't provide. So: the building blocks are at-least-once
 //! (they never lose data); "exactly-once" means layering idempotency on top.
 //!
 //! # The pieces

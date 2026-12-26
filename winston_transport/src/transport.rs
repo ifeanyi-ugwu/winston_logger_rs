@@ -163,6 +163,22 @@ impl TransportEntry for LogInfo {
 /// `flush` on request, and `close` at teardown. A slow `log` backs up the
 /// transport's mailbox, which applies its overflow policy.
 ///
+/// # Errors
+///
+/// An `Err` from `log`, `log_batch` or `flush` means that nothing from that call
+/// was delivered and that the transport kept no part of it. Repeating the call
+/// with the same input is then safe: it neither loses nor duplicates an entry, as
+/// far as the backend can tell. [`Retry`](crate::Retry) relies on this.
+///
+/// - Do not collect entries for a later send across `log` calls. Their `log` has
+///   already returned `Ok`, so when that send fails no caller can repeat them.
+///   Batching belongs to the queue, through [`BATCHED`](Transport::BATCHED) and
+///   [`log_batch`](Transport::log_batch). A `BufWriter` or a driver's socket
+///   buffer is fine, and `flush` empties it.
+/// - Return [`TransportError::permanent`] for a failure that repeating the call
+///   cannot clear, such as a rejected payload or bad credentials.
+/// - Optional setup, such as creating an index, must not fail a write.
+///
 /// There is no sync/async split: a synchronous sink writes
 /// `async fn log(...) { sync_work(); Ok(()) }` and its future resolves
 /// immediately; a sink doing real I/O `await`s it inside `log`.
@@ -178,55 +194,64 @@ pub trait Transport<E = FormattedEntry>: Send + 'static {
 
     /// Write one formatted entry to the backing store.
     ///
-    /// Leaving the returned future unresolved applies backpressure — the stream
-    /// won't pull the next entry until it resolves. Returning `Err` surfaces to
-    /// the stream as a write error.
+    /// The worker takes no further entry from the queue until the returned future
+    /// resolves, so a slow write applies backpressure. The Logger counts an `Err`,
+    /// passes it to the error hook and goes on to the next entry. See the
+    /// [error contract](Transport#errors).
     fn log(&mut self, entry: E) -> impl Future<Output = TransportResult<()>> + Send;
 
     /// Whether the worker hands this transport queued entries in batches
     /// through [`log_batch`](Transport::log_batch). Set it to `true` only with a
     /// `log_batch` that has a bulk path. A transport that leaves it `false` gets
-    /// one `log` call per entry, so each failure is reported on its own.
+    /// one `log` call per entry, so each failure is reported on its own, and an
+    /// overridden `log_batch` is never called.
     const BATCHED: bool = false;
 
     /// Write several entries that were already waiting when the worker woke.
     /// A transport with a bulk path (a database `insert_many`, one HTTP
-    /// request) overrides this and sets [`BATCHED`](Transport::BATCHED). The
-    /// default calls [`log`](Transport::log) for each entry, keeps going after a
-    /// failure and returns the first error. An error from a batch is reported
-    /// once, whatever the number of entries it covered.
+    /// request) overrides this and must also set
+    /// [`BATCHED`](Transport::BATCHED) to `true`: nothing checks that the two
+    /// agree, and without it the Logger never calls the override. An error from a
+    /// batch is reported once, whatever the number of entries it covered.
+    ///
+    /// An override is all or nothing under the [error contract](Transport#errors):
+    /// `Err` means that no entry of the batch was delivered. A backend that can
+    /// store part of a batch needs a stable key per entry, so that repeating the
+    /// batch skips the entries it already holds.
+    ///
+    /// The default calls [`log`](Transport::log) for each entry and returns the
+    /// first error without writing the entries after it. The entries before it
+    /// stay delivered, so repeating the batch writes them again.
     fn log_batch(&mut self, entries: Vec<E>) -> impl Future<Output = TransportResult<()>> + Send
     where
         E: Send,
     {
         async move {
-            let mut first_error = None;
             for entry in entries {
-                if let Err(err) = self.log(entry).await {
-                    first_error.get_or_insert(err);
-                }
+                self.log(entry).await?;
             }
-            first_error.map_or(Ok(()), Err)
+            Ok(())
         }
     }
 
-    /// Make every entry accepted so far durable. Called when the Logger flushes,
-    /// after all earlier `log` calls have returned. A buffering sink drains its
-    /// buffer here without closing. Default does nothing.
+    /// Empty the write buffers under the transport, such as a `BufWriter` or a
+    /// driver's socket buffer. Called when the Logger flushes, after all earlier
+    /// `log` calls have returned. Default does nothing.
     fn flush(&mut self) -> impl Future<Output = TransportResult<()>> + Send {
         async { Ok(()) }
     }
 
     /// Flush and finalize when the Logger tears the transport down.
     ///
-    /// Takes `self` by value so a buffering sink can drain its accumulated
-    /// state. Called on graceful shutdown only — teardown that must always run
-    /// belongs in a `Drop` impl. Default flushes nothing.
-    fn close(self) -> impl Future<Output = TransportResult<()>> + Send
+    /// Takes `self` by value so the transport can consume its state to write a
+    /// trailer or shut a connection down. Called on graceful shutdown only —
+    /// teardown that must always run belongs in a `Drop` impl. The default calls
+    /// [`flush`](Transport::flush); an override flushes for itself.
+    fn close(mut self) -> impl Future<Output = TransportResult<()>> + Send
     where
         Self: Sized,
     {
-        async { Ok(()) }
+        async move { self.flush().await }
     }
 }
 
@@ -250,17 +275,17 @@ pub trait Ingestible {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
 
-/// A handle the Logger keeps after the transport itself is consumed by the
-/// `WritableStream`. Each call to [`DynQueryHandle::query`] opens a fresh
+/// A handle the Logger keeps after the transport itself has moved into its
+/// worker. Each call to [`DynQueryHandle::query`] opens a fresh
 /// streaming source over the underlying store, or fails if the store cannot be
 /// opened. A source that connects lazily reports that from its first `next`.
 pub trait DynQueryHandle: Send + Sync + 'static {
     fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>>;
 
     /// Synchronous collect for in-memory transports. Returns all matching
-    /// entries directly, bypassing `ReadableStream` task/channel overhead.
-    /// Network and file transports leave this as `None`; the caller falls
-    /// back to the stream path via [`DynQueryHandle::query`].
+    /// entries directly, without a source to pull from. Network and file
+    /// transports leave this as `None`; the caller falls back to
+    /// [`DynQueryHandle::query`].
     fn query_sync(&self, _options: &LogQuery) -> Option<Vec<LogInfo>> {
         None
     }
@@ -271,7 +296,7 @@ pub trait DynQueryHandle: Send + Sync + 'static {
 /// to the underlying store independently of the live `log` path.
 ///
 /// Implementations should be safe to call concurrently with the transport's
-/// live `write` — typically by opening their own per-call resources rather
+/// live `log` — typically by opening their own per-call resources rather
 /// than sharing mutable state with the live writer.
 pub trait DynIngestHandle: Send + Sync + 'static {
     fn ingest<'s>(
@@ -341,6 +366,45 @@ mod tests {
         let entry = FormattedEntry::new(LogInfo::new("info", "x"), None);
         futures::executor::block_on(transport.log(entry)).unwrap();
         assert_eq!(transport.0.get(), 1);
+    }
+
+    /// Fails to write `b` and fails every flush.
+    #[derive(Default)]
+    struct Defaults {
+        written: Vec<String>,
+    }
+
+    impl Transport for Defaults {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+            if entry.info.message == "b" {
+                return Err("rejected".into());
+            }
+            self.written.push(entry.info.message);
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> TransportResult<()> {
+            Err("flush failed".into())
+        }
+    }
+
+    #[test]
+    fn the_default_batch_stops_at_the_first_failure() {
+        let mut transport = Defaults::default();
+        let batch = ["a", "b", "c"]
+            .map(|m| FormattedEntry::new(LogInfo::new("info", m), None))
+            .into();
+        let err = futures::executor::block_on(transport.log_batch(batch)).unwrap_err();
+        assert_eq!(err.to_string(), "rejected");
+        assert_eq!(transport.written, ["a"]);
+    }
+
+    #[test]
+    fn the_default_close_flushes_and_reports_its_error() {
+        let err = futures::executor::block_on(Defaults::default().close()).unwrap_err();
+        assert_eq!(err.to_string(), "flush failed");
     }
 
     #[test]

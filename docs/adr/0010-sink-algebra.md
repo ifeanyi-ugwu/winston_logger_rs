@@ -99,7 +99,16 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 ```
 
 - `TransportError` is winston's own type. An `Err` from `log` is reported and the
-  transport continues.
+  transport continues. `source()` and `downcast_ref` give the wrapped error, and
+  `TransportError::permanent` marks a failure that repeating the call cannot clear.
+- `Err` from `log`, `log_batch` or `flush` means that nothing from that call was delivered
+  and that the transport holds no partial state from it. Repeating the call with the same
+  input neither loses nor duplicates an entry, as far as the backend allows. A transport
+  does not collect entries across `log` calls; batching belongs to the queue. `flush`
+  empties write buffers only.
+- A network transport sets `BATCHED`, makes `log_batch` all or nothing from the caller's
+  view, classifies its failures as permanent or transient, and never fails a write because
+  of optional setup such as an index.
 - There is no `start`. A transport that needs a connection opens it lazily on the first
   `log` and retries on the next, so a failed startup recovers.
 - `Queryable` and `Ingestible` are optional capabilities. `Transport` carries neither.
@@ -110,7 +119,9 @@ trait Ingestible   { fn ingest_handle(&self) -> Box<dyn DynIngestHandle>; }
 - `log_batch` receives the entries that were already queued when the worker woke, up to
   64. It applies only to a transport that sets `BATCHED = true`, which a store with a bulk
   path does. Every other transport gets one `log` call per entry, so each failure is
-  reported on its own and the worker does no extra queue read.
+  reported on its own and the worker does no extra queue read. The default `log_batch`
+  stops at the first error and leaves the entries before it delivered.
+- The default `close` calls `flush`.
 - `winston_transport` has no streams dependency.
 
 ### L3 Queue
