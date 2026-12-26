@@ -217,8 +217,8 @@ impl FileRotateHandle {
     ///
     /// Returns a [`FileDrain`] holding the renamed path and the source.
     /// Drain the source (see `winston_transport::proxy::pipe_to_ingest`, or
-    /// `winston_streams::readable` for a `ReadableStream`), then call [`FileDrain::cleanup`] to delete the
-    /// renamed file. (Skip the cleanup to keep the rotated file on disk.)
+    /// `winston_streams::readable` for a `ReadableStream`), then delete the
+    /// renamed file, or keep it. [`FileDrain::into_parts`] gives its path.
     ///
     /// The source fails at a line that is not a log entry. Entries before that
     /// line have been yielded; keep the file, which holds the rest.
