@@ -1,6 +1,4 @@
 use crate::LogInfo;
-use serde_json::json;
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Format;
@@ -46,33 +44,23 @@ impl Format<LogInfo> for MetadataFormat {
     type Out = LogInfo;
 
     fn transform(&self, mut info: LogInfo) -> Option<LogInfo> {
-        let mut metadata = HashMap::new();
-
-        if !self.fill_with.is_empty() {
-            for key in &self.fill_with {
-                if self.fill_except.contains(key) {
-                    continue;
-                }
-                if let Some(value) = info.meta.remove(key) {
-                    metadata.insert(key.clone(), value);
-                }
-            }
-        } else {
-            // Collect keys to move to avoid cloning the whole map
-            let keys_to_move: Vec<String> = info
-                .meta
-                .keys()
-                .filter(|key| !self.fill_except.contains(*key))
-                .map(|key| key.to_string())
-                .collect();
-            for key in keys_to_move {
-                if let Some(value) = info.meta.remove(&key) {
-                    metadata.insert(key, value);
-                }
+        // Walking the entries in order, not the filter sets, makes the result
+        // deterministic. `serde_json::Map` then keeps the keys sorted unless
+        // another crate turns on `preserve_order`.
+        let mut metadata = serde_json::Map::new();
+        let mut kept = crate::Meta::new();
+        for (key, value) in std::mem::take(&mut info.meta) {
+            let moves = !self.fill_except.contains(key.as_ref())
+                && (self.fill_with.is_empty() || self.fill_with.contains(key.as_ref()));
+            if moves {
+                metadata.insert(key.into_owned(), value);
+            } else {
+                kept.insert(key, value);
             }
         }
-
-        info.meta.insert(self.key.clone(), json!(metadata));
+        info.meta = kept;
+        info.meta
+            .insert(self.key.clone(), serde_json::Value::Object(metadata));
         Some(info)
     }
 }

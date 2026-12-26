@@ -1,7 +1,5 @@
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde_json::json;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
 
 use crate::{Finalizer, LogInfo};
 
@@ -27,8 +25,6 @@ fn epoch_to_rfc3339(value: i64) -> Option<String> {
 
 impl Finalizer for LogstashFormat {
     fn finalize(&self, info: &LogInfo) -> Option<String> {
-        let mut logstash_object = json!({"@message": info.message});
-
         // `@timestamp` comes from the `timestamp` entry: a string as is, an
         // epoch number in seconds or milliseconds converted. Anything else
         // falls back to the current time.
@@ -42,28 +38,25 @@ impl Finalizer for LogstashFormat {
             _ => rfc3339(Utc::now()),
         };
 
-        logstash_object["@timestamp"] = json!(ts);
+        // Inserting in sorted order gives the same output whether or not another
+        // crate in the build turns on serde_json's `preserve_order`.
+        let level = Value::String(info.level.clone());
+        let mut entries: Vec<(&str, &Value)> = info
+            .extra_meta()
+            .filter(|(key, _)| *key != "timestamp")
+            .collect();
+        entries.push(("level", &level));
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let fields: Map<String, Value> = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect();
 
-        let mut fields = HashMap::new();
-        fields.insert("level".to_string(), json!(info.level.clone()));
-
-        for (key, value) in info.extra_meta() {
-            if key == "timestamp" {
-                continue;
-            }
-            fields.insert(key.to_string(), value.clone());
-        }
-
-        logstash_object["@fields"] = json!(fields);
-
-        // Handle serialization errors gracefully
-        match serde_json::to_string(&logstash_object) {
-            Ok(serialized) => Some(serialized),
-            Err(e) => {
-                eprintln!("LogstashFormat: failed to serialize logstash object: {}", e);
-                None
-            }
-        }
+        let mut object = Map::new();
+        object.insert("@fields".to_string(), Value::Object(fields));
+        object.insert("@message".to_string(), json!(info.message));
+        object.insert("@timestamp".to_string(), json!(ts));
+        serde_json::to_string(&Value::Object(object)).ok()
     }
 }
 
@@ -89,7 +82,6 @@ mod tests {
         assert_eq!(parsed["@fields"]["level"], "info");
     }
     use super::*;
-    use serde_json::Value;
 
     fn stamp_of(timestamp: Value) -> String {
         let mut info = LogInfo::new("info", "m");
@@ -120,10 +112,16 @@ mod tests {
     }
 
     #[test]
-    fn the_real_level_wins_over_a_metadata_entry() {
-        let info = LogInfo::new("info", "m").with_meta("level", "x");
-        let out: Value = serde_json::from_str(&LogstashFormat.finalize(&info).unwrap()).unwrap();
-        assert_eq!(out["@fields"]["level"], "info");
+    fn fields_are_sorted_and_the_real_level_wins() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("zeta", 1)
+            .with_meta("level", "x")
+            .with_meta("alpha", 2);
+        let out = LogstashFormat.finalize(&info).unwrap();
+        assert!(
+            out.contains(r#""@fields":{"alpha":2,"level":"info","zeta":1}"#),
+            "{out}"
+        );
     }
 
     #[test]
