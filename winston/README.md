@@ -93,7 +93,9 @@ emits `log` or `tracing` events. An entry it logs on its worker's thread is drop
 counted if the target queue is full, because the worker could be waiting for itself.
 `winston::is_delivering` tells a bridge that the current thread is a worker, or is inside
 a direct sink's writer, so that it can leave such entries out. On that thread `flush`
-returns an error, and `close` returns at once while the workers finish on their own.
+and `query_blocking` return an error, and `close` returns at once while the workers
+finish on their own. The next `flush` or `close` that can wait, or the guard from
+`init_guarded`, waits for them.
 
 Work that a transport moves to another thread, such as `spawn_blocking`, is not covered.
 It blocks on a full queue, and a transport that waits for work logging into its own full
@@ -101,7 +103,10 @@ queue hangs.
 
 A transport that forwards entries to another logger should await `log_async` (feature
 `async-log`) and `flush_async`. Forwarding with `log` drops whatever the other queue has
-no room for: 972 of 1000 entries in one run with a queue of 8.
+no room for: 972 of 1000 entries in one run with a queue of 8. Its `flush` must await
+`flush_async` on that logger and its `close` must await `close_async`, or closing the
+outer logger returns before the inner one has written its entries. It must never await
+either on the logger that feeds it.
 
 **Failed writes.** An error from a transport is counted and reported, and the
 transport keeps receiving entries. By default the report is a rate-limited line on

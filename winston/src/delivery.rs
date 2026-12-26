@@ -15,6 +15,8 @@ thread_local! {
     static IN_WORKER: Cell<bool> = const { Cell::new(false) };
     /// The thread is inside a direct sink's writer and holds its lock.
     static IN_WRITER: Cell<bool> = const { Cell::new(false) };
+    /// The thread is polling the `close` of a logger's direct sink.
+    static IN_CLOSE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the current thread is delivering an entry: running a transport on
@@ -58,6 +60,21 @@ pub fn is_delivering() -> bool {
 /// Whether the current thread is inside a direct sink's writer.
 pub(crate) fn in_writer() -> bool {
     IN_WRITER.get()
+}
+
+/// Whether the current thread is polling the `close` of a direct sink, which is
+/// part of a close that others wait for.
+pub(crate) fn in_close() -> bool {
+    IN_CLOSE.get()
+}
+
+/// Polls the `close` of a direct sink with [`in_close`] set.
+pub(crate) async fn mark_close(mut close: BoxFuture<'_, ()>) {
+    futures::future::poll_fn(|cx| {
+        let _mark = Mark::set(&IN_CLOSE);
+        close.as_mut().poll(cx)
+    })
+    .await
 }
 
 /// Sets a flag until dropped, then restores what it was, on a panic too.

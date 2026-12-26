@@ -50,7 +50,8 @@ pub fn init_guarded(logger: Logger) -> Guard {
     Guard(())
 }
 
-/// Flushes and closes the global logger on drop. Returned by [`init_guarded`].
+/// Flushes and closes the global logger on drop, and waits for a close that a
+/// transport started. Returned by [`init_guarded`].
 #[must_use = "dropping the guard closes the global logger; bind it to a variable that lives until exit"]
 pub struct Guard(());
 

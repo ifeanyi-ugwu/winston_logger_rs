@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::channel::oneshot;
-use futures::future::BoxFuture;
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt};
 use logform::FormattedEntry;
 use winston_transport::{Transport, TransportEntry};
 
@@ -152,12 +152,14 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
     let _ = done.send(());
 }
 
+/// Resolves when a worker has exited, with an error if it did not finish.
+pub(crate) type WorkerDone = Shared<oneshot::Receiver<()>>;
+
 struct QueuedInner {
     handle: Option<TransportHandle>,
     overflow: OverflowPolicy,
     mailbox_tx: MailboxSender<SlotMessage>,
-    /// Resolves when the worker has exited. Taken by the first `close`.
-    worker_done: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
+    worker_done: WorkerDone,
     stats: Arc<TransportStatsInner>,
     /// Edge-trigger state for `BackpressureEvent`. Not synchronised across
     /// concurrent producers: the swap on every push gives at least one
@@ -217,12 +219,18 @@ impl Queued {
                 handle,
                 overflow,
                 mailbox_tx,
-                worker_done: parking_lot::Mutex::new(Some(done_rx)),
+                worker_done: done_rx.shared(),
                 stats,
                 was_saturated: AtomicBool::new(false),
                 event_senders,
             }),
         }
+    }
+
+    /// Resolves when the worker has closed the transport and exited. Holding it
+    /// does not keep the queue open.
+    pub(crate) fn worker_done(&self) -> WorkerDone {
+        self.inner.worker_done.clone()
     }
 
     /// Snapshot of this queue's counters.
@@ -310,10 +318,7 @@ impl Sink<FormattedEntry> for Queued {
         Box::pin(async move {
             self.flush().await;
             let _ = self.inner.mailbox_tx.push_last(SlotMessage::Close);
-            let done = self.inner.worker_done.lock().take();
-            if let Some(done) = done {
-                let _ = done.await;
-            }
+            let _ = self.worker_done().await;
         })
     }
 }
