@@ -13,7 +13,7 @@ const CANDIDATES_PER_SIDE: usize = 16;
 /// Nesting depth at which a `{` or `[` value is read as plain text instead.
 const MAX_DEPTH: usize = 16;
 /// Work one candidate may spend, per byte of the text after its `{`.
-const WORK_PER_BYTE: usize = 16;
+const WORK_PER_BYTE: usize = 24;
 const NONE: usize = usize::MAX;
 
 /// Runs `f` on a thread and fails the calling test, by name, if it has not
@@ -314,10 +314,18 @@ impl<'a> Parser<'a> {
     /// `{...}` inside the text is skipped whole, so `/users/{id}` and
     /// `${HOME}` stay in the value. Without a closed outer block there is no
     /// way to tell which braces are the text's own, so none are skipped.
+    ///
+    /// A matched `[...]` is skipped in an array item only, so `a[1]` is one
+    /// item. Under a key it is not, so that `x[, y: z]` keeps the key `y`.
     fn bare_end(&mut self, i: usize, close: u8) -> usize {
         let mut j = i;
         while j < self.s.len() && self.s[j] != b',' && self.s[j] != close {
-            if self.s[j] == b'{' && self.matches[0] != NONE && self.matches[j] != NONE {
+            let skips = match self.s[j] {
+                b'{' => self.matches[0] != NONE,
+                b'[' => close == b']',
+                _ => false,
+            };
+            if skips && self.matches[j] != NONE {
                 j = self.matches[j];
             }
             j += 1;
@@ -637,6 +645,23 @@ mod tests {
     }
 
     #[test]
+    fn items_after_an_array_past_the_depth_cap_are_kept() {
+        let line = format!(
+            "m {{x: {}a, b{}, 3], y: 4}}",
+            "[".repeat(20),
+            "]".repeat(19)
+        );
+        let (_, pairs) = read(&line);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[1], ("y".to_string(), json!(4)));
+        let items = pairs[0].1.as_array().expect("x is an array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1], json!(3));
+        let innermost = (1..MAX_DEPTH).fold(&items[0], |v, _| &v[0]);
+        assert_eq!(innermost, &json!("[[[[a, b]]]]"));
+    }
+
+    #[test]
     fn an_attempt_stops_when_its_work_limit_is_spent() {
         let block = "{a: 1, b: [1, 2], c: {d: 'x'}}";
         let (meta, work) = attempt_with_limit(block, usize::MAX);
@@ -647,8 +672,10 @@ mod tests {
 
     #[test]
     fn the_work_limit_clears_the_heaviest_shapes_found() {
-        // Nesting that rereads values as bare text did the most work per byte
-        // of any shape tried, about 9 per byte; the limit sits above that.
+        // Rereading values as bare text at every level down to the depth cap
+        // costs about 17 per byte; the limit sits above that. Dozens of open
+        // brackets that each hold a pair (`a: [1, a: [1, ...`) are not bounded
+        // by the cap and can still exceed it.
         for (prefix, middle, suffix) in [
             ("{a: [", "1", "] j}"),
             ("{a: {b: ", "x", "} y, z: 1}"),
@@ -660,6 +687,18 @@ mod tests {
             assert_eq!(limited.0.is_some(), unlimited.0.is_some(), "{prefix}");
             assert!(unlimited.1 < work_limit(block.len()), "{prefix}");
         }
+
+        // Arrays nested past the depth cap reread the rest of the block at
+        // each level above it.
+        let block = format!(
+            "{{x: [{}1, 2{}], y: 2}}",
+            "[".repeat(400),
+            "] j".repeat(400)
+        );
+        let unlimited = attempt_with_limit(&block, usize::MAX);
+        let limited = attempt(&block);
+        assert_eq!(limited.0.is_some(), unlimited.0.is_some());
+        assert!(unlimited.1 < work_limit(block.len()), "{}", unlimited.1);
     }
 
     #[test]

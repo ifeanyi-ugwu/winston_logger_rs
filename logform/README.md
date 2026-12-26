@@ -99,6 +99,8 @@ line:
 - Braces inside a bare value are part of it when they balance
   (`path: /users/{id}`, `dir: ${HOME}`). A lone `}` ends the block early:
   `m {a: x}, b: 2}` has no block.
+- Balanced brackets inside a bare array item are part of it (`[a[1], 2]` has
+  two items). A bare value directly under a key ends at the first comma.
 - Past 32 braces on a line, only the first 16, the last 16 and the brace
   closed by the last `}` are tried.
 - A line that is a whole JSON value but not an object, such as `[1]` or

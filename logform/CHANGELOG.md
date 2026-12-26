@@ -40,6 +40,7 @@ Releases before this file are recorded in the git tags and history.
 - Metadata named `level` or `message` no longer replaces the entry's own level or message in output.
 - `LogInfo::from_value` and parsing from a string keep the custom fields of `json` output.
 - Parsing the `[level] message {..}` form no longer cuts the message at the first brace or splits values on commas inside quotes.
+- Parsing the `[level] message {..}` form keeps brackets inside an array item (`[a[1], 2]`) and the items after an array nested past 16 levels, instead of losing items or the whole metadata block.
 - `logstash` reads a numeric timestamp in milliseconds as milliseconds.
 - `simple` writes metadata in a fixed order.
 - `pad_levels` pads a level that `colorize` has already coloured.
