@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{create_dir_all, remove_file, rename, File, OpenOptions};
-use std::io::{self, BufReader, ErrorKind, Read};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -100,7 +101,7 @@ impl LogFiles {
     pub fn prune(self: &Arc<Self>, max_files: u32) {
         let rotated = match self.rotated() {
             Ok(rotated) => rotated,
-            Err(e) => return eprintln!("Failed to list old log files: {e}"),
+            Err(e) => return report(format_args!("Failed to list old log files: {e}")),
         };
         let kept = (max_files as usize).saturating_sub(1);
         for path in rotated.iter().rev().skip(kept) {
@@ -108,7 +109,10 @@ impl LogFiles {
                 continue;
             };
             if let Err(e) = remove_file(path) {
-                eprintln!("Failed to remove old log file {}: {e}", path.display());
+                report(format_args!(
+                    "Failed to remove old log file {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -118,14 +122,17 @@ impl LogFiles {
     pub fn compress_rotated(self: &Arc<Self>) {
         let rotated = match self.rotated() {
             Ok(rotated) => rotated,
-            Err(e) => return eprintln!("Failed to list rotated log files: {e}"),
+            Err(e) => return report(format_args!("Failed to list rotated log files: {e}")),
         };
         for path in rotated.iter().filter(|path| **path == key(path)) {
             let Some(_claim) = self.claim(path) else {
                 continue;
             };
             if let Err(e) = compress(path) {
-                eprintln!("Failed to compress log file {}: {e}", path.display());
+                report(format_args!(
+                    "Failed to compress log file {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -166,6 +173,12 @@ impl LogFiles {
             })
         )
     }
+}
+
+/// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
+/// is a pipe nobody reads any more, which must not take logging down with it.
+pub(crate) fn report(message: fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 /// Not part of the name grammar, so a partial archive is never listed.

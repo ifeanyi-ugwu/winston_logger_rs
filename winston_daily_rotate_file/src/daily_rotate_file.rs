@@ -11,7 +11,7 @@ use winston_file::LineWriter;
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
-use crate::log_files::{Claim, LogFiles};
+use crate::log_files::{report, Claim, LogFiles};
 
 pub struct DailyRotateFileOptions {
     pub filename: PathBuf,
@@ -59,7 +59,9 @@ impl DailyRotateFile {
         let now = Utc::now();
         let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
         if let Err(e) = files.recover() {
-            eprintln!("Failed to clean up after an interrupted compression: {e}");
+            report(format_args!(
+                "Failed to clean up after an interrupted compression: {e}"
+            ));
         }
         if let Some(max_files) = options.max_files {
             files.prune(max_files);
@@ -149,11 +151,11 @@ impl ActiveFile {
         let new_file = match created {
             Ok(created) => created,
             Err(e) => {
-                eprintln!(
+                self.retry_at = Some(Instant::now() + ROTATION_RETRY);
+                report(format_args!(
                     "Failed to rotate log file, still writing to {}: {e}",
                     self.files.active().display()
-                );
-                self.retry_at = Some(Instant::now() + ROTATION_RETRY);
+                ));
                 return false;
             }
         };
