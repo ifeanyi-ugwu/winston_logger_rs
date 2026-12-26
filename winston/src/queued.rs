@@ -19,7 +19,7 @@ use crate::{
         emit_event, BackpressureEvent, EventSenders, SpawnFn, TransportOp, TransportStats,
         TransportStatsInner,
     },
-    sink::{Offer, Pending, Sink},
+    sink::{Offer, Pending, Settled, Sink},
 };
 
 /// Starts a transport's worker. Captures the typed transport and erases its
@@ -371,7 +371,7 @@ struct PendingPush {
 }
 
 impl Pending for PendingPush {
-    fn block(self: Box<Self>) {
+    fn block(self: Box<Self>) -> Settled {
         let PendingPush { queued, msg } = *self;
         // The thread that delivers entries can be the one that makes room in
         // this queue, directly or through other transports and writers.
@@ -379,23 +379,25 @@ impl Pending for PendingPush {
             match queued.mailbox_tx.try_push(msg) {
                 Err(TryPushError::Full(_)) => {
                     queued.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return Settled::Dropped;
                 }
                 pushed => pushed.is_ok(),
             }
         } else {
             queued.mailbox_tx.push_blocking(msg).is_ok()
         };
-        if pushed {
-            queued
-                .stats
-                .dispatched_total
-                .fetch_add(1, Ordering::Relaxed);
+        if !pushed {
+            return Settled::Closed;
         }
+        queued
+            .stats
+            .dispatched_total
+            .fetch_add(1, Ordering::Relaxed);
+        Settled::Accepted
     }
 
     #[cfg(feature = "async-log")]
-    fn wait(self: Box<Self>) -> BoxFuture<'static, ()> {
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
         Box::pin(async move {
             let PendingPush { queued, msg } = *self;
             // Count a cancellation (future dropped mid-await) unless the send
@@ -403,12 +405,14 @@ impl Pending for PendingPush {
             let mut guard = CancelGuard::armed(&queued.stats);
             let sent = queued.mailbox_tx.send(msg).await;
             guard.disarm();
-            if sent.is_ok() {
-                queued
-                    .stats
-                    .dispatched_total
-                    .fetch_add(1, Ordering::Relaxed);
+            if sent.is_err() {
+                return Settled::Closed;
             }
+            queued
+                .stats
+                .dispatched_total
+                .fetch_add(1, Ordering::Relaxed);
+            Settled::Accepted
         })
     }
 }
@@ -417,17 +421,17 @@ impl Pending for PendingPush {
 /// returns. If the enclosing future is cancelled while the send is awaiting
 /// room, it fires on drop and records the lost entry in `cancelled_total`.
 #[cfg(feature = "async-log")]
-struct CancelGuard<'a> {
+pub(crate) struct CancelGuard<'a> {
     stats: &'a TransportStatsInner,
     armed: bool,
 }
 
 #[cfg(feature = "async-log")]
 impl<'a> CancelGuard<'a> {
-    fn armed(stats: &'a TransportStatsInner) -> Self {
+    pub(crate) fn armed(stats: &'a TransportStatsInner) -> Self {
         Self { stats, armed: true }
     }
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }

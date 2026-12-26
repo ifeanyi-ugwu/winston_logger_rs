@@ -82,17 +82,31 @@ impl Offer {
     }
 }
 
+/// The outcome of a pending offer once waited on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The sink took the entry.
+    Accepted,
+    /// The sink discarded the entry.
+    Dropped,
+    /// The sink closed before it took the entry.
+    Closed,
+}
+
 /// A full sink's claim on the next free slot, holding the entry until then.
+///
+/// An implementation that discards the entry on a thread that
+/// [is delivering](crate::is_delivering) returns [`Settled::Dropped`].
 pub trait Pending: Send {
     /// Park the calling thread until the sink takes the entry or closes. While
     /// [`is_delivering`](crate::is_delivering) is `true` the thread can be the
     /// one that makes room, so an implementation drops the entry instead.
-    fn block(self: Box<Self>);
+    fn block(self: Box<Self>) -> Settled;
 
     /// Yield the task until the sink takes the entry or closes. Dropping the
     /// future abandons the entry.
     #[cfg(feature = "async-log")]
-    fn wait(self: Box<Self>) -> BoxFuture<'static, ()>;
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled>;
 }
 
 /// Offers each entry to every child sink.
@@ -102,7 +116,9 @@ pub trait Pending: Send {
 /// [`Offer::Pending`] are waited on afterwards: [`Offer::block`] takes them one
 /// at a time in order, and `Offer::wait` takes them together. `offer` returns
 /// [`Offer::Pending`] if any child did and [`Offer::Accepted`] otherwise, even
-/// when a child filtered or dropped the entry.
+/// when a child filtered or dropped the entry. A waited offer settles as
+/// [`Settled::Closed`] if every child was closed, and [`Settled::Accepted`]
+/// otherwise.
 pub struct Fanout<E> {
     sinks: Vec<Arc<dyn Sink<E>>>,
 }
@@ -128,6 +144,8 @@ where
     fn offer(&self, entry: E) -> Offer {
         let mut pending: Vec<Box<dyn Pending>> = Vec::new();
         let mut entry = Some(entry);
+        // Whether a child that is not pending still takes entries.
+        let mut open = false;
         let last = self.sinks.len().saturating_sub(1);
         for (i, sink) in self.sinks.iter().enumerate() {
             let e = if i == last {
@@ -135,14 +153,16 @@ where
             } else {
                 entry.as_ref().expect("entry consumed early").clone()
             };
-            if let Offer::Pending(p) = sink.offer(e) {
-                pending.push(p);
+            match sink.offer(e) {
+                Offer::Pending(p) => pending.push(p),
+                Offer::Closed => {}
+                _ => open = true,
             }
         }
         if pending.is_empty() {
             Offer::Accepted
         } else {
-            Offer::Pending(Box::new(PendingAll(pending)))
+            Offer::Pending(Box::new(PendingAll { pending, open }))
         }
     }
 
@@ -159,19 +179,37 @@ where
     }
 }
 
-struct PendingAll(Vec<Box<dyn Pending>>);
+/// The pending children of one [`Fanout`] offer.
+struct PendingAll {
+    pending: Vec<Box<dyn Pending>>,
+    /// A child that was not pending still takes entries.
+    open: bool,
+}
+
+/// [`Settled::Closed`] only if every child of the fanout was closed.
+fn settle_all(open: bool, settled: impl IntoIterator<Item = Settled>) -> Settled {
+    // Counted first so that every child is waited on.
+    let accepting = settled
+        .into_iter()
+        .filter(|&s| s != Settled::Closed)
+        .count();
+    if open || accepting > 0 {
+        Settled::Accepted
+    } else {
+        Settled::Closed
+    }
+}
 
 impl Pending for PendingAll {
-    fn block(self: Box<Self>) {
-        for p in self.0 {
-            p.block();
-        }
+    fn block(self: Box<Self>) -> Settled {
+        settle_all(self.open, self.pending.into_iter().map(|p| p.block()))
     }
 
     #[cfg(feature = "async-log")]
-    fn wait(self: Box<Self>) -> BoxFuture<'static, ()> {
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
         Box::pin(async move {
-            futures::future::join_all(self.0.into_iter().map(|p| p.wait())).await;
+            let waits = self.pending.into_iter().map(|p| p.wait());
+            settle_all(self.open, futures::future::join_all(waits).await)
         })
     }
 }
@@ -293,12 +331,13 @@ mod tests {
 
     struct PendingRecord(Arc<Recorder>, u32);
     impl Pending for PendingRecord {
-        fn block(self: Box<Self>) {
+        fn block(self: Box<Self>) -> Settled {
             self.0.seen.lock().unwrap().push(self.1);
+            Settled::Accepted
         }
         #[cfg(feature = "async-log")]
-        fn wait(self: Box<Self>) -> BoxFuture<'static, ()> {
-            Box::pin(async move { self.0.seen.lock().unwrap().push(self.1) })
+        fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
+            Box::pin(async move { self.block() })
         }
     }
 
@@ -352,6 +391,47 @@ mod tests {
         let (_, a) = recorder(false);
         let (_, b) = recorder(false);
         assert!(matches!(Fanout::new(vec![a, b]).offer(1), Offer::Accepted));
+    }
+
+    #[test]
+    fn a_waited_fanout_is_closed_only_when_every_child_is() {
+        struct Settles(Settled);
+        impl Pending for Settles {
+            fn block(self: Box<Self>) -> Settled {
+                self.0
+            }
+            #[cfg(feature = "async-log")]
+            fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
+                Box::pin(async move { self.0 })
+            }
+        }
+        struct Child(Option<Settled>);
+        impl Sink<u32> for Child {
+            fn offer(&self, _: u32) -> Offer {
+                match self.0 {
+                    Some(settled) => Offer::Pending(Box::new(Settles(settled))),
+                    None => Offer::Closed,
+                }
+            }
+            fn flush(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+        let settle = |children: [Option<Settled>; 2]| {
+            let children = children.map(|c| Arc::new(Child(c)) as Arc<dyn Sink<u32>>);
+            match Fanout::new(children.into()).offer(1) {
+                Offer::Pending(pending) => pending.block(),
+                _ => panic!("no child was pending"),
+            }
+        };
+
+        let closed = Some(Settled::Closed);
+        assert_eq!(settle([closed, closed]), Settled::Closed);
+        assert_eq!(settle([closed, None]), Settled::Closed);
+        assert_eq!(settle([closed, Some(Settled::Accepted)]), Settled::Accepted);
     }
 
     #[test]

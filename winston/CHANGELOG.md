@@ -19,7 +19,7 @@ Releases before this file are recorded in the git tags and history.
 - `flush_async`, `close_async` and `init_guarded`.
 - The `async-log` feature, with `log_async` and async logging macros.
 - `LoggerBuilder::spawner` and `Logger::new_with_spawner` to choose where workers run, with `default_spawner`, `single_threaded_spawner` and `pooled_spawner`.
-- `is_delivering`, the `Sink` trait and the `Queued`, `Fanout`, `Formatted` and `WriteSink` sinks.
+- `is_delivering`, the `Sink` trait with its `Offer`, `Pending` and `Settled` types, and the `Queued`, `Fanout`, `Formatted` and `WriteSink` sinks.
 
 ### Changed
 

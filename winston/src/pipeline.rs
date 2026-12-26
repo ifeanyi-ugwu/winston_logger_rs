@@ -24,8 +24,11 @@ use crate::{
     logger_transport::Backend,
     logger_transport::LoggerTransport,
     queued::{Queued, WatchedQueue},
-    sink::{Fanout, Offer, Sink},
+    sink::{Fanout, Offer, Pending, Settled, Sink},
 };
+
+#[cfg(feature = "async-log")]
+use crate::queued::CancelGuard;
 
 /// Snapshot of a transport's lifetime counters.
 ///
@@ -53,8 +56,9 @@ pub struct TransportStats {
     /// failed. A failed batch counts every entry in it. A failed `flush` or
     /// `close` adds one, because the transport does not report how many entries
     /// it affected. Failed entries are not retried, and the transport keeps
-    /// receiving later ones. For a direct sink, the entries it
-    /// [dropped](crate::Offer::Dropped); its failed flushes are not counted.
+    /// receiving later ones. For a direct sink, the entries it dropped when
+    /// [offered](crate::Offer::Dropped) or [waited on](crate::Settled::Dropped);
+    /// its failed flushes are not counted.
     pub failed_total: u64,
 }
 
@@ -375,13 +379,15 @@ impl Sink<FormattedEntry> for Counted {
     fn offer(&self, entry: FormattedEntry) -> Offer {
         let offer = self.inner.offer(entry);
         match offer {
-            Offer::Accepted => {
-                self.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
+            Offer::Accepted => record(&self.stats, Settled::Accepted),
+            Offer::Dropped => record(&self.stats, Settled::Dropped),
+            Offer::Pending(inner) => {
+                return Offer::Pending(Box::new(CountedPending {
+                    inner,
+                    stats: Arc::clone(&self.stats),
+                }))
             }
-            Offer::Dropped => {
-                self.stats.failed_total.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
+            Offer::Filtered | Offer::Closed => {}
         }
         offer
     }
@@ -392,6 +398,41 @@ impl Sink<FormattedEntry> for Counted {
 
     fn close(&self) -> BoxFuture<'_, ()> {
         self.inner.close()
+    }
+}
+
+/// Counts what a direct sink did with an entry it took or discarded.
+fn record(stats: &TransportStatsInner, outcome: Settled) {
+    let total = match outcome {
+        Settled::Accepted => &stats.dispatched_total,
+        Settled::Dropped => &stats.failed_total,
+        Settled::Closed => return,
+    };
+    total.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A direct sink's pending offer, counted once it settles.
+struct CountedPending {
+    inner: Box<dyn Pending>,
+    stats: Arc<TransportStatsInner>,
+}
+
+impl Pending for CountedPending {
+    fn block(self: Box<Self>) -> Settled {
+        let outcome = self.inner.block();
+        record(&self.stats, outcome);
+        outcome
+    }
+
+    #[cfg(feature = "async-log")]
+    fn wait(self: Box<Self>) -> BoxFuture<'static, Settled> {
+        Box::pin(async move {
+            let mut guard = CancelGuard::armed(&self.stats);
+            let outcome = self.inner.wait().await;
+            guard.disarm();
+            record(&self.stats, outcome);
+            outcome
+        })
     }
 }
 
@@ -908,5 +949,119 @@ impl Hold {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.lock().unwrap().entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{delivery::Mark, logger_options::OverflowPolicy};
+    use winston_transport::{Medium, Transport, TransportResult};
+
+    struct Null;
+
+    impl Transport for Null {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A route on a full one-slot queue whose worker runs only when polled, and
+    /// an entry waiting for the slot.
+    struct Waiting {
+        stats: Arc<TransportStatsInner>,
+        queue: Queued,
+        workers: Arc<Mutex<Vec<SpawnedFuture>>>,
+        pending: Offer,
+    }
+
+    impl Waiting {
+        fn new() -> Self {
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            let spawned = Arc::clone(&workers);
+            let spawn: SpawnFn = Arc::new(move |worker| spawned.lock().unwrap().push(worker));
+            let queue = Queued::new(Null, &spawn, 1, OverflowPolicy::Block);
+            let stats = Arc::new(TransportStatsInner::default());
+            let route = Counted {
+                inner: Arc::new(queue.clone()),
+                stats: Arc::clone(&stats),
+            };
+            let offer =
+                |message| route.offer(FormattedEntry::new(LogInfo::new("info", message), None));
+            assert!(matches!(offer("first"), Offer::Accepted));
+            let pending = offer("second");
+            assert!(matches!(pending, Offer::Pending(_)));
+            Self {
+                stats,
+                queue,
+                workers,
+                pending,
+            }
+        }
+    }
+
+    /// Polls the worker once, which drains the queue.
+    fn run(workers: &Mutex<Vec<SpawnedFuture>>) {
+        let _ = (&mut workers.lock().unwrap()[0]).now_or_never();
+    }
+
+    #[test]
+    fn an_entry_that_waited_is_counted_as_dispatched() {
+        let waiting = Waiting::new();
+        run(&waiting.workers);
+
+        waiting.pending.block();
+
+        assert_eq!(waiting.stats.snapshot().dispatched_total, 2);
+    }
+
+    #[test]
+    fn a_waiting_entry_dropped_on_a_delivering_thread_is_counted_as_failed() {
+        let waiting = Waiting::new();
+        let _mark = Mark::writer();
+
+        waiting.pending.block();
+
+        let stats = waiting.stats.snapshot();
+        assert_eq!((stats.dispatched_total, stats.failed_total), (1, 1));
+    }
+
+    #[test]
+    fn a_waiting_entry_refused_by_a_closing_queue_is_not_counted() {
+        let waiting = Waiting::new();
+        let mut close = waiting.queue.close();
+        assert!((&mut close).now_or_never().is_none());
+        run(&waiting.workers);
+        assert!((&mut close).now_or_never().is_none());
+
+        waiting.pending.block();
+
+        let stats = waiting.stats.snapshot();
+        assert_eq!((stats.dispatched_total, stats.failed_total), (1, 0));
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    fn an_awaited_entry_is_counted_as_dispatched() {
+        let waiting = Waiting::new();
+        run(&waiting.workers);
+
+        futures::executor::block_on(waiting.pending.wait());
+
+        assert_eq!(waiting.stats.snapshot().dispatched_total, 2);
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    fn a_cancelled_wait_is_counted_as_cancelled() {
+        let waiting = Waiting::new();
+        let mut wait = Box::pin(waiting.pending.wait());
+        assert!((&mut wait).now_or_never().is_none());
+
+        drop(wait);
+
+        assert_eq!(waiting.stats.snapshot().cancelled_total, 1);
     }
 }
