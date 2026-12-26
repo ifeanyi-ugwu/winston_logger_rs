@@ -1810,73 +1810,78 @@ mod tests {
     #[cfg(feature = "async-log")]
     #[test]
     fn test_log_async_cancellation_counts_and_does_not_enqueue() {
-        // A gated sink never drains during the test body, so a cap-1 Block
-        // mailbox saturates and further log_async futures park. Polling each
-        // once, then dropping the parked ones, must count each as a cancellation
-        // — and the entries it counted must never reach the sink.
-        use std::future::Future;
-        use std::task::{Context, Poll};
+        crate::test_support::finishes(|| {
+            // A gated sink never drains during the test body, so a cap-1 Block
+            // mailbox saturates and further log_async futures park. Polling each
+            // once, then dropping the parked ones, must count each as a cancellation
+            // — and the entries it counted must never reach the sink.
+            use std::future::Future;
+            use std::task::{Context, Poll};
 
-        struct GatedSink {
-            permits: futures::channel::mpsc::UnboundedReceiver<()>,
-            logs: Arc<Mutex<Vec<String>>>,
-        }
-        impl Transport for GatedSink {
-            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
-
-            async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-                let _ = self.permits.next().await;
-                self.logs.lock().unwrap().push(entry.info.message.clone());
-                Ok(())
+            struct GatedSink {
+                permits: futures::channel::mpsc::UnboundedReceiver<()>,
+                logs: Arc<Mutex<Vec<String>>>,
             }
-        }
+            impl Transport for GatedSink {
+                const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
 
-        let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let lt = LoggerTransport::new(GatedSink {
-            permits,
-            logs: Arc::clone(&logs),
-        })
-        .with_queue_capacity(1)
-        .with_overflow_policy(OverflowPolicy::Block);
-        let logger = Logger::new(None);
-        let handle = logger.add_transport(lt);
-
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-
-        // A cap-1 Block mailbox + gated sink absorbs only a handful, so the vast
-        // majority of these park on their phase-2 send.
-        let futs: Vec<_> = (0..40)
-            .map(|i| Box::pin(logger.log_async(LogInfo::new("info", format!("m{i}")))))
-            .collect();
-
-        let mut parked = Vec::new();
-        for mut f in futs {
-            match f.as_mut().poll(&mut cx) {
-                Poll::Ready(()) => {}            // enqueued
-                Poll::Pending => parked.push(f), // backpressured
+                async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+                    let _ = self.permits.next().await;
+                    self.logs.lock().unwrap().push(entry.info.message.clone());
+                    Ok(())
+                }
             }
-        }
-        assert!(!parked.is_empty(), "some log_async should be backpressured");
-        let cancelled = parked.len() as u64;
-        drop(parked); // cancel the parked futures mid-await
 
-        let stats = logger.transport_stats(handle).expect("stats present");
-        // Each cancelled future is counted exactly once.
-        assert_eq!(stats.cancelled_total, cancelled);
-        // Every entry either dispatched or was cancelled — none lost or
-        // double-counted; cancellations are not policy drops.
-        assert_eq!(stats.dispatched_total + stats.cancelled_total, 40);
-        assert_eq!(stats.dropped_total, 0);
+            let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
+            let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+            let lt = LoggerTransport::new(GatedSink {
+                permits,
+                logs: Arc::clone(&logs),
+            })
+            .with_queue_capacity(1)
+            .with_overflow_policy(OverflowPolicy::Block);
+            let logger = Logger::new(None);
+            let handle = logger.add_transport(lt);
+            // Drops before `logger`, so a failed assertion opens the gate and the
+            // close on unwinding finishes.
+            let permit_tx = permit_tx;
 
-        // Unblock the sink and flush: only the dispatched entries reach it —
-        // the cancelled ones were never enqueued.
-        for _ in 0..100 {
-            let _ = permit_tx.unbounded_send(());
-        }
-        logger.flush().unwrap();
-        assert_eq!(logs.lock().unwrap().len() as u64, stats.dispatched_total);
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+
+            // A cap-1 Block mailbox + gated sink absorbs only a handful, so the vast
+            // majority of these park on their phase-2 send.
+            let futs: Vec<_> = (0..40)
+                .map(|i| Box::pin(logger.log_async(LogInfo::new("info", format!("m{i}")))))
+                .collect();
+
+            let mut parked = Vec::new();
+            for mut f in futs {
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(()) => {}            // enqueued
+                    Poll::Pending => parked.push(f), // backpressured
+                }
+            }
+            assert!(!parked.is_empty(), "some log_async should be backpressured");
+            let cancelled = parked.len() as u64;
+            drop(parked); // cancel the parked futures mid-await
+
+            let stats = logger.transport_stats(handle).expect("stats present");
+            // Each cancelled future is counted exactly once.
+            assert_eq!(stats.cancelled_total, cancelled);
+            // Every entry either dispatched or was cancelled — none lost or
+            // double-counted; cancellations are not policy drops.
+            assert_eq!(stats.dispatched_total + stats.cancelled_total, 40);
+            assert_eq!(stats.dropped_total, 0);
+
+            // Unblock the sink and flush: only the dispatched entries reach it —
+            // the cancelled ones were never enqueued.
+            for _ in 0..100 {
+                let _ = permit_tx.unbounded_send(());
+            }
+            logger.flush().unwrap();
+            assert_eq!(logs.lock().unwrap().len() as u64, stats.dispatched_total);
+        });
     }
 
     #[cfg(feature = "async-log")]

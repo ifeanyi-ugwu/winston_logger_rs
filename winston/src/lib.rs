@@ -10,6 +10,8 @@ mod mailbox;
 mod pipeline;
 mod queued;
 mod sink;
+#[cfg(test)]
+mod test_support;
 pub mod transports;
 
 pub use delivery::is_delivering;

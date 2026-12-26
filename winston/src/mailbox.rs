@@ -378,22 +378,9 @@ impl<T> Drop for MailboxReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::finishes;
     use futures::executor::block_on;
     use futures::StreamExt;
-
-    /// Runs `body` on its own thread, so a push that wrongly parks fails the
-    /// test instead of hanging it.
-    fn finishes(body: impl FnOnce() + Send + 'static) {
-        let (done, finished) = std::sync::mpsc::channel();
-        let body = std::thread::spawn(move || {
-            body();
-            let _ = done.send(());
-        });
-        match finished.recv_timeout(Duration::from_secs(5)) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("a push is still parked"),
-            _ => body.join().unwrap(),
-        }
-    }
 
     #[test]
     fn try_push_succeeds_until_full() {
