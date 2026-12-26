@@ -35,6 +35,11 @@ impl fmt::Display for FormattedEntry {
 /// accepted. Implement `Format` directly for a terminal step that needs the
 /// entry by value or drops entries.
 ///
+/// `finalize` returns `None` when the entry has no string form. The entry is
+/// still delivered, and string sinks fall back to the structured rendering of
+/// [`LogInfo`]. To drop an entry, implement [`Format`] directly and return
+/// `None` from `transform`.
+///
 /// A structured sink has no finalizer and never pays to render. The built-in
 /// finalizers are [`json`](crate::json), [`simple`](crate::simple),
 /// [`printf`](crate::printf), [`logstash`](crate::logstash),
@@ -142,9 +147,30 @@ where
 /// `Format<LogInfo, Out = LogInfo>`, so any transform, built-in or user,
 /// composes with any terminal format.
 ///
-/// `finalize` keeps the two stages separate, which lets a logger run a shared
-/// transform once per entry and render per transport. `chain` fuses them into
-/// one format and runs the transform again for each transport.
+/// Prefer `finalize` to `chain` for a format that ends in a terminal such as
+/// `json()`. `finalize` keeps the stages separate, so a logger runs the
+/// transforms once per entry (one `timestamp`, one `ms` reading) and every
+/// transport sees the same enriched entry. A `chain` that ends in a terminal is
+/// opaque to the logger and becomes the terminal alone, with two consequences:
+///
+/// - As a global format it runs again for every rendering transport, so each
+///   transport stamps its own timestamp and `ms` is measured from the previous
+///   transport's call.
+/// - A structured transport, which runs only the transforms, receives none of
+///   the chain's enrichment, including the timestamp.
+///
+/// ```
+/// use logform::{json, timestamp, FinalizeExt, IntoFormatPipeline, Format, LogInfo};
+///
+/// let split = timestamp().finalize(json());
+/// let entry = split.transform(LogInfo::new("info", "hi")).unwrap();
+/// assert!(entry.meta.contains_key("timestamp"));
+///
+/// // The chained form has no transform stage to run on its own.
+/// let fused = timestamp().chain(json()).into_format_pipeline();
+/// let entry = fused.transform(LogInfo::new("info", "hi")).unwrap();
+/// assert!(!entry.meta.contains_key("timestamp"));
+/// ```
 pub trait FinalizeExt: Format<LogInfo, Out = LogInfo> + Sized + Send + Sync + 'static {
     /// End the chain with `terminal`: `timestamp().finalize(json())`.
     fn finalize<F>(self, terminal: F) -> FormatPipeline

@@ -4,6 +4,10 @@ use std::time::Instant;
 
 use super::Format;
 
+/// Adds the time since the previous entry through this instance as `ms`, in
+/// whole milliseconds with a `+` and `ms` suffix (`+250ms`). The first entry
+/// reads `+0ms`. JS logform humanizes the value (`+2s`); this crate keeps one
+/// unit so the value can be parsed back.
 pub struct MsFormat {
     prev_time: Mutex<Option<Instant>>,
 }
