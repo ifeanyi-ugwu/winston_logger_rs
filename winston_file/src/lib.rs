@@ -74,13 +74,11 @@ pub struct FileTransport {
 
 impl FileTransport {
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&options.filename)?;
+        let path = options.filename;
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(LineWriter::new(file))),
-            path: options.filename,
+            path,
         })
     }
 
@@ -306,7 +304,7 @@ impl FileDrain {
     }
 }
 
-/// Produce a never-before-seen path adjacent to `path`. Uses a microsecond
+/// Produce a never-before-seen path adjacent to `path`. Uses a nanosecond
 /// timestamp + a small counter so concurrent calls don't collide.
 fn unique_renamed_path(path: &Path) -> std::io::Result<PathBuf> {
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
@@ -417,10 +415,12 @@ impl FileSource {
             return Ok(None);
         };
 
-        let mut line = String::new();
+        // Bytes, not a `String`: a line that is not UTF-8 is one bad line, and
+        // must not end the read.
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            match reader.read_until(b'\n', &mut line) {
                 Ok(0) => {
                     self.reader = None;
                     return Ok(None);
@@ -430,9 +430,9 @@ impl FileSource {
             }
             self.lines_read += 1;
 
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let trimmed = line.trim_ascii();
             let Some(entry) = parse_log_entry(trimmed) else {
-                if self.reject_unparseable && !trimmed.trim().is_empty() {
+                if self.reject_unparseable && !trimmed.is_empty() {
                     let line_number = self.lines_read;
                     self.reader = None;
                     // The line itself is left out: log content can be sensitive.
@@ -499,8 +499,8 @@ impl QuerySource for FileSource {
     }
 }
 
-fn parse_log_entry(line: &str) -> Option<LogInfo> {
-    let parsed: Value = serde_json::from_str(line).ok()?;
+fn parse_log_entry(line: &[u8]) -> Option<LogInfo> {
+    let parsed: Value = serde_json::from_slice(line).ok()?;
     let level = parsed["level"].as_str()?;
     let message = parsed["message"].as_str()?;
     let meta = parsed
@@ -860,8 +860,8 @@ mod tests {
         });
     }
 
-    fn messages(lines: &str, query: LogQuery) -> Vec<String> {
-        let reader = std::io::Cursor::new(lines.to_owned());
+    fn messages(lines: impl AsRef<[u8]>, query: LogQuery) -> Vec<String> {
+        let reader = std::io::Cursor::new(lines.as_ref().to_vec());
         let mut source = FileSource::from_reader(Box::new(reader), query);
         futures::executor::block_on(async {
             let mut messages = Vec::new();
@@ -893,6 +893,28 @@ mod tests {
         let handle = FileQueryHandle { path };
 
         assert!(handle.query(&LogQuery::all()).is_err());
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_or_rejected_like_any_bad_line() {
+        let mut lines = br#"{"level":"info","message":"a"}"#.to_vec();
+        lines.extend_from_slice(b"\n{\"level\":\"info\",\"message\":\"\xff\"}\n");
+        lines.extend_from_slice(br#"{"level":"info","message":"b"}"#);
+
+        for (order, expected) in [
+            (Order::Ascending, ["a", "b"]),
+            (Order::Descending, ["b", "a"]),
+        ] {
+            assert_eq!(messages(&lines, LogQuery::all().order(order)), expected);
+        }
+
+        let reader = Box::new(std::io::Cursor::new(lines));
+        let mut source = FileSource::from_reader(reader, LogQuery::all()).reject_unparseable();
+        futures::executor::block_on(async {
+            assert!(source.next_dyn().await.unwrap().is_some());
+            let error = source.next_dyn().await.unwrap_err().to_string();
+            assert!(error.contains("line 2"), "{error}");
+        });
     }
 
     #[test]
@@ -955,7 +977,11 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 1200);
-        assert!(content.lines().all(|l| parse_log_entry(l).is_some()));
+        assert!(
+            content
+                .lines()
+                .all(|l| parse_log_entry(l.as_bytes()).is_some())
+        );
         let _ = std::fs::remove_file(&path);
     }
 
