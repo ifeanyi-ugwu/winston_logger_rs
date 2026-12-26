@@ -22,7 +22,9 @@ const MIN_DELAY: Duration = Duration::from_millis(1);
 ///
 /// The next failure gets a full window once the outage has ended. It ends when a
 /// call succeeds, or when no call is made for longer than `limit` after the last
-/// failure. A queue that drains against a dead endpoint leaves no such gap.
+/// failure. A queue that drains against a dead endpoint leaves no such gap, and
+/// the time spent in a `flush` does not count as a gap between writes, or the
+/// reverse.
 ///
 /// A [permanent](crate::TransportError::permanent) error is never retried and
 /// does not change the outage. A transport may raise one before any I/O, for an
@@ -76,6 +78,15 @@ impl Outage {
     fn expire(&mut self, limit: Duration) {
         if self.0.as_ref().is_some_and(|f| now() - f.last > limit) {
             self.end();
+        }
+    }
+
+    /// Keeps the time a call of the other kind took from counting as idle.
+    /// Without this, writes and flushes that fail in turn would each reopen the
+    /// other's window.
+    fn exclude(&mut self, busy: Duration) {
+        if let Some(failures) = &mut self.0 {
+            failures.last += busy;
         }
     }
 
@@ -152,13 +163,15 @@ async fn sleep(duration: Duration) {
 }
 
 /// Runs `$call` until it succeeds, fails for good or spends `$outage`'s window.
+/// `$other` is the outage of the other kind of call.
 /// A macro because a closure cannot return a future that borrows the `&mut` it is
 /// handed.
 macro_rules! retrying {
-    ($self:ident, $outage:ident, $call:expr) => {{
+    ($self:ident, $outage:ident, $other:ident, $call:expr) => {{
+        let started = now();
         $self.$outage.expire($self.limit);
         let mut delay = $self.initial_delay.min($self.max_delay);
-        loop {
+        let result = loop {
             match $call.await {
                 Ok(()) => {
                     $self.$outage.end();
@@ -173,7 +186,9 @@ macro_rules! retrying {
                     delay = delay.saturating_mul(2).min($self.max_delay);
                 }
             }
-        }
+        };
+        $self.$other.exclude(now() - started);
+        result
     }};
 }
 
@@ -186,12 +201,22 @@ where
     const BATCHED: bool = T::BATCHED;
 
     async fn log(&mut self, entry: E) -> TransportResult<()> {
-        retrying!(self, write_outage, self.inner.log(entry.clone()))
+        retrying!(
+            self,
+            write_outage,
+            flush_outage,
+            self.inner.log(entry.clone())
+        )
     }
 
     async fn log_batch(&mut self, entries: Vec<E>) -> TransportResult<()> {
         if T::BATCHED {
-            return retrying!(self, write_outage, self.inner.log_batch(entries.clone()));
+            return retrying!(
+                self,
+                write_outage,
+                flush_outage,
+                self.inner.log_batch(entries.clone())
+            );
         }
         // The default `log_batch` leaves the entries before a failure delivered,
         // so repeating the batch would write them again.
@@ -202,7 +227,7 @@ where
     }
 
     async fn flush(&mut self) -> TransportResult<()> {
-        retrying!(self, flush_outage, self.inner.flush())
+        retrying!(self, flush_outage, write_outage, self.inner.flush())
     }
 
     async fn close(self) -> TransportResult<()> {
@@ -389,6 +414,8 @@ mod tests {
         assert_eq!(t.inner.attempts, 1);
     }
 
+    const ATTEMPT: Duration = Duration::from_millis(1);
+
     /// Writes and flushes fail independently of each other.
     struct Split {
         log_fails: bool,
@@ -402,11 +429,13 @@ mod tests {
 
         async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
             self.logs += 1;
+            advance(ATTEMPT);
             (!self.log_fails).then_some(()).ok_or("down".into())
         }
 
         async fn flush(&mut self) -> TransportResult<()> {
             self.flushes += 1;
+            advance(ATTEMPT);
             (!self.flush_fails).then_some(()).ok_or("down".into())
         }
     }
@@ -434,6 +463,19 @@ mod tests {
         }
         assert!(flushes_per_round[0] >= 2, "{flushes_per_round:?}");
         assert_eq!(flushes_per_round[1..], [1, 1]);
+    }
+
+    #[test]
+    fn alternating_failures_spend_one_window_per_kind() {
+        let mut t = split(true, true);
+        let start = now();
+        for _ in 0..5 {
+            block_on(t.log(entry("x"))).unwrap_err();
+            block_on(t.flush()).unwrap_err();
+        }
+        let attempts = (t.inner.logs + t.inner.flushes) as u32;
+        let waited = now() - start - ATTEMPT * attempts;
+        assert!(waited <= LIMIT * 2, "waited {waited:?}");
     }
 
     #[test]
@@ -751,9 +793,19 @@ mod tests {
             t.inner.trace
         }
 
+        /// How long calls of the other kind than `flush` took between two times.
+        fn busy(trace: &[Attempt], flush: bool, from: Instant, to: Instant) -> Duration {
+            let inside = |a: &&Attempt| a.flush != flush && a.started >= from && a.ended <= to;
+            let others: Vec<_> = trace.iter().filter(inside).collect();
+            others
+                .chunk_by(|a, b| a.call == b.call)
+                .map(|call| call[call.len() - 1].ended - call[0].started)
+                .sum()
+        }
+
         /// When the outage that `failed` belongs to began. `earlier` holds the
         /// attempts of the same kind before it, oldest first.
-        fn outage_start(earlier: &[Attempt], failed: Attempt) -> Instant {
+        fn outage_start(trace: &[Attempt], earlier: &[Attempt], failed: Attempt) -> Instant {
             let first_of_call = |a: Attempt| {
                 let same_call = earlier.iter().find(|e| e.call == a.call);
                 same_call.copied().unwrap_or(a).started
@@ -764,7 +816,9 @@ mod tests {
                     Outcome::Permanent => continue,
                     Outcome::Delivered => break,
                     Outcome::Transient => {
-                        let idle = first_of_call(start).saturating_duration_since(previous.ended);
+                        let resumed = first_of_call(start);
+                        let gap = resumed.saturating_duration_since(previous.ended);
+                        let idle = gap - busy(trace, failed.flush, previous.ended, resumed);
                         if idle > LIMIT {
                             break;
                         }
@@ -777,12 +831,12 @@ mod tests {
 
         /// The pause the rule asks for after the last of `attempts`, or `None`
         /// if its call ends there.
-        fn expected_pause(attempts: &[Attempt]) -> Option<Duration> {
+        fn expected_pause(trace: &[Attempt], attempts: &[Attempt]) -> Option<Duration> {
             let (&last, earlier) = attempts.split_last().unwrap();
             if last.outcome != Outcome::Transient {
                 return None;
             }
-            let spent = last.ended - outage_start(earlier, last);
+            let spent = last.ended - outage_start(trace, earlier, last);
             let left = LIMIT.checked_sub(spent).filter(|left| !left.is_zero())?;
             let repeats = earlier.iter().filter(|a| a.call == last.call).count();
             Some(
@@ -799,7 +853,7 @@ mod tests {
                     let next = attempts.get(i + 1).filter(|n| n.call == attempts[i].call);
                     assert_eq!(
                         next.map(|n| n.started - attempts[i].ended),
-                        expected_pause(&attempts[..=i]),
+                        expected_pause(trace, &attempts[..=i]),
                         "seed {seed}, attempt {i}: {:#?}",
                         &attempts[i.saturating_sub(6)..=i],
                     );

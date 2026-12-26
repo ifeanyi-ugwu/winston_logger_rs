@@ -208,7 +208,8 @@ record type uses `Fanout<MyEvent>` directly and implements `Leveled`.
   entry. The outage ends when a call succeeds, or when no call is made for longer than the
   limit after the last failure, a gap that a draining queue never leaves. Writes and
   flushes have separate windows, because a write into a buffer or a flush of an empty one
-  returns `Ok` while the endpoint is down, so `close` waits for at most two windows. A
+  returns `Ok` while the endpoint is down, so `close` waits for at most two windows. Time
+  spent in one kind of call does not count as a gap for the other. A
   permanent error is never retried and does not change the outage: a transport may raise it
   before any I/O, so it says nothing about the endpoint. The wait does not block
   the executor and needs no particular runtime. The worker is held during the wait, so
