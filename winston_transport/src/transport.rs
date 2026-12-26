@@ -169,7 +169,7 @@ impl TransportEntry for LogInfo {
 ///
 /// Optionally a transport also implements [`Queryable`] to expose a streaming
 /// query over past entries, and [`Ingestible`] to accept out-of-band batches.
-pub trait Transport<E = FormattedEntry>: Send + Sync + 'static {
+pub trait Transport<E = FormattedEntry>: Send + 'static {
     /// Where this transport writes. Selects the default overflow policy:
     /// [`Medium::Local`] blocks the caller when the queue is full,
     /// [`Medium::Remote`] drops the newest entry. Required, so a new transport
@@ -320,7 +320,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use std::{cell::Cell, io};
+
+    /// `Cell` is `Send` and not `Sync`, so this compiles only while the trait
+    /// asks for `Send` alone.
+    struct Unshareable(Cell<usize>);
+
+    impl Transport for Unshareable {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_transport_may_hold_state_that_is_not_sync() {
+        let mut transport = Unshareable(Cell::new(0));
+        let entry = FormattedEntry::new(LogInfo::new("info", "x"), None);
+        futures::executor::block_on(transport.log(entry)).unwrap();
+        assert_eq!(transport.0.get(), 1);
+    }
 
     #[test]
     fn an_error_exposes_the_error_it_wraps() {
