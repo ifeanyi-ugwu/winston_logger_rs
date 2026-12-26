@@ -24,15 +24,10 @@ pub use global::{
     add_transport, clear_transports, close, close_async, configure, flush, flush_async, init,
     init_guarded, is_initialized, is_level_enabled, log, query, remove_transport, try_log, Guard,
 };
-// Re-exported so `create_async_level_macros!` can name-concat via `$crate::paste`
-// in downstream crates.
 pub use logform as format;
 pub use logger::{FlushError, Logger, TransportHandle, TransportQueryResult};
 pub use logger_options::{LoggerOptions, OverflowPolicy};
 pub use logger_transport::{IntoLoggerTransport, LoggerTransport};
-#[cfg(feature = "async-log")]
-#[doc(hidden)]
-pub use paste;
 pub use pipeline::{
     default_spawner, pooled_spawner, single_threaded_spawner, BackpressureEvent, ErrorHook,
     SpawnFn, TransportOp, TransportStats,
@@ -44,3 +39,11 @@ pub use winston_transport::{
     DrainReceipt, DynIngestHandle, DynQueryHandle, DynQuerySource, FanOutError, FanOutStats,
     LogQuery, Medium, Order, QueryError, QuerySource, Transport, TransportError, TransportResult,
 };
+
+// Re-exported so the exported macros can name `$crate::serde_json` and
+// `$crate::paste` in crates that depend on neither.
+#[cfg(feature = "async-log")]
+#[doc(hidden)]
+pub use paste;
+#[doc(hidden)]
+pub use serde_json;

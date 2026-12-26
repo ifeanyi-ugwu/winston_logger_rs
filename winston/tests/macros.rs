@@ -299,3 +299,38 @@ fn async_level_macro_takes_a_literal_message_and_metadata_for_the_global_logger(
 
     assert_one_entry_with_id(&transport, "literal");
 }
+
+mod caller_without_serde_json {
+    use super::common::MockTransport;
+    use winston::Logger;
+
+    // Shadows the dependency this package has and a caller may lack.
+    mod serde_json {}
+
+    winston::create_log_methods!(info);
+    #[cfg(feature = "async-log")]
+    winston::create_async_log_methods!(info);
+
+    #[test]
+    fn macros_do_not_need_the_callers_serde_json() {
+        let transport = MockTransport::new();
+        let logger = Logger::builder()
+            .format(logform::passthrough().into_pipeline())
+            .transport(transport.clone())
+            .build();
+        use logform::FinalizeExt;
+
+        logger.info("sync", Some(winston::meta!(id = 1)));
+        #[cfg(feature = "async-log")]
+        futures::executor::block_on(async {
+            logger
+                .info_async("async", Some(winston::meta!(id = 2)))
+                .await;
+        });
+        logger.flush().unwrap();
+
+        let logs = transport.get_logs();
+        assert_eq!(logs.len(), if cfg!(feature = "async-log") { 2 } else { 1 });
+        assert!(logs.iter().all(|log| log.meta.contains_key("id")));
+    }
+}

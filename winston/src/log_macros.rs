@@ -151,7 +151,7 @@ macro_rules! meta {
     ($($key:ident = $value:expr),+ $(,)?) => {{
         vec![
             $(
-                (stringify!($key), serde_json::to_value($value).unwrap())
+                (stringify!($key), $crate::serde_json::to_value($value).unwrap())
             ),+
         ]
     }}
@@ -162,13 +162,13 @@ macro_rules! create_log_methods {
     ($($level:ident),*) => {
         pub trait LoggerMethods {
             $(
-                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, serde_json::Value)>>);
+                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>);
             )*
         }
 
         impl LoggerMethods for $crate::Logger {
             $(
-                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, serde_json::Value)>>) {
+                fn $level(&self, message: &str, metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>) {
                     if self.is_level_enabled(stringify!($level)) {
                         let mut entry = $crate::format::LogInfo::new(stringify!($level), message);
                         if let Some(meta) = metadata {
@@ -212,7 +212,7 @@ macro_rules! create_async_log_methods {
                     async fn [<$level _async>](
                         &self,
                         message: &str,
-                        metadata: Option<Vec<(&'static str, serde_json::Value)>>,
+                        metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>,
                     );
                 )*
             }
@@ -222,7 +222,7 @@ macro_rules! create_async_log_methods {
                     async fn [<$level _async>](
                         &self,
                         message: &str,
-                        metadata: Option<Vec<(&'static str, serde_json::Value)>>,
+                        metadata: Option<Vec<(&'static str, $crate::serde_json::Value)>>,
                     ) {
                         if self.is_level_enabled(stringify!($level)) {
                             let mut entry =
