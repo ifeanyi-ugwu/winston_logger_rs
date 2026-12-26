@@ -1,4 +1,7 @@
-use mongodb::{options::ClientOptions, Client, Collection};
+use mongodb::{
+    bson::doc, bson::Document, options::ClientOptions, options::IndexOptions, Client, Collection,
+    IndexModel,
+};
 use std::{future::Future, io, pin::Pin, task::Context, task::Poll, time::Duration};
 use tokio::{runtime::Handle, sync::OnceCell, time::timeout};
 use winston_transport::{TransportError, TransportResult};
@@ -7,6 +10,10 @@ use winston_transport::{TransportError, TransportResult};
 /// says. Shorter than the default write timeout, so that a write to an
 /// unreachable server fails with the driver's reason.
 const SERVER_SELECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The key a text index reads a document's language from. By default it is
+/// `language`, and the server refuses a document that holds anything else there.
+const TEXT_LANGUAGE_KEY: &str = "winston_text_language";
 
 pub(crate) enum Source {
     Uri {
@@ -22,6 +29,7 @@ pub(crate) struct Connection {
     pub database: String,
     pub collection: String,
     pub write_timeout: Duration,
+    pub text_index: bool,
     /// The runtime the transport was built in, if any.
     pub runtime: Option<Handle>,
 }
@@ -88,6 +96,36 @@ impl Connection {
             }
         })
         .await
+    }
+
+    /// Asks for every index, one by one so that a refused one does not hold up
+    /// the others, and returns the first error.
+    pub async fn ensure_indexes(&self) -> TransportResult<()> {
+        self.run(async {
+            let collection = self.collection::<Document>().await?;
+            let mut result = Ok(());
+            for index in self.indexes() {
+                let created = collection.create_index(index).await;
+                result = result.and(created.map(drop).map_err(TransportError::other));
+            }
+            result
+        })
+        .await
+    }
+
+    fn indexes(&self) -> Vec<IndexModel> {
+        let index = |keys, options| IndexModel::builder().keys(keys).options(options).build();
+        let mut indexes = vec![
+            index(doc! { "timestamp": 1 }, IndexOptions::default()),
+            index(doc! { "level": 1, "timestamp": 1 }, IndexOptions::default()),
+        ];
+        if self.text_index {
+            let text = IndexOptions::builder()
+                .language_override(TEXT_LANGUAGE_KEY.to_owned())
+                .build();
+            indexes.push(index(doc! { "message": "text" }, text));
+        }
+        indexes
     }
 }
 

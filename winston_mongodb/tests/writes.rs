@@ -5,9 +5,13 @@
 #[allow(dead_code)]
 mod support;
 
+use serde_json::json;
 use std::time::Duration;
 use support::{FakeMongo, Fault};
-use winston_mongodb::{mongodb::Client, MongoDBTransport, MongoDBTransportBuilder};
+use winston_mongodb::{
+    mongodb::bson::doc, mongodb::bson::Document, mongodb::Client, MongoDBTransport,
+    MongoDBTransportBuilder,
+};
 use winston_transport::{FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Transport};
 
 fn entry(message: &str) -> FormattedEntry {
@@ -20,6 +24,16 @@ fn builder(server: &FakeMongo) -> MongoDBTransportBuilder {
 
 fn transport(server: &FakeMongo) -> MongoDBTransport {
     builder(server).build()
+}
+
+#[tokio::test]
+async fn a_refused_index_does_not_fail_a_write() {
+    let server = FakeMongo::start();
+    server.state().refuse_indexes = true;
+
+    transport(&server).log(entry("a")).await.unwrap();
+
+    assert_eq!(server.state().messages(), ["a"]);
 }
 
 #[tokio::test]
@@ -70,7 +84,8 @@ fn a_write_without_a_runtime_is_an_error() {
 #[tokio::test]
 async fn a_transport_and_its_handles_share_one_connection() {
     let server = FakeMongo::start();
-    let mut transport = transport(&server);
+    // Its background request would take a second connection from the pool.
+    let mut transport = builder(&server).create_indexes(false).build();
     transport.log(entry("a")).await.unwrap();
     for message in ["b", "c"] {
         let ingest = transport.ingest_handle();
@@ -86,6 +101,66 @@ async fn a_transport_and_its_handles_share_one_connection() {
     assert_eq!(connections.len(), 4);
     connections.dedup();
     assert_eq!(connections.len(), 1, "{connections:?}");
+}
+
+fn index_keys() -> [Document; 2] {
+    [doc! { "timestamp": 1 }, doc! { "level": 1, "timestamp": 1 }]
+}
+
+#[tokio::test]
+async fn the_first_write_has_the_indexes_created() {
+    let server = FakeMongo::start();
+    transport(&server).log(entry("a")).await.unwrap();
+
+    let created = tokio::time::timeout(Duration::from_secs(5), async {
+        while server.state().indexes.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    created.await.expect("the indexes were never created");
+    assert_eq!(server.state().index_requests, index_keys());
+}
+
+#[tokio::test]
+async fn ensuring_indexes_reports_a_refusal_and_attempts_them_all() {
+    let server = FakeMongo::start();
+    server.state().refuse_indexes = true;
+
+    let err = transport(&server).ensure_indexes().await.unwrap_err();
+
+    assert!(err.to_string().contains("not authorized"), "{err}");
+    assert_eq!(server.state().index_requests, index_keys());
+}
+
+#[tokio::test]
+async fn an_entry_may_have_a_language() {
+    let server = FakeMongo::start();
+    let mut transport = transport(&server);
+    transport.ensure_indexes().await.unwrap();
+    let mut rust = entry("compiled");
+    rust.info.meta.insert("language", json!("rust"));
+
+    transport.log(rust).await.unwrap();
+
+    let requested = server.state().index_requests.clone();
+    assert!(
+        requested.iter().all(|key| !key.contains_key("message")),
+        "{requested:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_text_index_that_was_asked_for_leaves_an_entrys_language_alone() {
+    let server = FakeMongo::start();
+    let mut transport = builder(&server).text_index(true).build();
+    transport.ensure_indexes().await.unwrap();
+    let mut rust = entry("compiled");
+    rust.info.meta.insert("language", json!("rust"));
+
+    transport.log(rust).await.unwrap();
+
+    let text = doc! { "message": "text" };
+    assert!(server.state().index_requests.contains(&text));
 }
 
 #[tokio::test]

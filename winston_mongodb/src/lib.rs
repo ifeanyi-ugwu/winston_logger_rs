@@ -29,8 +29,7 @@ use mongodb::{
     bson::RawDocumentBuf,
     bson::{self},
     options::FindOptions,
-    options::IndexOptions,
-    Client, Collection, IndexModel,
+    Client, Collection,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -114,9 +113,17 @@ impl fmt::Debug for MongoDBOptions {
 /// Entries that queue up during a write go out as one `insert_many`. A write
 /// that gets no answer within the
 /// [write timeout](MongoDBTransportBuilder::write_timeout) fails.
+///
+/// # Indexes
+///
+/// After its first successful write the transport asks, in the background, for
+/// an index on `timestamp` and one on `level` and `timestamp`. It asks once. A
+/// failure does not affect logging and is neither reported nor retried, and a
+/// short-lived process can exit before the request is made. Call
+/// [`ensure_indexes`](Self::ensure_indexes) to wait for them and see an error.
 pub struct MongoDBTransport {
     connection: Arc<Connection>,
-    indexed: bool,
+    create_indexes: bool,
 }
 
 impl MongoDBTransport {
@@ -152,6 +159,15 @@ impl MongoDBTransport {
         MongoDBTransportBuilder::new(Source::Client(client), database.into(), collection.into())
     }
 
+    /// Creates the [indexes](Self#indexes) and waits for them. An existing index
+    /// is left alone. Every index is attempted, and the first error is returned.
+    ///
+    /// Building an index over a large collection takes as long as the server
+    /// needs, and no timeout applies.
+    pub async fn ensure_indexes(&self) -> TransportResult<()> {
+        self.connection.ensure_indexes().await
+    }
+
     /// The query handle with [`query_consuming`](MongoDBQueryHandle::query_consuming),
     /// for moving entries out of MongoDB.
     pub fn consume_handle(&self) -> MongoDBQueryHandle {
@@ -177,6 +193,7 @@ impl MongoDBTransport {
 
 pub struct MongoDBTransportBuilder {
     connection: Connection,
+    create_indexes: bool,
 }
 
 impl MongoDBTransportBuilder {
@@ -187,8 +204,10 @@ impl MongoDBTransportBuilder {
                 database,
                 collection,
                 write_timeout: Duration::from_secs(10),
+                text_index: false,
                 runtime: None,
             },
+            create_indexes: true,
         }
     }
 
@@ -202,13 +221,32 @@ impl MongoDBTransportBuilder {
         self
     }
 
+    /// Also creates a text index on `message`, for `$text` searches of your own.
+    /// Off by default: no query of this crate uses it, and it makes every write
+    /// more expensive.
+    ///
+    /// MongoDB allows one text index per collection and refuses this one beside
+    /// another.
+    pub fn text_index(mut self, create: bool) -> Self {
+        self.connection.text_index = create;
+        self
+    }
+
+    /// Whether the transport creates its [indexes](MongoDBTransport#indexes) by
+    /// itself. On by default. [`ensure_indexes`](MongoDBTransport::ensure_indexes)
+    /// works either way.
+    pub fn create_indexes(mut self, create: bool) -> Self {
+        self.create_indexes = create;
+        self
+    }
+
     /// Call this inside the tokio runtime that is to run the driver. The
     /// transport and its handles then work from any executor.
     pub fn build(mut self) -> MongoDBTransport {
         self.connection.runtime = Handle::try_current().ok();
         MongoDBTransport {
             connection: Arc::new(self.connection),
-            indexed: false,
+            create_indexes: self.create_indexes,
         }
     }
 }
@@ -233,11 +271,6 @@ impl Transport for MongoDBTransport {
         connection
             .run_write(async {
                 let collection = connection.collection().await?;
-                if !self.indexed {
-                    create_indexes(&collection)
-                        .await
-                        .map_err(TransportError::other)?;
-                }
                 collection
                     .insert_many(docs)
                     .await
@@ -246,7 +279,10 @@ impl Transport for MongoDBTransport {
             })
             .await?;
 
-        self.indexed = true;
+        if std::mem::take(&mut self.create_indexes) {
+            let runtime = connection.handle()?;
+            runtime.spawn(async move { connection.ensure_indexes().await });
+        }
         Ok(())
     }
 }
@@ -659,24 +695,6 @@ fn apply_field_projection(log_info: &mut LogInfo, fields: &[String]) {
     log_info
         .meta
         .retain(|k, _| normalized.iter().any(|f| f.as_str() == k));
-}
-
-async fn create_indexes(collection: &Collection<LogDocument>) -> Result<(), mongodb::error::Error> {
-    let text_index = IndexModel::builder()
-        .keys(doc! { "message": "text" })
-        .options(IndexOptions::builder().background(Some(true)).build())
-        .build();
-
-    let compound_index = IndexModel::builder()
-        .keys(doc! { "level": 1, "timestamp": 1 })
-        .options(IndexOptions::builder().background(Some(true)).build())
-        .build();
-
-    collection
-        .create_indexes(vec![text_index, compound_index])
-        .await?;
-
-    Ok(())
 }
 
 /// The spawner type [`tokio_spawner`] returns, accepted by `Logger::new_with_spawner`.
