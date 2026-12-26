@@ -2,6 +2,7 @@
 name = "winston_streams"
 version = "0.1.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "WHATWG streams adapters for winston transports"
 license = "MIT"
 repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
