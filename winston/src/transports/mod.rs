@@ -1,3 +1,14 @@
+//! Built-in destinations and the traits for writing others.
+//!
+//! - [`stdout`] and [`stderr`] write on the calling thread, with no queue.
+//! - [`File`] writes to a file and can be queried.
+//! - [`WriterTransport`] queues entries for any [`std::io::Write`].
+//!
+//! Everything public in `winston_transport` is re-exported here, so
+//! implementing [`Transport`], [`Queryable`] or [`Ingestible`], or using
+//! [`Retry`] and [`proxy`], needs no other dependency. HTTP, MongoDB and daily
+//! rotating file transports are separate crates.
+
 use std::{
     fmt::Display,
     io::{self, Write},
@@ -26,6 +37,15 @@ where
     W: Write + Send + 'static,
     L: Display + Send + Sync + 'static,
 {
+    /// Takes ownership of `writer`. Pass the result to the `transport` method
+    /// of [`Logger::builder`](crate::Logger::builder) or to
+    /// [`LoggerTransport::new`]. `L` is then inferred as `FormattedEntry`, the one
+    /// entry type with a [`Transport`] implementation.
+    ///
+    /// The transport's [`MEDIUM`](Transport::MEDIUM) is `Local`, so by default a full
+    /// queue blocks the caller. Each entry is written as one line. The writer is
+    /// flushed only when the logger flushes or closes, so a buffering writer holds
+    /// lines until then. The transport cannot be queried.
     pub fn new(writer: W) -> Self {
         Self {
             writer,
