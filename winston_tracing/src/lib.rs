@@ -5,14 +5,12 @@ pub use reentry::muted_spawner;
 
 use fields::{event_entry, level_name, record_span, span_entry, store_span};
 use logform::{FormatPipeline, FormattedEntry};
+use reentry::MutedTask;
 use std::sync::Arc;
 use tracing::{span, Event, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
-use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn};
+use winston::{Fanout, Formatted, Logger, OverflowPolicy, Queued, Sink, SpawnFn, TransportStats};
 use winston_transport::Transport;
-
-/// Mailbox depth of each transport added with [`DirectLayerBuilder::transport`].
-const DIRECT_QUEUE_CAPACITY: usize = 1024;
 
 /// A lightweight [`tracing_subscriber::Layer`] that routes tracing events
 /// directly into one or more sinks — no [`Logger`] required.
@@ -23,7 +21,7 @@ const DIRECT_QUEUE_CAPACITY: usize = 1024;
 /// worker task, spawned via the `SpawnFn` passed to the builder. The queue
 /// drops the newest entry when full, so the tracing callback never blocks on a
 /// slow transport and one slow transport never delays another. Drops are
-/// counted in [`Queued::stats`].
+/// counted in [`transport_stats`](DirectLayer::transport_stats).
 ///
 /// A sink added with [`sink`](DirectLayerBuilder::sink) is offered every entry
 /// as is; a sink that answers [`Offer::Pending`](winston::Offer::Pending) makes
@@ -59,15 +57,21 @@ const DIRECT_QUEUE_CAPACITY: usize = 1024;
 pub struct DirectLayer {
     sink: Arc<Formatted<Fanout<FormattedEntry>>>,
     has_sinks: bool,
+    queues: Vec<Queued>,
     max_level: LevelFilter,
 }
 
 impl DirectLayer {
+    /// Queue depth of each transport added with
+    /// [`transport`](DirectLayerBuilder::transport).
+    pub const QUEUE_CAPACITY: usize = 1024;
+
     pub fn builder(spawn_fn: SpawnFn) -> DirectLayerBuilder {
         DirectLayerBuilder {
             spawn_fn: muted_spawner(spawn_fn),
             format: None,
             sinks: Vec::new(),
+            queues: Vec::new(),
             max_level: LevelFilter::TRACE,
         }
     }
@@ -76,8 +80,54 @@ impl DirectLayer {
     /// transport and flushed. Clones share the sinks, so keep a clone before
     /// handing the layer to the subscriber.
     pub fn flush(&self) {
-        let _muted = reentry::mute();
-        futures::executor::block_on(self.sink.flush());
+        futures::executor::block_on(self.flush_async());
+    }
+
+    /// Async twin of [`flush`](Self::flush).
+    pub async fn flush_async(&self) {
+        MutedTask::new(self.sink.flush()).await;
+    }
+
+    /// [`flush`](Self::flush), then close every transport and end its worker.
+    /// Events emitted afterwards are discarded.
+    ///
+    /// Call this before the process exits. A subscriber installed with `init`
+    /// is never dropped, so nothing else closes the transports, and entries
+    /// still queued are lost.
+    ///
+    /// ```rust
+    /// use tracing_subscriber::prelude::*;
+    /// use winston::default_spawner;
+    /// use winston_tracing::DirectLayer;
+    ///
+    /// let layer = DirectLayer::builder(default_spawner())
+    ///     .transport(winston::transports::File::builder()
+    ///         .filename(std::env::temp_dir().join("winston-tracing-close.log"))
+    ///         .build())
+    ///     .build();
+    /// tracing_subscriber::registry().with(layer.clone()).init();
+    ///
+    /// tracing::info!("last words");
+    /// layer.close();
+    /// ```
+    ///
+    /// This blocks the calling thread. Where the transports' workers need that
+    /// thread to run, as on a current-thread async runtime, use
+    /// [`close_async`](Self::close_async).
+    pub fn close(&self) {
+        futures::executor::block_on(self.close_async());
+    }
+
+    /// Async twin of [`close`](Self::close).
+    pub async fn close_async(&self) {
+        MutedTask::new(self.sink.close()).await;
+    }
+
+    /// Counters of each transport added with
+    /// [`transport`](DirectLayerBuilder::transport), in the order they were
+    /// added. `dropped_total` counts entries lost to a full queue.
+    pub fn transport_stats(&self) -> Vec<TransportStats> {
+        self.queues.iter().map(Queued::stats).collect()
     }
 }
 
@@ -85,6 +135,7 @@ pub struct DirectLayerBuilder {
     spawn_fn: SpawnFn,
     format: Option<Arc<FormatPipeline>>,
     sinks: Vec<Arc<dyn Sink<FormattedEntry>>>,
+    queues: Vec<Queued>,
     max_level: LevelFilter,
 }
 
@@ -101,21 +152,25 @@ impl DirectLayerBuilder {
 
     /// Add a transport behind its own bounded queue and worker task. Multiple
     /// transports each receive every (post-format) entry.
-    pub fn transport<T>(self, transport: T) -> Self
+    pub fn transport<T>(mut self, transport: T) -> Self
     where
         T: Transport,
     {
         let queued = Queued::new(
             transport,
             &self.spawn_fn,
-            DIRECT_QUEUE_CAPACITY,
+            DirectLayer::QUEUE_CAPACITY,
             OverflowPolicy::DropNewest,
         );
+        self.queues.push(queued.clone());
         self.sink(queued)
     }
 
     /// Add any sink, such as a [`Queued`] with a different overflow policy or a
-    /// [`WriteSink`](winston::WriteSink).
+    /// [`WriteSink`](winston::WriteSink). Keep a clone of a `Queued`, or an
+    /// `Arc` of any other sink, to read its counters.
+    ///
+    /// Give a hand-built `Queued` a [`muted_spawner`].
     pub fn sink<S>(mut self, sink: S) -> Self
     where
         S: Sink<FormattedEntry> + 'static,
@@ -141,6 +196,7 @@ impl DirectLayerBuilder {
         DirectLayer {
             has_sinks: !self.sinks.is_empty(),
             sink: Arc::new(Formatted::new(self.format, Fanout::new(self.sinks))),
+            queues: self.queues,
             max_level: self.max_level,
         }
     }

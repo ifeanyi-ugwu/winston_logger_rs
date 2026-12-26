@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use futures::future::BoxFuture;
 use winston::SpawnFn;
 
 thread_local! {
@@ -42,9 +43,15 @@ impl Drop for Muted {
 }
 
 /// A future whose polls, and drop, run muted.
-struct MutedTask(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+pub(crate) struct MutedTask<'a>(Option<BoxFuture<'a, ()>>);
 
-impl Future for MutedTask {
+impl<'a> MutedTask<'a> {
+    pub(crate) fn new(task: BoxFuture<'a, ()>) -> Self {
+        Self(Some(task))
+    }
+}
+
+impl Future for MutedTask<'_> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -56,7 +63,7 @@ impl Future for MutedTask {
     }
 }
 
-impl Drop for MutedTask {
+impl Drop for MutedTask<'_> {
     fn drop(&mut self) {
         let _muted = mute();
         self.0 = None;
@@ -102,5 +109,5 @@ impl Drop for MutedTask {
 ///     .with(layer.with_filter(filter_fn(|meta| !meta.target().starts_with("hyper"))));
 /// ```
 pub fn muted_spawner(spawn_fn: SpawnFn) -> SpawnFn {
-    Arc::new(move |task| spawn_fn(Box::pin(MutedTask(Some(task)))))
+    Arc::new(move |task| spawn_fn(Box::pin(MutedTask::new(task))))
 }
