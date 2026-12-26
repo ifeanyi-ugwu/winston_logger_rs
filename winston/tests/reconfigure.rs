@@ -195,7 +195,7 @@ fn a_listed_live_transport_keeps_running_and_an_unlisted_one_closes() {
     assert_eq!(kept.log_count(), 1);
     assert_eq!(added.log_count(), 1);
     assert_eq!(unlisted.log_count(), 0);
-    assert_eq!(logger.transport_stats(handle).unwrap().accepted_total, 1);
+    assert_eq!(logger.transport_stats(handle).unwrap().dispatched_total, 1);
     assert!(logger.remove_transport(handle));
 }
 
