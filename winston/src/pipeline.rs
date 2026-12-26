@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     io::Write as _,
+    panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -194,11 +195,13 @@ fn spawn_cooperative_executor(name: String) -> fmpsc::UnboundedSender<SpawnedFut
         .spawn(move || {
             futures::executor::block_on(async move {
                 let mut rx = rx;
-                let mut tasks = futures::stream::FuturesUnordered::<SpawnedFuture>::new();
+                let mut tasks = futures::stream::FuturesUnordered::new();
                 loop {
                     futures::select! {
                         incoming = rx.next() => match incoming {
-                            Some(fut) => tasks.push(fut),
+                            // An unwind out of one future would end the thread
+                            // and every other worker on it.
+                            Some(fut) => tasks.push(AssertUnwindSafe(fut).catch_unwind()),
                             None => break,
                         },
                         _ = tasks.select_next_some() => {},
@@ -218,6 +221,7 @@ fn spawn_cooperative_executor(name: String) -> fmpsc::UnboundedSender<SpawnedFut
 /// per transport. But every worker shares the one thread, so a
 /// transport that performs synchronous blocking I/O inside `poll` stalls every
 /// other task — pick [`default_spawner`] or [`pooled_spawner`] in that case.
+/// A panic in one transport ends that transport only.
 pub fn single_threaded_spawner() -> SpawnFn {
     let tx = spawn_cooperative_executor("winston-executor".into());
     Arc::new(move |fut| {
@@ -233,7 +237,8 @@ pub fn single_threaded_spawner() -> SpawnFn {
 /// transports — while a transport that blocks in `poll` stalls only the tasks
 /// sharing its worker, not all of them (unlike [`single_threaded_spawner`]). The
 /// scalable middle ground: prefer it for loggers with many transports,
-/// especially a mix of blocking and non-blocking sinks.
+/// especially a mix of blocking and non-blocking sinks. A panic in one transport
+/// ends that transport only.
 ///
 /// `n` is clamped to at least 1; a good value is roughly the core count.
 pub fn pooled_spawner(n: usize) -> SpawnFn {
