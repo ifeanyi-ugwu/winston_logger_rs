@@ -11,7 +11,7 @@ use tracing::{
 use tracing_log::NormalizeEvent;
 use tracing_subscriber::{
     layer::Context,
-    registry::{LookupSpan, Scope},
+    registry::{LookupSpan, Scope, SpanRef},
 };
 
 pub(crate) fn level_name(level: &Level) -> &'static str {
@@ -28,7 +28,7 @@ pub(crate) fn level_name(level: &Level) -> &'static str {
 /// and shared by the whole registry, so the first layer to see a span stores
 /// this and the others read it.
 pub(crate) struct SpanData {
-    pub(crate) created: Instant,
+    created: Instant,
     /// A `Vec` rather than a [`Meta`] so that copying one field at a time into
     /// an entry keeps its key borrowed.
     fields: Vec<(MetaKey, Value)>,
@@ -42,7 +42,7 @@ impl SpanData {
         }
     }
 
-    pub(crate) fn copy_into(&self, meta: &mut Meta) {
+    fn copy_into(&self, meta: &mut Meta) {
         for (key, value) in &self.fields {
             if !meta.contains_key(key) {
                 meta.insert(key.clone(), value.clone());
@@ -118,6 +118,31 @@ where
     LogInfo::from_parts(level_name(metadata.level()), message, meta)
 }
 
+/// Build the entry for a span opening or closing: the span's own fields, then
+/// those of the spans around it, then its location. `span` names the enclosing
+/// span, because the message is this span's name.
+pub(crate) fn span_entry<'a, S>(span: &SpanRef<'a, S>, closing: bool) -> LogInfo
+where
+    S: LookupSpan<'a>,
+{
+    let mut meta = Meta::new();
+    if let Some(data) = span.extensions().get::<SpanData>() {
+        data.copy_into(&mut meta);
+        // Added before the enclosing spans' fields: a `duration_ms` recorded
+        // on one of them is not this span's.
+        if closing && !meta.contains_key("duration_ms") {
+            let elapsed = data.created.elapsed().as_nanos() as f64 / 1e6;
+            meta.insert("duration_ms", elapsed.into());
+        }
+    }
+    if let Some(parent) = span.parent() {
+        inherit(&mut meta, parent.scope());
+    }
+    let metadata = span.metadata();
+    add_location(&mut meta, metadata);
+    LogInfo::from_parts(level_name(metadata.level()), metadata.name(), meta)
+}
+
 /// Copy the fields and name of each span in `scope`, innermost first.
 fn inherit<'a, S>(meta: &mut Meta, scope: Scope<'a, S>)
 where
@@ -133,7 +158,7 @@ where
     }
 }
 
-pub(crate) fn add_location(meta: &mut Meta, metadata: &Metadata<'_>) {
+fn add_location(meta: &mut Meta, metadata: &Metadata<'_>) {
     let module_path = metadata
         .module_path()
         .filter(|path| *path != metadata.target());

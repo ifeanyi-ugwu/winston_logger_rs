@@ -3,8 +3,8 @@ mod reentry;
 
 pub use reentry::muted_spawner;
 
-use fields::{add_location, event_entry, level_name, record_span, store_span, SpanData};
-use logform::{FormatPipeline, FormattedEntry, LogInfo, Meta};
+use fields::{event_entry, level_name, record_span, span_entry, store_span};
+use logform::{FormatPipeline, FormattedEntry};
 use std::sync::Arc;
 use tracing::{span, Event, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, layer::Context, registry::LookupSpan, Layer};
@@ -169,13 +169,19 @@ where
     }
 }
 
-/// Controls which span lifecycle transitions emit a [`LogInfo`] entry.
+/// Controls which span lifecycle transitions emit an entry.
 ///
 /// By default nothing is emitted — only tracing events pass through.
 /// Chain [`on_new`](SpanEvents::on_new) and [`on_close`](SpanEvents::on_close)
 /// to opt into the phases you care about.
 ///
-/// `on_close` entries include a `duration_ms` field.
+/// An entry has the span's name as its message and carries the fields of the
+/// span and of the spans around it. `span` names the enclosing span.
+///
+/// `on_close` entries include `duration_ms`, the time from the span's creation
+/// to its close as a fractional number of milliseconds. It counts time the span
+/// spent idle, so for an async task it is the elapsed time, not the busy time.
+/// A `duration_ms` field recorded on the span itself is kept instead.
 ///
 /// # Example
 ///
@@ -246,11 +252,26 @@ impl WinstonLayer {
     }
 
     /// Emit log entries for span lifecycle events.
-    ///
-    /// `on_close` entries include a `duration_ms` field.
     pub fn with_span_events(mut self, config: SpanEvents) -> Self {
         self.span_events = config;
         self
+    }
+
+    fn log_span<S>(&self, id: &span::Id, ctx: &Context<'_, S>, closing: bool)
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        let span = ctx.span(id).expect("span not found, this is a bug");
+        if !self
+            .logger
+            .is_level_enabled(level_name(span.metadata().level()))
+        {
+            return;
+        }
+        let Some(_muted) = reentry::enter() else {
+            return;
+        };
+        self.logger.log(span_entry(&span, closing));
     }
 }
 
@@ -322,19 +343,7 @@ where
         store_span(attrs, id, &ctx);
 
         if self.span_events.new {
-            let Some(_muted) = reentry::enter() else {
-                return;
-            };
-            let mut meta = Meta::new();
-            let span = ctx.span(id).expect("span not found, this is a bug");
-            if let Some(data) = span.extensions().get::<SpanData>() {
-                data.copy_into(&mut meta);
-            }
-            let metadata = attrs.metadata();
-            add_location(&mut meta, metadata);
-            let level = level_name(metadata.level()).to_string();
-            self.logger
-                .log(LogInfo::from_parts(level, metadata.name(), meta));
+            self.log_span(id, &ctx, false);
         }
     }
 
@@ -342,35 +351,10 @@ where
         record_span(id, values, &ctx);
     }
 
-    fn on_close(&self, id: tracing::span::Id, ctx: Context<'_, S>) {
-        if !self.span_events.close {
-            return;
+    fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
+        if self.span_events.close {
+            self.log_span(&id, &ctx, true);
         }
-        let Some(_muted) = reentry::enter() else {
-            return;
-        };
-
-        let span = ctx.span(&id).expect("span not found, this is a bug");
-        let extensions = span.extensions();
-
-        let elapsed_ms = extensions
-            .get::<SpanData>()
-            .map(|data| data.created.elapsed().as_millis() as u64);
-
-        let mut meta = Meta::new();
-        if let Some(data) = extensions.get::<SpanData>() {
-            data.copy_into(&mut meta);
-        }
-
-        if let Some(ms) = elapsed_ms {
-            meta.insert("duration_ms", serde_json::json!(ms));
-        }
-
-        let metadata = span.metadata();
-        add_location(&mut meta, metadata);
-        let level = level_name(metadata.level()).to_string();
-        self.logger
-            .log(LogInfo::from_parts(level, span.name().to_string(), meta));
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
@@ -394,7 +378,7 @@ pub mod prelude {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logform::{FinalizeExt, Format};
+    use logform::{FinalizeExt, Format, LogInfo};
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::prelude::*;
     use winston::default_spawner;
