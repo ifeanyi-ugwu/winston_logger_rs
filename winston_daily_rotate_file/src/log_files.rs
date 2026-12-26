@@ -164,7 +164,7 @@ impl LogFiles {
             let entry = entry?;
             let name = entry.file_name();
             let archive = name.to_str().and_then(|n| n.strip_suffix(PARTIAL_SUFFIX));
-            if archive.is_some_and(|n| self.is_archive_name(n)) {
+            if archive.is_some_and(|n| self.is_archive_name(n)) && !entry.file_type()?.is_dir() {
                 remove_file(entry.path())?;
             }
         }

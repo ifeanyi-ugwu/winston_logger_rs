@@ -141,6 +141,29 @@ fn a_compression_interrupted_by_a_crash_ships_once() {
 }
 
 #[test]
+fn a_directory_named_like_a_partial_archive_does_not_stop_the_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let mut left = vec![today("app.log")];
+    for day in 1..=9 {
+        let log = format!("app.log.2000-01-0{day}");
+        std::fs::write(temp.path().join(&log), line("a")).unwrap();
+        gzip(&temp.path().join(format!("{log}.gz")), &line("a"));
+        left.push(format!("{log}.gz"));
+    }
+    let directory = "app.log.2000-01-05.gz.tmp";
+    std::fs::create_dir(temp.path().join(directory)).unwrap();
+    left.push(directory.to_owned());
+
+    let _transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .build()
+        .unwrap();
+
+    left.sort();
+    assert_eq!(names(temp.path()), left);
+}
+
+#[test]
 fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
     let temp = TempDir::new().unwrap();
     let torn = temp.path().join("app.log.2000-01-01");
