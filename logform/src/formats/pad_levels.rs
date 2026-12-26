@@ -44,7 +44,11 @@ impl Padder {
     }
 
     fn get_longest_level(levels: &HashSet<String>) -> usize {
-        levels.iter().map(|level| level.len()).max().unwrap_or(0)
+        levels
+            .iter()
+            .map(|level| level.chars().count())
+            .max()
+            .unwrap_or(0)
     }
 
     fn padding_for_levels(levels: &HashSet<String>, filler: &str) -> HashMap<String, String> {
@@ -60,7 +64,9 @@ impl Padder {
 
     fn padding_for_level(level: &str, filler: &str, max_length: usize) -> String {
         // A level outside the set can be longer than every level in it.
-        let target_len = (max_length + 1).saturating_sub(level.len()).max(1);
+        let target_len = (max_length + 1)
+            .saturating_sub(level.chars().count())
+            .max(1);
         filler.repeat(target_len).chars().take(target_len).collect()
     }
 }
@@ -95,6 +101,9 @@ impl Format<LogInfo> for Padder {
 ///
 /// A level outside the set is padded to the same column, with at least one filler
 /// character. Colour on the level is ignored when measuring it.
+///
+/// Width is counted in characters, so a wide (CJK) or combining character can
+/// still shift the column.
 pub fn pad_levels() -> Padder {
     Padder::new()
 }
@@ -193,5 +202,29 @@ mod tests {
         assert_eq!(result_info.message, "-----Custom filler message");
         assert_eq!(result_error.message, "----Error message");
         assert_eq!(result_critical.message, "-Critical issue");
+    }
+
+    fn assert_padded(levels: &[&str], expected: &[(&str, &str)]) {
+        let padder = Padder::new()
+            .with_levels(levels.iter().copied())
+            .with_filler("-");
+        for (level, message) in expected {
+            let out = padder.transform(LogInfo::new(*level, "m")).unwrap();
+            assert_eq!(out.message, *message, "{level}");
+        }
+    }
+
+    #[test]
+    fn width_is_counted_in_characters() {
+        assert_padded(
+            &["été", "info", "error"],
+            &[
+                ("été", "---m"),
+                ("info", "--m"),
+                ("error", "-m"),
+                ("dé", "----m"),
+            ],
+        );
+        assert_padded(&["ééé", "info"], &[("info", "-m"), ("ééé", "--m")]);
     }
 }
