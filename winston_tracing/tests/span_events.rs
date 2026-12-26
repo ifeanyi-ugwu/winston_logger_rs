@@ -76,3 +76,16 @@ fn a_duration_is_the_closing_spans_own() {
     assert_eq!(entries[1].message, "outer");
     assert_eq!(entries[1].meta["duration_ms"], "recorded");
 }
+
+#[test]
+fn a_spans_location_wins_over_inherited_fields_but_not_its_own() {
+    let entries = entries_from("info", SpanEvents::default().on_new(), || {
+        let outer = tracing::info_span!("outer", file = "photo.png");
+        let _outer = outer.enter();
+        tracing::info_span!("inner");
+    });
+
+    assert_eq!(entries[0].meta["file"], "photo.png");
+    assert_eq!(entries[1].message, "inner");
+    assert_eq!(entries[1].meta["file"], file!());
+}

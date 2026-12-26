@@ -88,9 +88,10 @@ where
     }
 }
 
-/// Build the entry for an event: its own fields, then those of the spans it is
-/// in, then its location. A key already present is kept, so the closest scope
-/// wins.
+/// Build the entry for an event: its own fields, then its location, then the
+/// fields of the spans it is in, innermost first. A key already present is
+/// kept, so a span's `file` or `target` does not hide where the event was
+/// emitted.
 pub(crate) fn event_entry<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> LogInfo
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -110,17 +111,17 @@ where
             meta.insert(unreserved(key), value);
         }
     }));
+    let metadata = from_log.as_ref().unwrap_or(event.metadata());
+    add_location(&mut meta, metadata);
     if let Some(scope) = ctx.event_scope(event) {
         inherit(&mut meta, scope);
     }
-    let metadata = from_log.as_ref().unwrap_or(event.metadata());
-    add_location(&mut meta, metadata);
     LogInfo::from_parts(level_name(metadata.level()), message, meta)
 }
 
 /// Build the entry for a span opening or closing: the span's own fields, then
-/// those of the spans around it, then its location. `span` names the enclosing
-/// span, because the message is this span's name.
+/// its location, then the fields of the spans around it. `span` names the
+/// enclosing span, because the message is this span's name.
 pub(crate) fn span_entry<'a, S>(span: &SpanRef<'a, S>, closing: bool) -> LogInfo
 where
     S: LookupSpan<'a>,
@@ -135,11 +136,11 @@ where
             meta.insert("duration_ms", elapsed.into());
         }
     }
+    let metadata = span.metadata();
+    add_location(&mut meta, metadata);
     if let Some(parent) = span.parent() {
         inherit(&mut meta, parent.scope());
     }
-    let metadata = span.metadata();
-    add_location(&mut meta, metadata);
     LogInfo::from_parts(level_name(metadata.level()), metadata.name(), meta)
 }
 

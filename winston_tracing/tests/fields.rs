@@ -45,16 +45,27 @@ fn a_custom_target_keeps_the_module_path() {
 }
 
 #[test]
-fn recorded_fields_win_over_the_location() {
+fn an_events_own_fields_win_over_its_location() {
     let entry = entry_from(|| {
-        let span = tracing::info_span!("upload", target = "s3");
-        let _entered = span.enter();
-        tracing::info!(file = "photo.png", line = 3, "stored");
+        tracing::info!(file = "photo.png", line = 3, target = "s3", "stored");
     });
 
     assert_eq!(entry.meta["file"], "photo.png");
     assert_eq!(entry.meta["line"], 3);
     assert_eq!(entry.meta["target"], "s3");
+}
+
+#[test]
+fn an_events_location_wins_over_inherited_fields() {
+    let entry = entry_from(|| {
+        let span = tracing::info_span!("upload", file = "photo.png", target = "s3", line = 0);
+        let _entered = span.enter();
+        tracing::info!("stored");
+    });
+
+    assert_eq!(entry.meta["file"], file!());
+    assert_eq!(entry.meta["target"], module_path!());
+    assert_ne!(entry.meta["line"], 0);
 }
 
 #[test]
