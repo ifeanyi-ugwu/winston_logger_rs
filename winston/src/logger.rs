@@ -1013,7 +1013,7 @@ impl<'kvs> log::kv::Visitor<'kvs> for KeyValueCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logger_options::LoggerOptions;
+    use crate::{logger_options::LoggerOptions, test_support::finishes};
     use futures::StreamExt;
     use logform::{FinalizeExt, FormattedEntry};
     use std::sync::{Arc, Mutex};
@@ -1100,40 +1100,46 @@ mod tests {
 
     #[test]
     fn test_add_transport() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
 
-        let handle = logger.add_transport(transport);
+            let handle = logger.add_transport(transport);
 
-        {
-            let state = logger.core.routing();
-            assert_eq!(state.routes.len(), 1);
-        }
+            {
+                let state = logger.core.routing();
+                assert_eq!(state.routes.len(), 1);
+            }
 
-        assert!(logger.remove_transport(handle));
+            assert!(logger.remove_transport(handle));
+        });
     }
 
     #[test]
     fn test_add_multiple_transports() {
-        let logger = Logger::new(None);
+        finishes(|| {
+            let logger = Logger::new(None);
 
-        let handle1 = logger.add_transport(TestTransport::new());
-        let handle2 = logger.add_transport(TestTransport::new());
+            let handle1 = logger.add_transport(TestTransport::new());
+            let handle2 = logger.add_transport(TestTransport::new());
 
-        let state = logger.core.routing();
-        assert_eq!(state.routes.len(), 2);
-        assert_ne!(handle1, handle2);
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 2);
+            assert_ne!(handle1, handle2);
+        });
     }
 
     #[test]
     fn test_remove_transport() {
-        let logger = Logger::new(None);
-        let handle = logger.add_transport(TestTransport::new());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let handle = logger.add_transport(TestTransport::new());
 
-        assert!(logger.remove_transport(handle));
+            assert!(logger.remove_transport(handle));
 
-        let state = logger.core.routing();
-        assert!(state.routes.is_empty());
+            let state = logger.core.routing();
+            assert!(state.routes.is_empty());
+        });
     }
 
     #[test]
@@ -1145,11 +1151,13 @@ mod tests {
 
     #[test]
     fn test_remove_transport_twice() {
-        let logger = Logger::new(None);
-        let handle = logger.add_transport(TestTransport::new());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let handle = logger.add_transport(TestTransport::new());
 
-        assert!(logger.remove_transport(handle));
-        assert!(!logger.remove_transport(handle));
+            assert!(logger.remove_transport(handle));
+            assert!(!logger.remove_transport(handle));
+        });
     }
 
     // --- Two-pass format composition (ADR 0008) ---
@@ -1195,29 +1203,31 @@ mod tests {
 
     #[test]
     fn test_global_transform_composes_into_transport_format() {
-        // Compose, not replace: a transport with its own format still receives
-        // the global transform's effect.
-        let transport = TestTransport::new();
-        let lt = LoggerTransport::new(transport.clone())
-            .with_format(Stamp("t", "transport").into_pipeline());
-        let logger = Logger::builder()
-            .format(Stamp("g", "global").into_pipeline())
-            .transport(lt)
-            .build();
+        finishes(|| {
+            // Compose, not replace: a transport with its own format still receives
+            // the global transform's effect.
+            let transport = TestTransport::new();
+            let lt = LoggerTransport::new(transport.clone())
+                .with_format(Stamp("t", "transport").into_pipeline());
+            let logger = Logger::builder()
+                .format(Stamp("g", "global").into_pipeline())
+                .transport(lt)
+                .build();
 
-        logger.log(LogInfo::new("info", "hello"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "hello"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(
-            logs[0].meta.get("g").and_then(|v| v.as_str()),
-            Some("global")
-        );
-        assert_eq!(
-            logs[0].meta.get("t").and_then(|v| v.as_str()),
-            Some("transport")
-        );
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(
+                logs[0].meta.get("g").and_then(|v| v.as_str()),
+                Some("global")
+            );
+            assert_eq!(
+                logs[0].meta.get("t").and_then(|v| v.as_str()),
+                Some("transport")
+            );
+        });
     }
 
     struct Relevel(&'static str);
@@ -1231,292 +1241,320 @@ mod tests {
 
     #[test]
     fn test_level_gate_reads_the_level_before_global_transforms() {
-        let transport = TestTransport::new();
-        let logger = Logger::builder()
-            .level("info")
-            .format(Relevel("debug").into_pipeline())
-            .transport(transport.clone())
-            .build();
+        finishes(|| {
+            let transport = TestTransport::new();
+            let logger = Logger::builder()
+                .level("info")
+                .format(Relevel("debug").into_pipeline())
+                .transport(transport.clone())
+                .build();
 
-        logger.log(LogInfo::new("error", "hello"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("error", "hello"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "debug");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, "debug");
+        });
     }
 
     #[test]
     fn test_global_transform_runs_once_across_transports() {
-        // Layer 1 dedup: the global transform runs once per log(), not once per
-        // transport — so a non-deterministic global transform stays consistent.
-        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let t1 = TestTransport::new();
-        let t2 = TestTransport::new();
-        let logger = Logger::builder()
-            .format(CountingTransform(counter.clone()).into_pipeline())
-            .transport(t1.clone())
-            .transport(t2.clone())
-            .build();
+        finishes(|| {
+            // Layer 1 dedup: the global transform runs once per log(), not once per
+            // transport — so a non-deterministic global transform stays consistent.
+            let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let t1 = TestTransport::new();
+            let t2 = TestTransport::new();
+            let logger = Logger::builder()
+                .format(CountingTransform(counter.clone()).into_pipeline())
+                .transport(t1.clone())
+                .transport(t2.clone())
+                .build();
 
-        logger.log(LogInfo::new("info", "hello"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "hello"));
+            logger.flush().unwrap();
 
-        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(t1.get_logs().len(), 1);
-        assert_eq!(t2.get_logs().len(), 1);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(t1.get_logs().len(), 1);
+            assert_eq!(t2.get_logs().len(), 1);
+        });
     }
 
     #[test]
     fn test_transforms_only_transport_keeps_global_transforms_drops_global_finalizer() {
-        // The structured-sink rule (the ⚠ cell): a transforms-only transport
-        // format over a global WITH a finalizer keeps the global transforms but
-        // drops the global finalizer (transport-authoritative), so `rendered` is
-        // None.
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let lt = LoggerTransport::new(CapturingSink {
-            entries: captured.clone(),
-        })
-        .with_format(Stamp("t", "transport").into_pipeline());
-        let logger = Logger::builder()
-            .format(Stamp("g", "global").finalize(logform::json()))
-            .transport(lt)
-            .build();
+        finishes(|| {
+            // The structured-sink rule (the ⚠ cell): a transforms-only transport
+            // format over a global WITH a finalizer keeps the global transforms but
+            // drops the global finalizer (transport-authoritative), so `rendered` is
+            // None.
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let lt = LoggerTransport::new(CapturingSink {
+                entries: captured.clone(),
+            })
+            .with_format(Stamp("t", "transport").into_pipeline());
+            let logger = Logger::builder()
+                .format(Stamp("g", "global").finalize(logform::json()))
+                .transport(lt)
+                .build();
 
-        logger.log(LogInfo::new("info", "hello"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "hello"));
+            logger.flush().unwrap();
 
-        let entries = captured.lock().unwrap();
-        assert_eq!(entries.len(), 1);
-        let (info, rendered) = &entries[0];
-        assert_eq!(info.meta.get("g").and_then(|v| v.as_str()), Some("global"));
-        assert_eq!(
-            info.meta.get("t").and_then(|v| v.as_str()),
-            Some("transport")
-        );
-        assert!(
-            rendered.is_none(),
-            "structured-sink rule: the global finalizer must be dropped"
-        );
+            let entries = captured.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            let (info, rendered) = &entries[0];
+            assert_eq!(info.meta.get("g").and_then(|v| v.as_str()), Some("global"));
+            assert_eq!(
+                info.meta.get("t").and_then(|v| v.as_str()),
+                Some("transport")
+            );
+            assert!(
+                rendered.is_none(),
+                "structured-sink rule: the global finalizer must be dropped"
+            );
+        });
     }
 
     #[test]
     fn test_pooled_spawner_delivers_across_transports() {
-        // A logger on the bounded-pool spawner still fans out to every transport.
-        let t1 = TestTransport::new();
-        let t2 = TestTransport::new();
-        let opts = LoggerOptions::new()
-            .transport(t1.clone())
-            .transport(t2.clone());
-        let logger = Logger::new_with_spawner(Some(opts), crate::pooled_spawner(2));
+        finishes(|| {
+            // A logger on the bounded-pool spawner still fans out to every transport.
+            let t1 = TestTransport::new();
+            let t2 = TestTransport::new();
+            let opts = LoggerOptions::new()
+                .transport(t1.clone())
+                .transport(t2.clone());
+            let logger = Logger::new_with_spawner(Some(opts), crate::pooled_spawner(2));
 
-        logger.log(LogInfo::new("info", "pooled"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "pooled"));
+            logger.flush().unwrap();
 
-        assert_eq!(t1.get_logs().len(), 1);
-        assert_eq!(t2.get_logs().len(), 1);
+            assert_eq!(t1.get_logs().len(), 1);
+            assert_eq!(t2.get_logs().len(), 1);
+        });
     }
 
     #[test]
     fn test_transport_builder() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
 
-        let handle = logger
-            .transport(transport.clone())
-            .with_level("error")
-            .add();
+            let handle = logger
+                .transport(transport.clone())
+                .with_level("error")
+                .add();
 
-        logger.log(LogInfo::new("info", "Should be filtered"));
-        logger.log(LogInfo::new("error", "Should pass"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Should be filtered"));
+            logger.log(LogInfo::new("error", "Should pass"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "error");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, "error");
 
-        assert!(logger.remove_transport(handle));
+            assert!(logger.remove_transport(handle));
+        });
     }
 
     #[test]
     fn test_level_filtering_blocks_lower_severity() {
-        let logger = Logger::new(Some(LoggerOptions::new().level("warn")));
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(Some(LoggerOptions::new().level("warn")));
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", "Should be filtered"));
-        logger.log(LogInfo::new("debug", "Should be filtered"));
-        logger.log(LogInfo::new("warn", "Should pass"));
-        logger.log(LogInfo::new("error", "Should pass"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Should be filtered"));
+            logger.log(LogInfo::new("debug", "Should be filtered"));
+            logger.log(LogInfo::new("warn", "Should pass"));
+            logger.log(LogInfo::new("error", "Should pass"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 2);
-        assert_eq!(logs[0].level, "warn");
-        assert_eq!(logs[1].level, "error");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[0].level, "warn");
+            assert_eq!(logs[1].level, "error");
+        });
     }
 
     #[test]
     fn test_level_filtering_with_trace() {
-        let logger = Logger::new(Some(LoggerOptions::new().level("trace")));
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(Some(LoggerOptions::new().level("trace")));
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("trace", "Should pass"));
-        logger.log(LogInfo::new("debug", "Should pass"));
-        logger.log(LogInfo::new("info", "Should pass"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("trace", "Should pass"));
+            logger.log(LogInfo::new("debug", "Should pass"));
+            logger.log(LogInfo::new("info", "Should pass"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 3);
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 3);
+        });
     }
 
     #[test]
     fn test_transport_specific_level() {
-        let logger = Logger::new(Some(
-            LoggerOptions::new()
-                .level("trace")
-                .format(logform::passthrough().into_pipeline()),
-        ));
+        finishes(|| {
+            let logger = Logger::new(Some(
+                LoggerOptions::new()
+                    .level("trace")
+                    .format(logform::passthrough().into_pipeline()),
+            ));
 
-        let transport = TestTransport::new();
-        let _handle = logger
-            .transport(transport.clone())
-            .with_level("error")
-            .add();
+            let transport = TestTransport::new();
+            let _handle = logger
+                .transport(transport.clone())
+                .with_level("error")
+                .add();
 
-        logger.log(LogInfo::new("info", "Filtered by transport"));
-        logger.log(LogInfo::new("error", "Passes transport filter"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Filtered by transport"));
+            logger.log(LogInfo::new("error", "Passes transport filter"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "error");
-        assert_eq!(logs[0].message, "Passes transport filter");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, "error");
+            assert_eq!(logs[0].message, "Passes transport filter");
+        });
     }
 
     #[test]
     fn test_log_after_close_is_discarded_not_buffered() {
-        let logger = Logger::new(None);
-        logger.add_transport(TestTransport::new());
-        logger.close();
+        finishes(|| {
+            let logger = Logger::new(None);
+            logger.add_transport(TestTransport::new());
+            logger.close();
 
-        logger.log(LogInfo::new("info", "after close"));
-        logger.logi(LogInfo::new("info", "after close, unfiltered"));
+            logger.log(LogInfo::new("info", "after close"));
+            logger.logi(LogInfo::new("info", "after close, unfiltered"));
 
-        assert_eq!(
-            logger.core.buffer.lock().unwrap().len(),
-            0,
-            "entries logged after close accumulate in the no-transport buffer"
-        );
+            assert_eq!(
+                logger.core.buffer.lock().unwrap().len(),
+                0,
+                "entries logged after close accumulate in the no-transport buffer"
+            );
+        });
     }
 
     #[test]
     fn test_prefilter_admits_level_for_transport_without_level() {
-        // No global level: a transport without its own level takes every entry,
-        // even when a sibling transport is restricted to `error`.
-        let options = LoggerOptions {
-            levels: Some(crate::logger_levels::LoggerLevels::default()),
-            level: None,
-            format: None,
-            transports: Some(Vec::new()),
-        };
-        let logger = Logger::new(Some(options));
-        let restricted = TestTransport::new();
-        let open = TestTransport::new();
-        logger
-            .transport(restricted.clone())
-            .with_level("error")
-            .add();
-        logger.add_transport(open.clone());
+        finishes(|| {
+            // No global level: a transport without its own level takes every entry,
+            // even when a sibling transport is restricted to `error`.
+            let options = LoggerOptions {
+                levels: Some(crate::logger_levels::LoggerLevels::default()),
+                level: None,
+                format: None,
+                transports: Some(Vec::new()),
+            };
+            let logger = Logger::new(Some(options));
+            let restricted = TestTransport::new();
+            let open = TestTransport::new();
+            logger
+                .transport(restricted.clone())
+                .with_level("error")
+                .add();
+            logger.add_transport(open.clone());
 
-        logger.log(LogInfo::new("info", "hello"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "hello"));
+            logger.flush().unwrap();
 
-        assert_eq!(restricted.get_logs().len(), 0);
-        assert_eq!(
-            open.get_logs().len(),
-            1,
-            "pre-filter rejected an entry the level-less transport accepts"
-        );
+            assert_eq!(restricted.get_logs().len(), 0);
+            assert_eq!(
+                open.get_logs().len(),
+                1,
+                "pre-filter rejected an entry the level-less transport accepts"
+            );
+        });
     }
 
     #[test]
     fn test_empty_message_handling() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", ""));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", ""));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 0);
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 0);
+        });
     }
 
     #[test]
     fn test_configure_updates_level() {
-        let logger = Logger::new(Some(LoggerOptions::new().level("error")));
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(Some(LoggerOptions::new().level("error")));
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("warn", "Should be filtered"));
-        logger.flush().unwrap();
-        assert_eq!(transport.get_logs().len(), 0);
+            logger.log(LogInfo::new("warn", "Should be filtered"));
+            logger.flush().unwrap();
+            assert_eq!(transport.get_logs().len(), 0);
 
-        logger.configure(Some(LoggerOptions::new().level("debug")));
-        logger.add_transport(transport.clone());
+            logger.configure(Some(LoggerOptions::new().level("debug")));
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("warn", "Should pass now"));
-        logger.flush().unwrap();
-        assert_eq!(transport.get_logs().len(), 1);
+            logger.log(LogInfo::new("warn", "Should pass now"));
+            logger.flush().unwrap();
+            assert_eq!(transport.get_logs().len(), 1);
+        });
     }
 
     #[test]
     fn test_configure_clears_transports() {
-        let logger = Logger::new(None);
-        logger.add_transport(TestTransport::new());
+        finishes(|| {
+            let logger = Logger::new(None);
+            logger.add_transport(TestTransport::new());
 
-        let state = logger.core.routing();
-        assert_eq!(state.routes.len(), 1);
-        drop(state);
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 1);
+            drop(state);
 
-        logger.configure(Some(LoggerOptions::new()));
+            logger.configure(Some(LoggerOptions::new()));
 
-        let state = logger.core.routing();
-        assert!(state.routes.is_empty());
+            let state = logger.core.routing();
+            assert!(state.routes.is_empty());
+        });
     }
 
     #[test]
     fn test_configure_transports_none_preserves_live_slots() {
-        let logger = Logger::new(Some(LoggerOptions::new().level("info")));
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(Some(LoggerOptions::new().level("info")));
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", "before configure"));
-        logger.flush().unwrap();
-        assert_eq!(transport.get_logs().len(), 1);
+            logger.log(LogInfo::new("info", "before configure"));
+            logger.flush().unwrap();
+            assert_eq!(transport.get_logs().len(), 1);
 
-        // transports: None → preserve existing transport, only change the level.
-        logger.configure(Some(LoggerOptions {
-            level: Some("warn".to_string()),
-            transports: None,
-            format: None,
-            levels: None,
-        }));
+            // transports: None → preserve existing transport, only change the level.
+            logger.configure(Some(LoggerOptions {
+                level: Some("warn".to_string()),
+                transports: None,
+                format: None,
+                levels: None,
+            }));
 
-        // "info" should now be filtered by the new level.
-        logger.log(LogInfo::new("info", "filtered after configure"));
-        logger.log(LogInfo::new("warn", "passes after configure"));
-        logger.flush().unwrap();
+            // "info" should now be filtered by the new level.
+            logger.log(LogInfo::new("info", "filtered after configure"));
+            logger.log(LogInfo::new("warn", "passes after configure"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(
-            logs.len(),
-            2,
-            "transport should still be live and received warn"
-        );
-        assert_eq!(logs[1].level, "warn");
+            let logs = transport.get_logs();
+            assert_eq!(
+                logs.len(),
+                2,
+                "transport should still be live and received warn"
+            );
+            assert_eq!(logs[1].level, "warn");
+        });
     }
 
     #[test]
@@ -1527,25 +1565,29 @@ mod tests {
 
     #[test]
     fn test_flush_with_transport() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", "Test"));
-        assert!(logger.flush().is_ok());
-        assert_eq!(transport.get_logs().len(), 1);
+            logger.log(LogInfo::new("info", "Test"));
+            assert!(logger.flush().is_ok());
+            assert_eq!(transport.get_logs().len(), 1);
+        });
     }
 
     #[test]
     fn test_close_flushes_logs() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", "Test"));
-        logger.close();
+            logger.log(LogInfo::new("info", "Test"));
+            logger.close();
 
-        assert_eq!(transport.get_logs().len(), 1);
+            assert_eq!(transport.get_logs().len(), 1);
+        });
     }
 
     #[test]
@@ -1562,42 +1604,46 @@ mod tests {
 
     #[test]
     fn test_buffer_processed_when_transport_added() {
-        let logger = Logger::builder()
-            .format(logform::passthrough().into_pipeline())
-            .build();
+        finishes(|| {
+            let logger = Logger::builder()
+                .format(logform::passthrough().into_pipeline())
+                .build();
 
-        logger.log(LogInfo::new("info", "Buffered"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Buffered"));
+            logger.flush().unwrap();
 
-        let buffer = logger.core.buffer.lock().unwrap();
-        assert_eq!(buffer.len(), 1);
-        drop(buffer);
+            let buffer = logger.core.buffer.lock().unwrap();
+            assert_eq!(buffer.len(), 1);
+            drop(buffer);
 
-        let transport = TestTransport::new();
-        logger.add_transport(transport.clone());
+            let transport = TestTransport::new();
+            logger.add_transport(transport.clone());
 
-        logger.log(LogInfo::new("info", "Direct"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Direct"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 2);
-        assert_eq!(logs[0].message, "Buffered");
-        assert_eq!(logs[1].message, "Direct");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[0].message, "Buffered");
+            assert_eq!(logs[1].message, "Direct");
+        });
     }
 
     #[test]
     fn test_query_returns_results() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
-        logger.add_transport(crate::LoggerTransport::queryable(transport));
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
+            logger.add_transport(crate::LoggerTransport::queryable(transport));
 
-        logger.log(LogInfo::new("info", "Test message"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Test message"));
+            logger.flush().unwrap();
 
-        let query = LogQuery::new();
-        let results = futures::executor::block_on(logger.query(&query));
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].result.as_ref().unwrap().len(), 1);
+            let query = LogQuery::new();
+            let results = futures::executor::block_on(logger.query(&query));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].result.as_ref().unwrap().len(), 1);
+        });
     }
 
     #[test]
@@ -1610,140 +1656,156 @@ mod tests {
 
     #[test]
     fn test_multiple_handles_different_transports() {
-        let logger = Logger::new(None);
+        finishes(|| {
+            let logger = Logger::new(None);
 
-        let transport1 = TestTransport::new();
-        let transport2 = TestTransport::new();
+            let transport1 = TestTransport::new();
+            let transport2 = TestTransport::new();
 
-        let handle1 = logger.add_transport(transport1.clone());
-        let handle2 = logger.add_transport(transport2.clone());
+            let handle1 = logger.add_transport(transport1.clone());
+            let handle2 = logger.add_transport(transport2.clone());
 
-        logger.log(LogInfo::new("info", "Test"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Test"));
+            logger.flush().unwrap();
 
-        assert_eq!(transport1.get_logs().len(), 1);
-        assert_eq!(transport2.get_logs().len(), 1);
+            assert_eq!(transport1.get_logs().len(), 1);
+            assert_eq!(transport2.get_logs().len(), 1);
 
-        assert!(logger.remove_transport(handle1));
+            assert!(logger.remove_transport(handle1));
 
-        logger.log(LogInfo::new("info", "Test2"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Test2"));
+            logger.flush().unwrap();
 
-        assert_eq!(transport1.get_logs().len(), 1);
-        assert_eq!(transport2.get_logs().len(), 2);
+            assert_eq!(transport1.get_logs().len(), 1);
+            assert_eq!(transport2.get_logs().len(), 2);
 
-        assert!(logger.remove_transport(handle2));
+            assert!(logger.remove_transport(handle2));
+        });
     }
 
     #[test]
     fn test_transport_accepts_raw_transport() {
-        let logger = Logger::builder().transport(TestTransport::new()).build();
-        let state = logger.core.routing();
-        assert_eq!(state.routes.len(), 1);
+        finishes(|| {
+            let logger = Logger::builder().transport(TestTransport::new()).build();
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 1);
+        });
     }
 
     #[test]
     fn test_transport_accepts_preconfigured_logger_transport() {
-        let transport = TestTransport::new();
+        finishes(|| {
+            let transport = TestTransport::new();
 
-        let configured = LoggerTransport::new(transport.clone())
-            .with_level("error".to_owned())
-            .with_format(logform::passthrough().into_pipeline());
+            let configured = LoggerTransport::new(transport.clone())
+                .with_level("error".to_owned())
+                .with_format(logform::passthrough().into_pipeline());
 
-        let logger = Logger::builder().transport(configured).build();
+            let logger = Logger::builder().transport(configured).build();
 
-        logger.log(LogInfo::new("info", "Should be filtered"));
-        logger.log(LogInfo::new("error", "Should pass"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Should be filtered"));
+            logger.log(LogInfo::new("error", "Should pass"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "error");
-        assert_eq!(logs[0].message, "Should pass");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, "error");
+            assert_eq!(logs[0].message, "Should pass");
+        });
     }
 
     #[test]
     fn test_add_transport_with_raw_transport() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
 
-        let handle = logger.add_transport(transport.clone());
+            let handle = logger.add_transport(transport.clone());
 
-        {
-            let state = logger.core.routing();
-            assert_eq!(state.routes.len(), 1);
-        }
+            {
+                let state = logger.core.routing();
+                assert_eq!(state.routes.len(), 1);
+            }
 
-        logger.log(LogInfo::new("info", "Test"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Test"));
+            logger.flush().unwrap();
 
-        assert_eq!(transport.get_logs().len(), 1);
-        assert!(logger.remove_transport(handle));
+            assert_eq!(transport.get_logs().len(), 1);
+            assert!(logger.remove_transport(handle));
+        });
     }
 
     #[test]
     fn test_add_transport_with_preconfigured_logger_transport() {
-        let logger = Logger::new(None);
-        let transport = TestTransport::new();
+        finishes(|| {
+            let logger = Logger::new(None);
+            let transport = TestTransport::new();
 
-        let configured = LoggerTransport::new(transport.clone()).with_level("error".to_owned());
-        let handle = logger.add_transport(configured);
+            let configured = LoggerTransport::new(transport.clone()).with_level("error".to_owned());
+            let handle = logger.add_transport(configured);
 
-        logger.log(LogInfo::new("info", "Should be filtered"));
-        logger.log(LogInfo::new("error", "Should pass"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "Should be filtered"));
+            logger.log(LogInfo::new("error", "Should pass"));
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].level, "error");
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, "error");
 
-        assert!(logger.remove_transport(handle));
+            assert!(logger.remove_transport(handle));
+        });
     }
 
     #[test]
     fn test_builder_transports_accepts_iterable() {
-        let logger = Logger::builder()
-            .transports(vec![TestTransport::new(), TestTransport::new()])
-            .build();
+        finishes(|| {
+            let logger = Logger::builder()
+                .transports(vec![TestTransport::new(), TestTransport::new()])
+                .build();
 
-        let state = logger.core.routing();
-        assert_eq!(state.routes.len(), 2);
+            let state = logger.core.routing();
+            assert_eq!(state.routes.len(), 2);
+        });
     }
 
     /// Verifies query aggregates entries across multiple registered transports.
     #[test]
     fn test_query_aggregates_multiple_transports() {
-        let logger = Logger::new(None);
-        let t1 = TestTransport::new();
-        let t2 = TestTransport::new();
-        logger.add_transport(crate::LoggerTransport::queryable(t1.clone()));
-        logger.add_transport(crate::LoggerTransport::queryable(t2.clone()));
+        finishes(|| {
+            let logger = Logger::new(None);
+            let t1 = TestTransport::new();
+            let t2 = TestTransport::new();
+            logger.add_transport(crate::LoggerTransport::queryable(t1.clone()));
+            logger.add_transport(crate::LoggerTransport::queryable(t2.clone()));
 
-        logger.log(LogInfo::new("info", "first"));
-        logger.log(LogInfo::new("info", "second"));
-        logger.flush().unwrap();
+            logger.log(LogInfo::new("info", "first"));
+            logger.log(LogInfo::new("info", "second"));
+            logger.flush().unwrap();
 
-        let results = futures::executor::block_on(logger.query(&LogQuery::new()))
-            .into_iter()
-            .flat_map(|r| r.result.unwrap())
-            .collect::<Vec<_>>();
-        // Each transport saw both entries; query drains both sources.
-        assert_eq!(results.len(), 4);
+            let results = futures::executor::block_on(logger.query(&LogQuery::new()))
+                .into_iter()
+                .flat_map(|r| r.result.unwrap())
+                .collect::<Vec<_>>();
+            // Each transport saw both entries; query drains both sources.
+            assert_eq!(results.len(), 4);
+        });
     }
 
     #[test]
     fn test_transport_stats_counts_dispatched() {
-        let logger = Logger::new(None);
-        let handle = logger.add_transport(TestTransport::new());
+        finishes(|| {
+            let logger = Logger::new(None);
+            let handle = logger.add_transport(TestTransport::new());
 
-        for i in 0..5 {
-            logger.log(LogInfo::new("info", format!("msg {}", i)));
-        }
-        logger.flush().unwrap();
+            for i in 0..5 {
+                logger.log(LogInfo::new("info", format!("msg {}", i)));
+            }
+            logger.flush().unwrap();
 
-        let stats = logger.transport_stats(handle).expect("stats present");
-        assert_eq!(stats.dispatched_total, 5);
-        assert_eq!(stats.dropped_total, 0);
+            let stats = logger.transport_stats(handle).expect("stats present");
+            assert_eq!(stats.dispatched_total, 5);
+            assert_eq!(stats.dropped_total, 0);
+        });
     }
 
     #[test]
@@ -1786,68 +1848,70 @@ mod tests {
 
     #[test]
     fn test_subscribe_backpressure_emits_saturated_then_recovered() {
-        let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
-        let transport = PermittedTransport { permits };
+        finishes(|| {
+            let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
+            let transport = PermittedTransport { permits };
 
-        let lt = LoggerTransport::new(transport)
-            .with_queue_capacity(4)
-            .with_overflow_policy(OverflowPolicy::Block);
-        let logger = Logger::builder().transport(lt).build();
-        let lt_handle = logger.core.routing().routes[0].handle;
+            let lt = LoggerTransport::new(transport)
+                .with_queue_capacity(4)
+                .with_overflow_policy(OverflowPolicy::Block);
+            let logger = Logger::builder().transport(lt).build();
+            let lt_handle = logger.core.routing().routes[0].handle;
 
-        // PermitGuard declared after logger → drops first on panic/exit,
-        // unblocking the sink so logger Drop's close completes.
-        let _permit_guard = PermitGuard(permit_tx.clone());
+            // PermitGuard declared after logger → drops first on panic/exit,
+            // unblocking the sink so logger Drop's close completes.
+            let _permit_guard = PermitGuard(permit_tx.clone());
 
-        let mut events = logger.subscribe_backpressure();
+            let mut events = logger.subscribe_backpressure();
 
-        // Block-policy with sustained slow sink: producer parks once the
-        // mailbox fills. Run logs in a worker thread so the test can keep
-        // observing.
-        let logger_for_producer = Arc::new(logger);
-        let worker_logger = Arc::clone(&logger_for_producer);
-        let producer = std::thread::spawn(move || {
-            for i in 0..256 {
-                worker_logger
-                    .as_ref()
-                    .log(LogInfo::new("info", format!("msg {}", i)));
+            // Block-policy with sustained slow sink: producer parks once the
+            // mailbox fills. Run logs in a worker thread so the test can keep
+            // observing.
+            let logger_for_producer = Arc::new(logger);
+            let worker_logger = Arc::clone(&logger_for_producer);
+            let producer = std::thread::spawn(move || {
+                for i in 0..256 {
+                    worker_logger
+                        .as_ref()
+                        .log(LogInfo::new("info", format!("msg {}", i)));
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            let mut after_fill = Vec::new();
+            while let Ok(Some(ev)) = events.try_next() {
+                after_fill.push(ev);
             }
+            let stats = logger_for_producer.transport_stats(lt_handle);
+            assert!(
+                after_fill
+                    .iter()
+                    .any(|e| matches!(e, BackpressureEvent::Saturated { .. })),
+                "expected Saturated; events={:?} stats={:?}",
+                after_fill,
+                stats
+            );
+
+            // Recovery phase: send enough permits to drain everything, then
+            // give the pipeline time to flush.
+            for _ in 0..512 {
+                let _ = permit_tx.unbounded_send(());
+            }
+            let _ = producer.join();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            let mut after_recovery = Vec::new();
+            while let Ok(Some(ev)) = events.try_next() {
+                after_recovery.push(ev);
+            }
+            assert!(
+                after_recovery
+                    .iter()
+                    .any(|e| matches!(e, BackpressureEvent::Recovered { .. })),
+                "expected Recovered; events={:?}",
+                after_recovery
+            );
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-
-        let mut after_fill = Vec::new();
-        while let Ok(Some(ev)) = events.try_next() {
-            after_fill.push(ev);
-        }
-        let stats = logger_for_producer.transport_stats(lt_handle);
-        assert!(
-            after_fill
-                .iter()
-                .any(|e| matches!(e, BackpressureEvent::Saturated { .. })),
-            "expected Saturated; events={:?} stats={:?}",
-            after_fill,
-            stats
-        );
-
-        // Recovery phase: send enough permits to drain everything, then
-        // give the pipeline time to flush.
-        for _ in 0..512 {
-            let _ = permit_tx.unbounded_send(());
-        }
-        let _ = producer.join();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-
-        let mut after_recovery = Vec::new();
-        while let Ok(Some(ev)) = events.try_next() {
-            after_recovery.push(ev);
-        }
-        assert!(
-            after_recovery
-                .iter()
-                .any(|e| matches!(e, BackpressureEvent::Recovered { .. })),
-            "expected Recovered; events={:?}",
-            after_recovery
-        );
     }
 
     #[test]
@@ -1860,151 +1924,157 @@ mod tests {
 
     #[test]
     fn test_dispatch_block_slot_does_not_gate_other_slots() {
-        // Two slots: A is Block (slow sink, mailbox cap 1) — it WILL block
-        // the caller once its mailbox is full. B is a fast TestTransport.
-        // The water-flows-to-all-pipes contract: B should keep receiving
-        // entries even while A is causing the caller to wait.
-        let (a_permit_tx, a_permits) = futures::channel::mpsc::unbounded::<()>();
-        let slow = PermittedTransport { permits: a_permits };
-        let fast = TestTransport::new();
+        finishes(|| {
+            // Two slots: A is Block (slow sink, mailbox cap 1) — it WILL block
+            // the caller once its mailbox is full. B is a fast TestTransport.
+            // The water-flows-to-all-pipes contract: B should keep receiving
+            // entries even while A is causing the caller to wait.
+            let (a_permit_tx, a_permits) = futures::channel::mpsc::unbounded::<()>();
+            let slow = PermittedTransport { permits: a_permits };
+            let fast = TestTransport::new();
 
-        let a_lt = LoggerTransport::new(slow)
-            .with_queue_capacity(1)
-            .with_overflow_policy(OverflowPolicy::Block);
-        let b_lt = LoggerTransport::new(fast.clone())
-            .with_queue_capacity(64)
-            .with_overflow_policy(OverflowPolicy::DropNewest);
-        let logger = Logger::builder().transport(a_lt).transport(b_lt).build();
-        let _permit_guard = PermitGuard(a_permit_tx.clone());
+            let a_lt = LoggerTransport::new(slow)
+                .with_queue_capacity(1)
+                .with_overflow_policy(OverflowPolicy::Block);
+            let b_lt = LoggerTransport::new(fast.clone())
+                .with_queue_capacity(64)
+                .with_overflow_policy(OverflowPolicy::DropNewest);
+            let logger = Logger::builder().transport(a_lt).transport(b_lt).build();
+            let _permit_guard = PermitGuard(a_permit_tx.clone());
 
-        // Fire log calls from a worker thread; B gets inspected from main
-        // while A is saturated.
-        let logger_for_producer = Arc::new(logger);
-        let worker_logger = Arc::clone(&logger_for_producer);
-        let producer = std::thread::spawn(move || {
-            for i in 0..8 {
-                worker_logger
-                    .as_ref()
-                    .log(LogInfo::new("info", format!("msg-{}", i)));
-            }
-        });
+            // Fire log calls from a worker thread; B gets inspected from main
+            // while A is saturated.
+            let logger_for_producer = Arc::new(logger);
+            let worker_logger = Arc::clone(&logger_for_producer);
+            let producer = std::thread::spawn(move || {
+                for i in 0..8 {
+                    worker_logger
+                        .as_ref()
+                        .log(LogInfo::new("info", format!("msg-{}", i)));
+                }
+            });
 
-        // Give the producer time to run. With sequential dispatch (the
-        // pre-fix behaviour) the producer would block on the very first
-        // entry's push_blocking to slot A and B would see 0 entries.
-        // With two-phase dispatch, B receives every entry the producer
-        // makes it past phase 1 for — at least the first few, before A
-        // saturates and starts blocking phase 2.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+            // Give the producer time to run. With sequential dispatch (the
+            // pre-fix behaviour) the producer would block on the very first
+            // entry's push_blocking to slot A and B would see 0 entries.
+            // With two-phase dispatch, B receives every entry the producer
+            // makes it past phase 1 for — at least the first few, before A
+            // saturates and starts blocking phase 2.
+            std::thread::sleep(std::time::Duration::from_millis(150));
 
-        // Fast slot (B, DropNewest, cap 64) must have seen entries
-        // independent of A's blocking. We require at least 2 to prove the
-        // gating is not happening (any number > 0 would technically prove
-        // it, but >= 2 rules out "saw the very first entry then waited").
-        let seen_b = fast.get_logs();
-        assert!(
-            seen_b.len() >= 2,
-            "fast slot should have received multiple entries while \
+            // Fast slot (B, DropNewest, cap 64) must have seen entries
+            // independent of A's blocking. We require at least 2 to prove the
+            // gating is not happening (any number > 0 would technically prove
+            // it, but >= 2 rules out "saw the very first entry then waited").
+            let seen_b = fast.get_logs();
+            assert!(
+                seen_b.len() >= 2,
+                "fast slot should have received multiple entries while \
              Block-slot A was saturated; got {} entries",
-            seen_b.len()
-        );
+                seen_b.len()
+            );
 
-        // Release A's permits so the producer can drain and exit.
-        for _ in 0..32 {
-            let _ = a_permit_tx.unbounded_send(());
-        }
-        let _ = producer.join();
+            // Release A's permits so the producer can drain and exit.
+            for _ in 0..32 {
+                let _ = a_permit_tx.unbounded_send(());
+            }
+            let _ = producer.join();
+        });
     }
 
     #[cfg(feature = "async-log")]
     #[test]
     fn test_log_async_delivers_through_block_slot() {
-        let transport = TestTransport::new();
-        let lt = LoggerTransport::new(transport.clone())
-            .with_queue_capacity(4)
-            .with_overflow_policy(OverflowPolicy::Block);
-        let logger = Logger::builder().transport(lt).build();
+        finishes(|| {
+            let transport = TestTransport::new();
+            let lt = LoggerTransport::new(transport.clone())
+                .with_queue_capacity(4)
+                .with_overflow_policy(OverflowPolicy::Block);
+            let logger = Logger::builder().transport(lt).build();
 
-        // Cap 4, 3 entries: every push succeeds in phase 1, exercising the
-        // async dispatch composition end to end (the await path is covered by
-        // the saturation test below and the mailbox unit tests).
-        futures::executor::block_on(async {
-            logger.log_async(LogInfo::new("info", "a")).await;
-            logger.log_async(LogInfo::new("info", "b")).await;
-            logger.log_async(LogInfo::new("info", "c")).await;
+            // Cap 4, 3 entries: every push succeeds in phase 1, exercising the
+            // async dispatch composition end to end (the await path is covered by
+            // the saturation test below and the mailbox unit tests).
+            futures::executor::block_on(async {
+                logger.log_async(LogInfo::new("info", "a")).await;
+                logger.log_async(LogInfo::new("info", "b")).await;
+                logger.log_async(LogInfo::new("info", "c")).await;
+            });
+            // flush() is sync (its own block_on) — call it outside the block_on.
+            logger.flush().unwrap();
+
+            let msgs: Vec<String> = transport
+                .get_logs()
+                .into_iter()
+                .map(|l| l.message)
+                .collect();
+            assert_eq!(msgs, vec!["a", "b", "c"]);
         });
-        // flush() is sync (its own block_on) — call it outside the block_on.
-        logger.flush().unwrap();
-
-        let msgs: Vec<String> = transport
-            .get_logs()
-            .into_iter()
-            .map(|l| l.message)
-            .collect();
-        assert_eq!(msgs, vec!["a", "b", "c"]);
     }
 
     #[cfg(feature = "async-log")]
     #[test]
     fn test_log_async_yields_under_saturated_block_slot() {
-        // A gated sink stalls until permitted, so a cap-1 Block mailbox
-        // saturates. The 200 entries are well past the mailbox + WritableStream
-        // buffering, so saturation is real — a handful of entries would be
-        // absorbed without ever blocking. If log_async parked the block_on thread
-        // (as sync log() does), `unblock` could never run to grant permits, the
-        // pump could never drain, and this would deadlock. It completing proves
-        // log_async yields the task instead: `unblock` runs, the pump drains, and
-        // the cross-thread wake fires.
-        struct GatedRecorder {
-            permits: futures::channel::mpsc::UnboundedReceiver<()>,
-            logs: Arc<Mutex<Vec<String>>>,
-        }
-        impl Transport for GatedRecorder {
-            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
-
-            async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-                let _ = self.permits.next().await;
-                self.logs.lock().unwrap().push(entry.info.message.clone());
-                Ok(())
+        finishes(|| {
+            // A gated sink stalls until permitted, so a cap-1 Block mailbox
+            // saturates. The 200 entries are well past the mailbox + WritableStream
+            // buffering, so saturation is real — a handful of entries would be
+            // absorbed without ever blocking. If log_async parked the block_on thread
+            // (as sync log() does), `unblock` could never run to grant permits, the
+            // pump could never drain, and this would deadlock. It completing proves
+            // log_async yields the task instead: `unblock` runs, the pump drains, and
+            // the cross-thread wake fires.
+            struct GatedRecorder {
+                permits: futures::channel::mpsc::UnboundedReceiver<()>,
+                logs: Arc<Mutex<Vec<String>>>,
             }
-        }
+            impl Transport for GatedRecorder {
+                const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
 
-        let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let transport = GatedRecorder {
-            permits,
-            logs: Arc::clone(&logs),
-        };
-        let lt = LoggerTransport::new(transport)
-            .with_queue_capacity(1)
-            .with_overflow_policy(OverflowPolicy::Block);
-        let logger = Logger::builder().transport(lt).build();
+                async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+                    let _ = self.permits.next().await;
+                    self.logs.lock().unwrap().push(entry.info.message.clone());
+                    Ok(())
+                }
+            }
 
-        futures::executor::block_on(async {
-            let produce = async {
-                for i in 0..200 {
-                    logger
-                        .log_async(LogInfo::new("info", format!("m{i}")))
-                        .await;
-                }
+            let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
+            let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+            let transport = GatedRecorder {
+                permits,
+                logs: Arc::clone(&logs),
             };
-            // One permit per entry: enough for all 200 sink writes, whenever they
-            // happen. Granting them lets the stalled sink drain, freeing mailbox
-            // room and waking the awaiting sends.
-            let unblock = async {
-                for _ in 0..200 {
-                    let _ = permit_tx.unbounded_send(());
-                }
-            };
-            futures::join!(produce, unblock);
+            let lt = LoggerTransport::new(transport)
+                .with_queue_capacity(1)
+                .with_overflow_policy(OverflowPolicy::Block);
+            let logger = Logger::builder().transport(lt).build();
+
+            futures::executor::block_on(async {
+                let produce = async {
+                    for i in 0..200 {
+                        logger
+                            .log_async(LogInfo::new("info", format!("m{i}")))
+                            .await;
+                    }
+                };
+                // One permit per entry: enough for all 200 sink writes, whenever they
+                // happen. Granting them lets the stalled sink drain, freeing mailbox
+                // room and waking the awaiting sends.
+                let unblock = async {
+                    for _ in 0..200 {
+                        let _ = permit_tx.unbounded_send(());
+                    }
+                };
+                futures::join!(produce, unblock);
+            });
+
+            logger.flush().unwrap();
+
+            let mut got = logs.lock().unwrap().clone();
+            got.sort();
+            got.dedup();
+            assert_eq!(got.len(), 200, "all 200 lines delivered exactly once");
         });
-
-        logger.flush().unwrap();
-
-        let mut got = logs.lock().unwrap().clone();
-        got.sort();
-        got.dedup();
-        assert_eq!(got.len(), 200, "all 200 lines delivered exactly once");
     }
 
     #[test]
@@ -2035,7 +2105,7 @@ mod tests {
             }
         }
 
-        crate::test_support::finishes(move || {
+        finishes(move || {
             let closed = Arc::new(AtomicBool::new(false));
             let logger = Logger::builder()
                 .transport(SlowClose(Arc::clone(&closed)))
@@ -2068,7 +2138,7 @@ mod tests {
     #[cfg(feature = "async-log")]
     #[test]
     fn test_log_async_cancellation_counts_and_does_not_enqueue() {
-        crate::test_support::finishes(|| {
+        finishes(|| {
             // A gated sink never drains during the test body, so a cap-1 Block
             // mailbox saturates and further log_async futures park. Polling each
             // once, then dropping the parked ones, must count each as a cancellation
@@ -2145,22 +2215,24 @@ mod tests {
     #[cfg(feature = "async-log")]
     #[test]
     fn test_log_async_macro_delivers() {
-        let transport = TestTransport::new();
-        let logger = Logger::builder().transport(transport.clone()).build();
-        futures::executor::block_on(async {
-            crate::log_async!(logger, info, "via macro").await;
-            crate::log_async!(logger, warn, "with meta", key = "val").await;
-        });
-        logger.flush().unwrap();
+        finishes(|| {
+            let transport = TestTransport::new();
+            let logger = Logger::builder().transport(transport.clone()).build();
+            futures::executor::block_on(async {
+                crate::log_async!(logger, info, "via macro").await;
+                crate::log_async!(logger, warn, "with meta", key = "val").await;
+            });
+            logger.flush().unwrap();
 
-        let logs = transport.get_logs();
-        assert_eq!(logs.len(), 2);
-        assert_eq!(logs[0].message, "via macro");
-        assert_eq!(logs[1].message, "with meta");
-        assert_eq!(
-            logs[1].meta.get("key").and_then(|v| v.as_str()),
-            Some("val")
-        );
+            let logs = transport.get_logs();
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[0].message, "via macro");
+            assert_eq!(logs[1].message, "with meta");
+            assert_eq!(
+                logs[1].meta.get("key").and_then(|v| v.as_str()),
+                Some("val")
+            );
+        });
     }
 
     // Generate `info_async!` to exercise the create_async_level_macros! generator.
@@ -2170,13 +2242,15 @@ mod tests {
     #[cfg(feature = "async-log")]
     #[test]
     fn test_create_async_level_macros_generates_working_macro() {
-        let transport = TestTransport::new();
-        let logger = Logger::builder().transport(transport.clone()).build();
-        futures::executor::block_on(async {
-            info_async!(logger, "generated").await;
+        finishes(|| {
+            let transport = TestTransport::new();
+            let logger = Logger::builder().transport(transport.clone()).build();
+            futures::executor::block_on(async {
+                info_async!(logger, "generated").await;
+            });
+            logger.flush().unwrap();
+            assert_eq!(transport.get_logs()[0].message, "generated");
         });
-        logger.flush().unwrap();
-        assert_eq!(transport.get_logs()[0].message, "generated");
     }
 
     // Generate the `AsyncLoggerMethods` trait to exercise the method generator.
@@ -2186,74 +2260,78 @@ mod tests {
     #[cfg(feature = "async-log")]
     #[test]
     fn test_create_async_log_methods_generates_working_method() {
-        let transport = TestTransport::new();
-        let logger = Logger::builder().transport(transport.clone()).build();
-        futures::executor::block_on(async {
-            logger.info_async("via method", None).await;
+        finishes(|| {
+            let transport = TestTransport::new();
+            let logger = Logger::builder().transport(transport.clone()).build();
+            futures::executor::block_on(async {
+                logger.info_async("via method", None).await;
+            });
+            logger.flush().unwrap();
+            assert_eq!(transport.get_logs()[0].message, "via method");
         });
-        logger.flush().unwrap();
-        assert_eq!(transport.get_logs()[0].message, "via method");
     }
 
     #[test]
     fn test_drop_oldest_evicts_head_and_delivers_newest() {
-        let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
-        let transport = PermittedTransport { permits };
-        let inspect = Arc::new(Mutex::new(Vec::<String>::new()));
+        finishes(|| {
+            let (permit_tx, permits) = futures::channel::mpsc::unbounded::<()>();
+            let transport = PermittedTransport { permits };
+            let inspect = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        // Wrap PermittedTransport so the sink writes are observable.
-        struct Wrapped {
-            inner: PermittedTransport,
-            seen: Arc<Mutex<Vec<String>>>,
-        }
-        impl Transport for Wrapped {
-            const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
-
-            async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-                let message = entry.info.message.clone();
-                self.inner.log(entry).await?;
-                self.seen.lock().unwrap().push(message);
-                Ok(())
+            // Wrap PermittedTransport so the sink writes are observable.
+            struct Wrapped {
+                inner: PermittedTransport,
+                seen: Arc<Mutex<Vec<String>>>,
             }
-        }
+            impl Transport for Wrapped {
+                const MEDIUM: winston_transport::Medium = winston_transport::Medium::Local;
 
-        let lt = LoggerTransport::new(Wrapped {
-            inner: transport,
-            seen: Arc::clone(&inspect),
-        })
-        .with_queue_capacity(2)
-        .with_overflow_policy(OverflowPolicy::DropOldest);
-        let logger = Logger::builder().transport(lt).build();
-        let lt_handle = logger.core.routing().routes[0].handle;
-        let _permit_guard = PermitGuard(permit_tx.clone());
+                async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+                    let message = entry.info.message.clone();
+                    self.inner.log(entry).await?;
+                    self.seen.lock().unwrap().push(message);
+                    Ok(())
+                }
+            }
 
-        // Block the sink so the mailbox saturates and DropOldest evicts.
-        for i in 0..32 {
-            logger.log(LogInfo::new("info", format!("msg-{:02}", i)));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+            let lt = LoggerTransport::new(Wrapped {
+                inner: transport,
+                seen: Arc::clone(&inspect),
+            })
+            .with_queue_capacity(2)
+            .with_overflow_policy(OverflowPolicy::DropOldest);
+            let logger = Logger::builder().transport(lt).build();
+            let lt_handle = logger.core.routing().routes[0].handle;
+            let _permit_guard = PermitGuard(permit_tx.clone());
 
-        let stats = logger.transport_stats(lt_handle).expect("stats present");
-        // DropOldest counts every eviction as a drop; with cap=2 + 32
-        // entries, expect many drops as the head is repeatedly evicted.
-        assert!(
-            stats.dropped_total > 0,
-            "expected DropOldest evictions; stats={:?}",
-            stats
-        );
+            // Block the sink so the mailbox saturates and DropOldest evicts.
+            for i in 0..32 {
+                logger.log(LogInfo::new("info", format!("msg-{:02}", i)));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
 
-        // Release the gate, drain, and verify the surviving entries are
-        // the *newest* ones (DropOldest semantics, not DropNewest).
-        for _ in 0..512 {
-            let _ = permit_tx.unbounded_send(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        logger.flush().unwrap();
+            let stats = logger.transport_stats(lt_handle).expect("stats present");
+            // DropOldest counts every eviction as a drop; with cap=2 + 32
+            // entries, expect many drops as the head is repeatedly evicted.
+            assert!(
+                stats.dropped_total > 0,
+                "expected DropOldest evictions; stats={:?}",
+                stats
+            );
 
-        let seen = inspect.lock().unwrap().clone();
-        assert!(!seen.is_empty(), "sink saw nothing");
-        // The last entry the sink saw must be the latest one logged —
-        // DropOldest would never evict the newest.
-        assert_eq!(seen.last().unwrap(), "msg-31");
+            // Release the gate, drain, and verify the surviving entries are
+            // the *newest* ones (DropOldest semantics, not DropNewest).
+            for _ in 0..512 {
+                let _ = permit_tx.unbounded_send(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            logger.flush().unwrap();
+
+            let seen = inspect.lock().unwrap().clone();
+            assert!(!seen.is_empty(), "sink saw nothing");
+            // The last entry the sink saw must be the latest one logged —
+            // DropOldest would never evict the newest.
+            assert_eq!(seen.last().unwrap(), "msg-31");
+        });
     }
 }
