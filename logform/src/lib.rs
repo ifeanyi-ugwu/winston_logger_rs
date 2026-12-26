@@ -1,9 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-/// Named level sets with their severities and default colours: `cli`, `rust` and
-/// `syslog`, each with `levels()` and `colors()`. A lower number is more severe.
-/// `colorize`, `pad_levels` and `cli` default to the `cli` and `rust` sets
-/// combined, so for `syslog` levels pass its names and colours to those formats.
 pub mod config;
 mod finalizer;
 mod formats;
