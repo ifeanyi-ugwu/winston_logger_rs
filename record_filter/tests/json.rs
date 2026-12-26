@@ -111,5 +111,7 @@ fn a_number_reads_the_same_in_a_filter_and_a_record() {
         let text = format!(r#"{{"a":{digits}}}"#);
         let record: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(parse(&text).matches(&record), "{digits}");
+        let from_value: Filter = serde_json::from_value(record.clone()).unwrap();
+        assert!(from_value.matches(&record), "{digits} through a Value");
     }
 }
