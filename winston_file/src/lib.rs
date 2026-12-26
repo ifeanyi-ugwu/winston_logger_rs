@@ -132,6 +132,15 @@ impl FileTransportBuilder {
 /// from the transport, so lines from them never interleave and a rotation never
 /// leaves one of them writing to the old file. The lock is held only during
 /// sync I/O, never across an `await`.
+///
+/// Several processes can append to one file, with two limits:
+///
+/// - Only one of them should drain it, or a tool like `logrotate` rename it. On
+///   Unix the others notice on their next write and open the path again. An entry
+///   written after the drain read the end of the renamed file and before it was
+///   deleted is lost. Elsewhere they notice only if the path is empty.
+/// - If one of them is cut short in the middle of a line, the next entry of another
+///   is joined to it. Queries skip that line, and a drain saves it in `.torn`.
 pub struct FileTransport {
     writer: Arc<Mutex<LineWriter>>,
     path: PathBuf,
@@ -148,21 +157,7 @@ impl FileTransport {
     /// be ended now, the newline goes out ahead of the first entry.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
         let path = std::path::absolute(&options.filename)?;
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mid_line = ends_mid_line(&file, &path).unwrap_or_else(|e| {
-            report(format_args!(
-                "Failed to read the end of log file {}: {e}",
-                path.display()
-            ));
-            false
-        });
-        let (writer, ended) = resume(file, mid_line);
-        if let Err(e) = ended {
-            report(format_args!(
-                "Failed to end the last line of log file {}: {e}",
-                path.display()
-            ));
-        }
+        let writer = open_log(&path)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             path,
@@ -185,6 +180,48 @@ impl FileTransport {
             path: self.path.clone(),
         }
     }
+}
+
+/// Open the log at `path`, and end a line that was cut short.
+fn open_log(path: &Path) -> io::Result<LineWriter> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mid_line = ends_mid_line(&file, path).unwrap_or_else(|e| {
+        report(format_args!(
+            "Failed to read the end of log file {}: {e}",
+            path.display()
+        ));
+        false
+    });
+    let (writer, ended) = resume(file, mid_line);
+    if let Err(e) = ended {
+        report(format_args!(
+            "Failed to end the last line of log file {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(writer)
+}
+
+/// Append `lines` to the log at `path`.
+///
+/// Another process can have drained and deleted the open file, and writes to it
+/// would still succeed. A file that was only renamed takes `lines` if `path`
+/// cannot be opened again.
+fn append_at(writer: &mut LineWriter, path: &Path, lines: &[u8]) -> io::Result<()> {
+    let regular = writer.get_ref().metadata()?.is_file();
+    if regular && !is_at(writer.get_ref(), path).unwrap_or(true) {
+        writer.drain()?;
+        match open_log(path) {
+            Ok(reopened) => {
+                // The transport's next `flush` reaches only the new file.
+                let _ = writer.sync();
+                *writer = reopened;
+            }
+            Err(e) if is_deleted(writer.get_ref())? => return Err(e),
+            Err(_) => {}
+        }
+    }
+    writer.append(lines)
 }
 
 fn ends_mid_line(file: &File, path: &Path) -> io::Result<bool> {
@@ -221,7 +258,8 @@ impl Transport for FileTransport {
     const BATCHED: bool = true;
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
-        self.writer.lock().append(format!("{entry}\n").as_bytes())?;
+        let line = format!("{entry}\n");
+        append_at(&mut self.writer.lock(), &self.path, line.as_bytes())?;
         Ok(())
     }
 
@@ -230,7 +268,7 @@ impl Transport for FileTransport {
         for entry in entries {
             writeln!(lines, "{entry}")?;
         }
-        self.writer.lock().append(&lines)?;
+        append_at(&mut self.writer.lock(), &self.path, &lines)?;
         Ok(())
     }
 
@@ -257,6 +295,7 @@ impl Ingestible for FileTransport {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         Box::new(FileIngestHandle {
             writer: Arc::clone(&self.writer),
+            path: self.path.clone(),
         })
     }
 }
@@ -509,6 +548,7 @@ fn unique_renamed_path(path: &Path) -> std::io::Result<PathBuf> {
 /// whole between two live entries and follows a rotation to the new file.
 struct FileIngestHandle {
     writer: Arc<Mutex<LineWriter>>,
+    path: PathBuf,
 }
 
 impl DynIngestHandle for FileIngestHandle {
@@ -524,7 +564,7 @@ impl DynIngestHandle for FileIngestHandle {
                 // round-trips through the queryable on-disk format.
                 writeln!(lines, "{}", entry.to_flat_value())?;
             }
-            self.writer.lock().append(&lines)?;
+            append_at(&mut self.writer.lock(), &self.path, &lines)?;
             Ok(())
         })
     }
@@ -1262,6 +1302,76 @@ mod tests {
         assert!(FileTransport::builder().try_build().is_err());
         let path = unique_path("no_such_dir").join("app.log");
         assert!(FileTransport::builder().filename(path).try_build().is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_write_follows_the_path_when_another_process_drained_the_file() {
+        let path = unique_path("drained_by_another");
+        let build = || FileTransport::builder().filename(&path).build();
+        let (mut first, second) = (build(), build());
+        let ingest = first.ingest_handle();
+        let log = |transport: &mut FileTransport, message| {
+            futures::executor::block_on(transport.log(json_log("info", message))).unwrap();
+        };
+
+        log(&mut first, "drained");
+        second
+            .rotate_handle()
+            .rotate_and_drain()
+            .unwrap()
+            .discard()
+            .unwrap();
+        log(&mut first, "logged");
+        second
+            .rotate_handle()
+            .rotate_and_drain()
+            .unwrap()
+            .discard()
+            .unwrap();
+        futures::executor::block_on(ingest.ingest(vec![LogInfo::new("info", "ingested")])).unwrap();
+
+        let content = std::fs::read(&path).unwrap();
+        // The path is taken by a file that was cut short.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "{\"lev").unwrap();
+        futures::executor::block_on(first.log_batch(vec![json_log("info", "batch")])).unwrap();
+        let replaced = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(messages(content, LogQuery::all()), ["ingested"]);
+        assert_eq!(messages(replaced, LogQuery::all()), ["batch"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_write_fails_only_if_the_file_is_deleted_and_cannot_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_path("moved_dir");
+        std::fs::create_dir(&dir).unwrap();
+        let (path, moved) = (dir.join("app.log"), dir.join("moved"));
+        let mut transport = FileTransport::builder().filename(&path).build();
+        let mut log = |message| {
+            let set_mode = |mode| {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o555);
+            let result = futures::executor::block_on(transport.log(json_log("info", message)));
+            set_mode(0o755);
+            result
+        };
+
+        std::fs::rename(&path, &moved).unwrap();
+        let while_moved = log("moved");
+        let content = std::fs::read(&moved).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        let while_deleted = log("deleted");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        while_moved.unwrap();
+        assert_eq!(messages(content, LogQuery::all()), ["moved"]);
+        assert!(while_deleted.is_err());
     }
 
     #[test]
