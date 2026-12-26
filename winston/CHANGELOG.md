@@ -24,7 +24,7 @@ Releases before this file are recorded in the git tags and history.
 ### Changed
 
 - **Breaking:** `configure` takes `LoggerOptions` instead of `Option<LoggerOptions>`. Replace `configure(Some(options))` with `configure(options)` and `configure(None)` with `clear_transports()`.
-- **Breaking:** `configure` changes only what the options set. A change of level, format or level table keeps the transports. To remove them, call `clear_transports`.
+- **Breaking:** `configure` changes only what the options set. A change of level, format or level table keeps the transports; to remove them, call `clear_transports`. An unset level, format or level table is no longer reset to its default, so set it explicitly if you relied on that. There is no longer a way to have no level filter: name the least severe level instead.
 - **Breaking:** The fields of `LoggerOptions` are private and it is no longer `Clone`. Set them with its methods, and build a new value for each call.
 - **Breaking:** Transports implement the new `Transport` trait; see the `winston_transport` changelog. Use it with the matching releases of the transport crates.
 - **Breaking:** Only transports registered as queryable are queried. Wrap a file transport in `LoggerTransport::queryable`, or use `queryable_transport` on the builder; `.transport(..)` alone returns no query results.
@@ -36,7 +36,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `stdout()` and `stderr()` return a `LoggerTransport` and write on the calling thread. Attach one with `add_transport(stdout().with_level("info"))`; `transport(stdout())` and `LoggerTransport::new(stdout())` do not compile. `WriterTransport` is still there for other writers.
 - **Breaking:** When a transport has its own format, the logger format's transforms (such as `timestamp`) now run first instead of being skipped.
 - **Breaking:** A format made only of transforms, such as `timestamp()` or `colorize()`, needs `.into_pipeline()` when passed to `format` or `with_format`. A chain ending in a renderer such as `json()` works as is.
-- **Breaking:** A `LoggerTransport` can be attached once, its clones included; attaching it again adds nothing. Build one for each logger.
+- **Breaking:** A `LoggerTransport` can be attached once, its clones included; attaching it again adds nothing and is reported on stderr. A `configure` in which no transport can be attached keeps the current ones. Build one for each logger.
 - **Breaking:** `LoggerTransport::get_transport` is removed.
 - **Breaking:** Each transport has its own queue and worker, so a slow transport no longer delays the others until its queue fills. A full queue blocks the caller for local transports and drops the newest entry for remote ones. Set `with_overflow_policy` to block for a remote one.
 - **Breaking:** `flush`, `close` and other blocking calls panic inside a `futures` executor. Use `flush_async` and `close_async` there.

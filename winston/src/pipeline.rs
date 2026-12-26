@@ -272,7 +272,12 @@ pub(crate) fn build_route(
     let capacity = transport.queue_capacity();
     let on_error = transport.error_hook().cloned();
     let renders = transport.renders();
-    let backend = transport.take_backend()?;
+    let Some(backend) = transport.take_backend() else {
+        report(format_args!(
+            "[winston] a transport that is already attached was skipped"
+        ));
+        return None;
+    };
 
     let stats = stats_map
         .write()

@@ -501,16 +501,20 @@ impl Core {
             }
             let cur = self.routing.load_full();
 
-            let (routes, old_routes) = match options.transports {
-                Some(new_transports) => {
-                    let routes = new_transports
-                        .into_iter()
-                        .filter_map(|(h, t)| {
-                            build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
-                        })
-                        .collect();
-                    (routes, cur.routes.clone())
-                }
+            let new_routes = options.transports.and_then(|new_transports| {
+                let asked = new_transports.len();
+                let routes: Vec<_> = new_transports
+                    .into_iter()
+                    .filter_map(|(h, t)| {
+                        build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
+                    })
+                    .collect();
+                // With none of them attached, closing the current ones would
+                // leave the logger silent.
+                (asked == 0 || !routes.is_empty()).then_some(routes)
+            });
+            let (routes, old_routes) = match new_routes {
+                Some(routes) => (routes, cur.routes.clone()),
                 None => (cur.routes.clone(), Vec::new()),
             };
 
@@ -836,6 +840,9 @@ impl Logger {
 
     /// Attach a transport.
     ///
+    /// A [`LoggerTransport`] can be attached once, its clones included; one that
+    /// already was is skipped and reported on stderr.
+    ///
     /// While the logger has no transport it holds the first 1024 entries for
     /// the next one and drops later ones, reporting both on stderr. After
     /// [`close`](Logger::close) nothing is attached and nothing is delivered.
@@ -881,6 +888,10 @@ impl Logger {
     /// like [`remove_transport`](Logger::remove_transport), and an entry logged
     /// on another thread at the same moment can miss both the old transports and
     /// the new ones.
+    ///
+    /// A [`LoggerTransport`] can be attached once, its clones included. One that
+    /// already was is skipped and reported on stderr, and if that leaves none of
+    /// a non-empty list, the current transports stay.
     ///
     /// The change applies to every handle on this logger, children included,
     /// and does nothing once the logger is closed.

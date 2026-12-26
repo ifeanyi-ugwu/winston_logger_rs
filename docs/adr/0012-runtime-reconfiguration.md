@@ -32,7 +32,10 @@ There is no operation that resets every setting. Setting each one does it.
 ## Consequences
 
 - Every caller of `configure` changes, and none changes meaning without a compile error,
-  except `LoggerOptions::default()` passed to `configure`, which now changes nothing.
+  except `configure(Default::default())`, which meant `configure(None)` and removed every
+  transport, and now changes nothing.
+- A `LoggerTransport` is still `Clone` and attaches once. One already attached is skipped and
+  reported, and a list in which none attaches leaves the current transports in place.
 - A child shares its parent's core, so `configure` on either affects both. A child's bindings
   are kept.
 - Held entries are unaffected by a change that leaves the logger without transports. They are
