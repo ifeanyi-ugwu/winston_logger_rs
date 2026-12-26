@@ -164,6 +164,32 @@ fn a_directory_named_like_a_partial_archive_does_not_stop_the_cleanup() {
 }
 
 #[test]
+fn compression_does_not_replace_an_archive_with_other_content() {
+    let temp = TempDir::new().unwrap();
+    let log = temp.path().join("app.log.2000-01-01");
+    let archive = temp.path().join("app.log.2000-01-01.gz");
+    std::fs::write(&log, line("in the log")).unwrap();
+    gzip(&archive, &line("in the archive"));
+    let content = std::fs::read(&archive).unwrap();
+
+    let mut transport = DailyRotateFile::builder()
+        .filename(temp.path().join("app.log"))
+        .max_size(1)
+        .zipped_archive(true)
+        .build()
+        .unwrap();
+    for message in ["a", "b"] {
+        block_on(transport.log(entry(message))).unwrap();
+    }
+
+    assert_eq!(std::fs::read(&archive).unwrap(), content);
+    assert_eq!(messages(&log), ["in the log"]);
+    // The rotation did compress.
+    assert!(temp.path().join(today("app.log") + ".gz").exists());
+    assert_eq!(names(temp.path()).len(), 4, "{:?}", names(temp.path()));
+}
+
+#[test]
 fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
     let temp = TempDir::new().unwrap();
     let torn = temp.path().join("app.log.2000-01-01");
