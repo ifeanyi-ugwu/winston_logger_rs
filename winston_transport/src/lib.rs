@@ -37,6 +37,7 @@
 mod entry_view;
 mod log_query;
 pub mod proxy;
+mod query_time;
 mod retry;
 mod transport;
 

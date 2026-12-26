@@ -1,5 +1,5 @@
-use chrono::{DateTime, Duration, Utc};
-use parse_datetime::parse_datetime;
+use crate::query_time;
+use chrono::{DateTime, Duration, Local, Utc};
 use record_filter::{field, Filter, Pattern};
 use std::fmt;
 use std::str::FromStr;
@@ -117,18 +117,24 @@ pub trait IntoQueryTime {
     ///
     /// Text is resolved once, against the clock at the call:
     ///
-    /// - A relative time such as `1 hour ago`, `-1 hour` or `last week`, in lower
-    ///   case. Without a minus sign, `last` or `ago` it points to the future:
-    ///   `1 hour` is an hour ahead. A month counts as 30 days and a year as 365.
+    /// - A relative time such as `1 hour ago`, `-1 hour` or `last week`. Without a
+    ///   minus sign, `last` or `ago` it points to the future: `1 hour` is an hour
+    ///   ahead. Units are fixed lengths: a day is 24 hours, a month 30 days and a
+    ///   year 365.
     /// - `yesterday` is exactly 24 hours ago. `today` is the current instant, as `now`
     ///   is. Neither is midnight.
     /// - A weekday name is the midnight that starts today, if today is that day, or
     ///   else the next such day. `monday` does not reach back to last Monday.
     /// - A time alone, such as `12:30`, is that time today.
     /// - A date alone means midnight. It depends on the machine's local time zone, as
-    ///   a date and time without an offset does; neither is read as UTC. Give an
-    ///   offset, as in `2024-01-01T00:00:00Z`, to name a fixed instant.
+    ///   a date and time without an offset does; neither is read as UTC. The offset is
+    ///   the one in force on that date. A local time that the clocks repeat is the
+    ///   earlier instant, and one that they skip is read with the offset in force the
+    ///   day before. Give an offset, as in `2024-01-01T00:00:00Z`, to name a fixed
+    ///   instant.
     /// - `@` followed by seconds is a Unix time.
+    ///
+    /// Words are accepted in any case.
     ///
     /// # Errors
     ///
@@ -145,9 +151,7 @@ impl IntoQueryTime for DateTime<Utc> {
 
 impl IntoQueryTime for &str {
     fn into_query_time(self) -> Result<DateTime<Utc>, QueryError> {
-        parse_datetime(self)
-            .map(|time| time.with_timezone(&Utc))
-            .map_err(|_| QueryError::Time(self.to_owned()))
+        query_time::resolve(self, &Local::now()).ok_or_else(|| QueryError::Time(self.to_owned()))
     }
 }
 
