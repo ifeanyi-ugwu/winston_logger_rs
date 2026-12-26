@@ -257,3 +257,28 @@ fn test_empty_message_filtered() {
 
     assert_eq!(transport.log_count(), 0);
 }
+
+/// A worker owns its transport, so a writer that cannot be shared between
+/// threads still fits.
+#[test]
+fn a_writer_transport_accepts_a_writer_that_is_not_sync() {
+    struct Counting(std::cell::Cell<usize>, std::sync::mpsc::Sender<usize>);
+    impl std::io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.set(self.0.get() + buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.1.send(self.0.get());
+            Ok(())
+        }
+    }
+    let (written, total) = std::sync::mpsc::channel();
+    let writer = Counting(std::cell::Cell::new(0), written);
+    let logger = Logger::builder()
+        .transport(winston::transports::WriterTransport::new(writer))
+        .build();
+    logger.log(LogInfo::new("info", "hello"));
+    logger.flush().unwrap();
+    assert!(total.recv().unwrap() > "hello".len());
+}

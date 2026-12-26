@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{any::Any, error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
 use logform::{FormattedEntry, LogInfo};
 
@@ -27,28 +27,70 @@ pub enum Medium {
 /// Wraps any `std::error::Error`. An `Err` from `log` is reported and counted by
 /// the Logger and the transport keeps receiving entries; it does not end the
 /// transport.
+///
+/// An error is transient unless it is built with
+/// [`permanent`](TransportError::permanent). An error hook can reach the wrapped
+/// error with [`downcast_ref`](TransportError::downcast_ref).
 #[derive(Debug, Clone)]
-pub struct TransportError(Arc<dyn Error + Send + Sync + 'static>);
+pub struct TransportError {
+    source: Arc<dyn Error + Send + Sync + 'static>,
+    permanent: bool,
+}
 
 impl TransportError {
-    /// Wrap any error type.
+    /// Wrap any error type as a transient failure, one that repeating the call
+    /// may clear. A `TransportError` is returned as it is, permanent or not.
     pub fn other<E>(e: E) -> Self
     where
         E: Error + Send + Sync + 'static,
     {
-        TransportError(Arc::new(e))
+        if let Some(already) = (&e as &dyn Any).downcast_ref::<TransportError>() {
+            return already.clone();
+        }
+        TransportError {
+            source: Arc::new(e),
+            permanent: false,
+        }
+    }
+
+    /// Wrap a failure that repeating the same call cannot clear, such as a
+    /// rejected payload or bad credentials. [`Retry`](crate::Retry) returns it
+    /// without another attempt. A `TransportError` keeps the error it wraps and
+    /// becomes permanent.
+    pub fn permanent<E>(e: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        TransportError {
+            permanent: true,
+            ..Self::other(e)
+        }
+    }
+
+    pub fn is_permanent(&self) -> bool {
+        self.permanent
+    }
+
+    /// The wrapped error, if it is an `E`.
+    pub fn downcast_ref<E>(&self) -> Option<&E>
+    where
+        E: Error + 'static,
+    {
+        self.source.downcast_ref()
     }
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, f)
+        fmt::Display::fmt(&*self.source, f)
     }
 }
 
 impl Error for TransportError {
+    /// The wrapped error itself. `Display` prints the same error, so a printer
+    /// that walks the chain shows its message twice.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.source()
+        Some(&*self.source)
     }
 }
 
@@ -125,13 +167,42 @@ impl TransportEntry for LogInfo {
 /// `flush` on request, and `close` at teardown. A slow `log` backs up the
 /// transport's mailbox, which applies its overflow policy.
 ///
+/// # Errors
+///
+/// An `Err` from `log`, `log_batch` or `flush` means that nothing from that call
+/// was delivered and that the transport kept no part of it. Repeating the call
+/// with the same input is then safe: it neither loses nor duplicates an entry, as
+/// far as the backend can tell. [`Retry`](crate::Retry) relies on this.
+///
+/// There are two exceptions:
+///
+/// - `log_batch` on a transport that leaves [`BATCHED`](Transport::BATCHED)
+///   `false`. The default writes entry by entry, so its `Err` leaves the entries
+///   before the failed one delivered, also through `Retry`. The Logger calls
+///   `log_batch` only when `BATCHED` is `true`, so only code that calls it
+///   directly sees this.
+/// - A transport may deliver the entries it can and return a
+///   [permanent](TransportError::permanent) error that names the rejected ones,
+///   such as `RejectedEntries` in `winston_mongodb`. The transport documents this,
+///   and whether repeating the call would write the delivered entries again.
+///   `Retry` never repeats a permanent error, so it adds no duplicates.
+///
+/// - Do not collect entries for a later send across `log` calls. Their `log` has
+///   already returned `Ok`, so when that send fails no caller can repeat them.
+///   Batching belongs to the queue, through [`BATCHED`](Transport::BATCHED) and
+///   [`log_batch`](Transport::log_batch). A `BufWriter` or a driver's socket
+///   buffer is fine, and `flush` empties it.
+/// - Return [`TransportError::permanent`] for a failure that repeating the call
+///   cannot clear, such as a rejected payload or bad credentials.
+/// - Optional setup, such as creating an index, must not fail a write.
+///
 /// There is no sync/async split: a synchronous sink writes
 /// `async fn log(...) { sync_work(); Ok(()) }` and its future resolves
 /// immediately; a sink doing real I/O `await`s it inside `log`.
 ///
 /// Optionally a transport also implements [`Queryable`] to expose a streaming
 /// query over past entries, and [`Ingestible`] to accept out-of-band batches.
-pub trait Transport<E = FormattedEntry>: Send + Sync + 'static {
+pub trait Transport<E = FormattedEntry>: Send + 'static {
     /// Where this transport writes. Selects the default overflow policy:
     /// [`Medium::Local`] blocks the caller when the queue is full,
     /// [`Medium::Remote`] drops the newest entry. Required, so a new transport
@@ -140,55 +211,65 @@ pub trait Transport<E = FormattedEntry>: Send + Sync + 'static {
 
     /// Write one formatted entry to the backing store.
     ///
-    /// Leaving the returned future unresolved applies backpressure — the stream
-    /// won't pull the next entry until it resolves. Returning `Err` surfaces to
-    /// the stream as a write error.
+    /// The worker takes no further entry from the queue until the returned future
+    /// resolves, so a slow write applies backpressure. The Logger counts an `Err`,
+    /// passes it to the error hook and goes on to the next entry. See the
+    /// [error contract](Transport#errors).
     fn log(&mut self, entry: E) -> impl Future<Output = TransportResult<()>> + Send;
 
     /// Whether the worker hands this transport queued entries in batches
     /// through [`log_batch`](Transport::log_batch). Set it to `true` only with a
     /// `log_batch` that has a bulk path. A transport that leaves it `false` gets
-    /// one `log` call per entry, so each failure is reported on its own.
+    /// one `log` call per entry, so each failure is reported on its own, and an
+    /// overridden `log_batch` is never called.
     const BATCHED: bool = false;
 
     /// Write several entries that were already waiting when the worker woke.
     /// A transport with a bulk path (a database `insert_many`, one HTTP
-    /// request) overrides this and sets [`BATCHED`](Transport::BATCHED). The
-    /// default calls [`log`](Transport::log) for each entry, keeps going after a
-    /// failure and returns the first error. An error from a batch is reported
-    /// once, whatever the number of entries it covered.
+    /// request) overrides this and must also set
+    /// [`BATCHED`](Transport::BATCHED) to `true`: nothing checks that the two
+    /// agree, and without it the Logger never calls the override. An error from a
+    /// batch is reported once, whatever the number of entries it covered.
+    ///
+    /// An override is all or nothing under the [error contract](Transport#errors):
+    /// `Err` means that no entry of the batch was delivered, unless it is a
+    /// permanent error that names the rejected entries. A backend that can
+    /// store part of a batch needs a stable key per entry, so that repeating the
+    /// batch skips the entries it already holds.
+    ///
+    /// The default calls [`log`](Transport::log) for each entry and returns the
+    /// first error without writing the entries after it. The entries before it
+    /// stay delivered, so repeating the batch writes them again.
     fn log_batch(&mut self, entries: Vec<E>) -> impl Future<Output = TransportResult<()>> + Send
     where
         E: Send,
     {
         async move {
-            let mut first_error = None;
             for entry in entries {
-                if let Err(err) = self.log(entry).await {
-                    first_error.get_or_insert(err);
-                }
+                self.log(entry).await?;
             }
-            first_error.map_or(Ok(()), Err)
+            Ok(())
         }
     }
 
-    /// Make every entry accepted so far durable. Called when the Logger flushes,
-    /// after all earlier `log` calls have returned. A buffering sink drains its
-    /// buffer here without closing. Default does nothing.
+    /// Empty the write buffers under the transport, such as a `BufWriter` or a
+    /// driver's socket buffer. Called when the Logger flushes, after all earlier
+    /// `log` calls have returned. Default does nothing.
     fn flush(&mut self) -> impl Future<Output = TransportResult<()>> + Send {
         async { Ok(()) }
     }
 
     /// Flush and finalize when the Logger tears the transport down.
     ///
-    /// Takes `self` by value so a buffering sink can drain its accumulated
-    /// state. Called on graceful shutdown only — teardown that must always run
-    /// belongs in a `Drop` impl. Default flushes nothing.
-    fn close(self) -> impl Future<Output = TransportResult<()>> + Send
+    /// Takes `self` by value so the transport can consume its state to write a
+    /// trailer or shut a connection down. Called on graceful shutdown only —
+    /// teardown that must always run belongs in a `Drop` impl. The default calls
+    /// [`flush`](Transport::flush); an override flushes for itself.
+    fn close(mut self) -> impl Future<Output = TransportResult<()>> + Send
     where
         Self: Sized,
     {
-        async { Ok(()) }
+        async move { self.flush().await }
     }
 }
 
@@ -212,17 +293,17 @@ pub trait Ingestible {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle>;
 }
 
-/// A handle the Logger keeps after the transport itself is consumed by the
-/// `WritableStream`. Each call to [`DynQueryHandle::query`] opens a fresh
+/// A handle the Logger keeps after the transport itself has moved into its
+/// worker. Each call to [`DynQueryHandle::query`] opens a fresh
 /// streaming source over the underlying store, or fails if the store cannot be
 /// opened. A source that connects lazily reports that from its first `next`.
 pub trait DynQueryHandle: Send + Sync + 'static {
     fn query(&self, options: &LogQuery) -> TransportResult<Box<dyn DynQuerySource>>;
 
     /// Synchronous collect for in-memory transports. Returns all matching
-    /// entries directly, bypassing `ReadableStream` task/channel overhead.
-    /// Network and file transports leave this as `None`; the caller falls
-    /// back to the stream path via [`DynQueryHandle::query`].
+    /// entries directly, without a source to pull from. Network and file
+    /// transports leave this as `None`; the caller falls back to
+    /// [`DynQueryHandle::query`].
     fn query_sync(&self, _options: &LogQuery) -> Option<Vec<LogInfo>> {
         None
     }
@@ -233,9 +314,21 @@ pub trait DynQueryHandle: Send + Sync + 'static {
 /// to the underlying store independently of the live `log` path.
 ///
 /// Implementations should be safe to call concurrently with the transport's
-/// live `write` — typically by opening their own per-call resources rather
+/// live `log` — typically by opening their own per-call resources rather
 /// than sharing mutable state with the live writer.
 pub trait DynIngestHandle: Send + Sync + 'static {
+    /// Write `logs` to the store.
+    ///
+    /// `Ok` means that the store acknowledged every entry. A caller may delete its
+    /// own copy on the strength of it, so an implementation does not return `Ok`
+    /// for entries it still holds or has skipped.
+    ///
+    /// `Err` is weaker than in [`Transport`]: none, some or all of the entries may
+    /// have been written, and the error does not say which. The caller keeps its
+    /// copy and repeats the whole batch, or gives up. The handle keeps nothing
+    /// from a failed call and stays usable. Delivery is therefore at least once,
+    /// and a repeated batch leaves duplicates unless the store deduplicates on a
+    /// key such as [`content_id`](crate::content_id).
     fn ingest<'s>(
         &'s self,
         logs: Vec<LogInfo>,
@@ -276,5 +369,105 @@ where
         &mut self,
     ) -> Pin<Box<dyn Future<Output = TransportResult<Option<LogInfo>>> + Send + '_>> {
         Box::pin(<Q as QuerySource>::next(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, io};
+
+    /// `Cell` is `Send` and not `Sync`, so this compiles only while the trait
+    /// asks for `Send` alone.
+    struct Unshareable(Cell<usize>);
+
+    impl Transport for Unshareable {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_transport_may_hold_state_that_is_not_sync() {
+        let mut transport = Unshareable(Cell::new(0));
+        let entry = FormattedEntry::new(LogInfo::new("info", "x"), None);
+        futures::executor::block_on(transport.log(entry)).unwrap();
+        assert_eq!(transport.0.get(), 1);
+    }
+
+    /// Fails to write `b` and fails every flush.
+    #[derive(Default)]
+    struct Defaults {
+        written: Vec<String>,
+    }
+
+    impl Transport for Defaults {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
+            if entry.info.message == "b" {
+                return Err("rejected".into());
+            }
+            self.written.push(entry.info.message);
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> TransportResult<()> {
+            Err("flush failed".into())
+        }
+    }
+
+    #[test]
+    fn the_default_batch_stops_at_the_first_failure() {
+        let mut transport = Defaults::default();
+        let batch = ["a", "b", "c"]
+            .map(|m| FormattedEntry::new(LogInfo::new("info", m), None))
+            .into();
+        let err = futures::executor::block_on(transport.log_batch(batch)).unwrap_err();
+        assert_eq!(err.to_string(), "rejected");
+        assert_eq!(transport.written, ["a"]);
+    }
+
+    #[test]
+    fn the_default_close_flushes_and_reports_its_error() {
+        let err = futures::executor::block_on(Defaults::default().close()).unwrap_err();
+        assert_eq!(err.to_string(), "flush failed");
+    }
+
+    #[test]
+    fn an_error_exposes_the_error_it_wraps() {
+        let err = TransportError::from(io::Error::from(io::ErrorKind::TimedOut));
+
+        let direct = err.downcast_ref::<io::Error>().map(io::Error::kind);
+        let through_source = err
+            .source()
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
+
+        assert_eq!(direct, Some(io::ErrorKind::TimedOut));
+        assert_eq!(through_source, Some(io::ErrorKind::TimedOut));
+        assert!(err.downcast_ref::<fmt::Error>().is_none());
+    }
+
+    #[test]
+    fn wrapping_a_transport_error_again_keeps_its_kind_and_cause() {
+        let rejected = TransportError::permanent(io::Error::from(io::ErrorKind::InvalidData));
+        let wrapped = TransportError::other(rejected);
+        assert!(wrapped.is_permanent());
+        assert!(wrapped.downcast_ref::<io::Error>().is_some());
+
+        let made_permanent = TransportError::permanent(TransportError::other(fmt::Error));
+        assert!(made_permanent.is_permanent());
+        assert!(made_permanent.downcast_ref::<fmt::Error>().is_some());
+    }
+
+    #[test]
+    fn only_an_error_built_as_permanent_is_permanent() {
+        assert!(TransportError::permanent(fmt::Error).clone().is_permanent());
+        assert!(!TransportError::other(fmt::Error).is_permanent());
+        assert!(!TransportError::from("down").is_permanent());
     }
 }

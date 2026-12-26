@@ -29,7 +29,13 @@ use event_listener::Event;
 /// through one sender. It is single-consumer / multi-producer despite the "SPSC"
 /// lineage, and `MailboxSender` is deliberately not `Clone`.
 ///
-/// Capacity is fixed. It supports a non-blocking `try_push`, a synchronous
+/// Capacity is fixed and binds entries only. A barrier or the last message is
+/// taken at once even when the queue is full, because its sender awaits an
+/// answer and must not park its thread for it. The queue can exceed `capacity`
+/// by one barrier per caller that is waiting for one: a caller that gave up
+/// leaves its barrier behind, and the next barrier removes it.
+///
+/// For entries it supports a non-blocking `try_push`, a synchronous
 /// `push_blocking` that parks the calling thread on a `Condvar` when full, a
 /// drop-oldest `force_push` that overwrites the head, and — under the
 /// `async-log` feature — an async `send` that yields the *task* until room frees.
@@ -102,12 +108,6 @@ pub(crate) enum ForcePush<T> {
     Rejected(T),
     /// The mailbox is sealed or the receiver dropped.
     Closed(T),
-}
-
-enum Push {
-    Entry,
-    Barrier,
-    Last,
 }
 
 #[derive(Debug)]
@@ -196,26 +196,13 @@ impl<T> MailboxSender<T> {
     /// Designed for the sync `logger.log()` caller path under
     /// `OverflowPolicy::Block`.
     pub(crate) fn push_blocking(&self, msg: T) -> Result<(), SendError<T>> {
-        self.push_waiting(msg, Push::Entry)
-    }
-
-    /// [`push_blocking`](Self::push_blocking) for a message that a sealed
-    /// mailbox still takes.
-    pub(crate) fn push_barrier_blocking(&self, msg: T) -> Result<(), SendError<T>> {
-        self.push_waiting(msg, Push::Barrier)
-    }
-
-    /// [`push_blocking`](Self::push_blocking), after which only barriers are
-    /// accepted.
-    pub(crate) fn push_last_blocking(&self, msg: T) -> Result<(), SendError<T>> {
-        self.push_waiting(msg, Push::Last)
-    }
-
-    fn push_waiting(&self, msg: T, push: Push) -> Result<(), SendError<T>> {
         let capacity = self.inner.capacity;
         let receiver_dropped = &self.inner.receiver_dropped;
         let mut state = self.inner.state.lock();
-        while state.queue.len() >= capacity && !receiver_dropped.load(Ordering::Acquire) {
+        while state.queue.len() >= capacity
+            && !state.sealed
+            && !receiver_dropped.load(Ordering::Acquire)
+        {
             if state.parked == 0 {
                 state.taken = 0;
                 state.since = Instant::now();
@@ -225,20 +212,66 @@ impl<T> MailboxSender<T> {
             state.parked -= 1;
         }
         // Checked after the wait: the mailbox can be sealed while parked.
-        let refused = state.sealed && !matches!(push, Push::Barrier);
-        if refused || receiver_dropped.load(Ordering::Acquire) {
+        if state.sealed || receiver_dropped.load(Ordering::Acquire) {
             return Err(SendError(msg));
         }
-        state.sealed |= matches!(push, Push::Last);
         state.queue.push_back(msg);
         drop(state);
         self.inner.consumer_waker.wake();
         Ok(())
     }
 
+    /// Push a barrier without waiting for room. A sealed mailbox still takes
+    /// it. Removes the queued messages that `abandoned` accepts. Errors only if
+    /// the receiver dropped.
+    pub(crate) fn push_barrier(
+        &self,
+        msg: T,
+        abandoned: impl Fn(&T) -> bool,
+    ) -> Result<(), SendError<T>> {
+        let mut state = self.inner.state.lock();
+        if self.inner.receiver_dropped.load(Ordering::Acquire) {
+            return Err(SendError(msg));
+        }
+        let before = state.queue.len();
+        state.queue.retain(|queued| !abandoned(queued));
+        let removed = before - state.queue.len();
+        state.queue.push_back(msg);
+        drop(state);
+        self.inner.consumer_waker.wake();
+        // Parked producers count on the messages that were ahead of them to
+        // complete a wake batch, and some of those are gone.
+        if removed > 0 {
+            self.inner.producer_condvar.notify_all();
+            #[cfg(feature = "async-log")]
+            self.inner.room.notify_additional(removed);
+        }
+        Ok(())
+    }
+
+    /// Push the last message without waiting for room. Only barriers are
+    /// accepted after it, and waiting producers are refused. Errors if the
+    /// mailbox is already sealed or the receiver dropped.
+    pub(crate) fn push_last(&self, msg: T) -> Result<(), SendError<T>> {
+        let mut state = self.inner.state.lock();
+        if state.sealed || self.inner.receiver_dropped.load(Ordering::Acquire) {
+            return Err(SendError(msg));
+        }
+        state.sealed = true;
+        state.queue.push_back(msg);
+        drop(state);
+        self.inner.consumer_waker.wake();
+        // The consumer wakes producers as it takes messages. It can be stuck on
+        // one, and fewer can be left than there are async producers waiting.
+        self.inner.producer_condvar.notify_all();
+        #[cfg(feature = "async-log")]
+        self.inner.room.notify(usize::MAX);
+        Ok(())
+    }
+
     /// Async push that awaits room, yielding the task (not parking the thread)
-    /// while a `Block`-policy mailbox is full. Errors only if the receiver
-    /// dropped while waiting.
+    /// while a `Block`-policy mailbox is full. Errors if the mailbox is sealed
+    /// or the receiver drops.
     ///
     /// Cancellation-safe: dropping the returned future before it resolves
     /// abandons the send — the entry is not enqueued (ADR 0009's cancellation
@@ -276,8 +309,8 @@ impl<T> Drop for MailboxSender<T> {
 
 impl<T> MailboxReceiver<T> {
     /// Takes the oldest message and wakes parked producers when a batch is
-    /// due. A producer parks only on a full queue, which holds enough messages
-    /// to complete any batch no larger than `capacity`.
+    /// due. A producer parks only while the queue holds `capacity` messages or
+    /// more, which is enough to complete any batch.
     fn pop(&self, mut state: MutexGuard<'_, State<T>>) -> Option<T> {
         let msg = state.queue.pop_front()?;
         let inner = &self.inner;
@@ -353,6 +386,7 @@ impl<T> Drop for MailboxReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::finishes;
     use futures::executor::block_on;
     use futures::StreamExt;
 
@@ -561,48 +595,225 @@ mod tests {
 
     #[test]
     fn a_sealed_mailbox_takes_barriers_only() {
-        let (tx, mut rx) = channel::<u32>(4);
-        tx.push_last_blocking(1).unwrap();
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(4);
+            tx.push_last(1).unwrap();
 
-        assert!(matches!(tx.try_push(2), Err(TryPushError::Closed(2))));
-        assert_eq!(
-            tx.force_push_dropping_oldest(3, |_| true),
-            ForcePush::Closed(3)
-        );
-        assert!(tx.push_blocking(4).is_err());
-        assert!(tx.push_barrier_blocking(5).is_ok());
-        assert_eq!(
-            [rx.try_next(), rx.try_next(), rx.try_next()],
-            [Some(1), Some(5), None]
-        );
+            assert!(matches!(tx.try_push(2), Err(TryPushError::Closed(2))));
+            assert_eq!(
+                tx.force_push_dropping_oldest(3, |_| true),
+                ForcePush::Closed(3)
+            );
+            assert!(tx.push_blocking(4).is_err());
+            assert!(tx.push_barrier(5, |_| false).is_ok());
+            assert_eq!(
+                [rx.try_next(), rx.try_next(), rx.try_next()],
+                [Some(1), Some(5), None]
+            );
+        });
     }
 
     #[test]
     fn a_producer_parked_when_the_mailbox_is_sealed_is_refused() {
-        let (tx, mut rx) = channel::<u32>(1);
-        tx.try_push(1).unwrap();
-        let tx = Arc::new(tx);
-        let park = |msg: u32, last: bool| {
-            let tx = Arc::clone(&tx);
-            let handle = std::thread::spawn(move || match last {
-                true => tx.push_last_blocking(msg).is_ok(),
-                false => tx.push_blocking(msg).is_ok(),
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(1);
+            tx.try_push(1).unwrap();
+            let tx = Arc::new(tx);
+            let producer = std::thread::spawn({
+                let tx = Arc::clone(&tx);
+                move || tx.push_blocking(2).is_ok()
             });
             std::thread::sleep(Duration::from_millis(50));
-            handle
-        };
-        let sealer = park(2, true);
-        let late = park(3, false);
+            tx.push_last(3).unwrap();
 
-        // Whichever wakes first, the entry is queued before the seal or refused.
-        let mut received = Vec::new();
-        while received.last() != Some(&2) {
-            received.extend(rx.try_next());
+            assert_eq!(rx.try_next(), Some(1));
+            assert_eq!(rx.try_next(), Some(3));
+            assert!(!producer.join().unwrap());
+            assert_eq!(rx.try_next(), None);
+        });
+    }
+
+    #[test]
+    fn barriers_enter_a_full_queue_and_entries_still_wait_for_room() {
+        finishes(|| {
+            let (tx, mut rx) = channel::<u32>(1);
+            tx.try_push(1).unwrap();
+            tx.push_barrier(2, |_| false).unwrap();
+            tx.push_barrier(3, |_| false).unwrap();
+
+            for expected in [1, 2] {
+                assert!(matches!(tx.try_push(4), Err(TryPushError::Full(4))));
+                assert_eq!(rx.try_next(), Some(expected));
+            }
+            assert_eq!(rx.try_next(), Some(3));
+            assert!(tx.try_push(4).is_ok());
+        });
+    }
+
+    /// Barriers past the capacity make a batch wake producers that then find
+    /// the queue still full, and each must be woken again.
+    #[test]
+    fn parked_producers_finish_while_barriers_overfill_the_queue() {
+        const EACH: u32 = 2_000;
+        let (tx, mut rx) = channel::<u32>(4);
+        let tx = Arc::new(tx);
+        let mut senders = Vec::new();
+        for barriers in [false, false, true, true] {
+            let tx = Arc::clone(&tx);
+            senders.push(std::thread::spawn(move || {
+                for i in 0..EACH {
+                    match barriers {
+                        true => tx.push_barrier(i, |_| false).unwrap(),
+                        false => tx.push_blocking(i).unwrap(),
+                    }
+                }
+            }));
         }
-        assert!(sealer.join().unwrap());
-        let late_was_accepted = late.join().unwrap();
-        assert_eq!(late_was_accepted, received.contains(&3));
-        assert_eq!(rx.try_next(), None);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            block_on(async {
+                for _ in 0..4 * EACH {
+                    rx.next().await.unwrap();
+                }
+            });
+            done_tx.send(()).unwrap();
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(20)), Ok(()));
+        for sender in senders {
+            sender.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    fn waiting_async_producers_finish_while_barriers_overfill_the_queue() {
+        const EACH: u32 = 500;
+        let (tx, mut rx) = channel::<u32>(2);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let produce = |barriers: bool| {
+                let tx = &tx;
+                async move {
+                    for i in 0..EACH {
+                        if barriers {
+                            tx.push_barrier(i, |_| false).unwrap();
+                            // Lets the consumer take some before the next one.
+                            if i % 7 == 0 {
+                                yield_once().await;
+                            }
+                        } else {
+                            tx.send(i).await.unwrap();
+                        }
+                    }
+                }
+            };
+            let drain = async {
+                for _ in 0..5 * EACH {
+                    rx.next().await.unwrap();
+                    yield_once().await;
+                }
+            };
+            block_on(async {
+                futures::join!(
+                    produce(false),
+                    produce(false),
+                    produce(false),
+                    produce(false),
+                    produce(true),
+                    drain
+                )
+            });
+            done_tx.send(()).unwrap();
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(20)), Ok(()));
+    }
+
+    #[cfg(feature = "async-log")]
+    async fn yield_once() {
+        let mut yielded = false;
+        futures::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    #[test]
+    fn removing_abandoned_barriers_wakes_a_parked_producer() {
+        finishes(|| {
+            let (tx, _rx) = channel::<u32>(2);
+            tx.push_barrier(0, |_| false).unwrap();
+            tx.push_barrier(0, |_| false).unwrap();
+            let tx = Arc::new(tx);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn({
+                let tx = Arc::clone(&tx);
+                move || done_tx.send(tx.push_blocking(1).is_ok())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+
+            tx.push_barrier(2, |queued| *queued == 0).unwrap();
+
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        });
+    }
+
+    #[test]
+    fn sealing_refuses_parked_producers_at_once() {
+        finishes(|| {
+            let (tx, _rx) = channel::<u32>(1);
+            tx.try_push(0).unwrap();
+            let tx = Arc::new(tx);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            for i in 0..3 {
+                let (tx, done_tx) = (Arc::clone(&tx), done_tx.clone());
+                std::thread::spawn(move || done_tx.send(tx.push_blocking(i).is_err()));
+            }
+            while tx.inner.state.lock().parked < 3 {
+                std::thread::yield_now();
+            }
+
+            tx.push_last(9).unwrap();
+
+            for _ in 0..3 {
+                assert_eq!(done_rx.recv(), Ok(true));
+            }
+        });
+    }
+
+    #[cfg(feature = "async-log")]
+    #[test]
+    fn sealing_refuses_waiting_async_producers_at_once() {
+        use futures::FutureExt;
+        use std::future::Future;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Woken(AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, _rx) = channel::<u32>(1);
+        tx.try_push(0).unwrap();
+        let mut waiting: Vec<_> = (0..3).map(|i| Box::pin(tx.send(i))).collect();
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = Arc::clone(&woken).into();
+        let mut cx = Context::from_waker(&waker);
+        for send in &mut waiting {
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+        }
+
+        tx.push_last(9).unwrap();
+
+        assert_eq!(woken.0.load(Ordering::SeqCst), 3);
+        for send in waiting {
+            assert!(matches!(send.now_or_never(), Some(Err(_))));
+        }
     }
 
     #[test]

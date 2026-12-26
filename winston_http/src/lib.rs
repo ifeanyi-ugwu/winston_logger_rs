@@ -1,27 +1,76 @@
 //! HTTP transport for winston.
 //!
-//! Sends log entries to an HTTP endpoint as JSON. With `batch_size` set, the
-//! transport buffers entries and POSTs them as a JSON array when the buffer
-//! fills; the leftover buffer drains during `close()`.
+//! POSTs log entries to an HTTP endpoint as JSON: one entry as an object, several
+//! as an array. The Logger's queue batches entries that are waiting, so a burst
+//! becomes one request and a quiet service sends each entry as it arrives. The
+//! transport keeps no buffer of its own, so an `Err` leaves nothing queued here
+//! and [`Retry`](winston_transport::Retry) can repeat the call. An `Err` from a
+//! timeout or a lost answer does not prove the endpoint stored nothing, so a
+//! repeat can deliver an entry twice. Each entry carries a content-derived `_id`
+//! for the receiver to deduplicate on.
 //!
 //! # Runtime requirement
 //!
-//! Uses `reqwest::Client` (async), which requires a tokio reactor. Construct
-//! the Logger that owns this transport with [`tokio_spawner`] so the
-//! per-transport `WritableStream` task runs inside a tokio runtime:
+//! Requests run on a tokio runtime. The transport keeps the runtime that is
+//! current when it is built, or else the one current at the first write that has
+//! one, and sends through it from whichever executor drives the Logger. If that
+//! runtime has shut down, the next write moves to the runtime running at that
+//! moment, and fails with a permanent error when there is none. A request in
+//! flight at the shutdown is sent again on the new runtime, so without
+//! [`Retry`](winston_transport::Retry) the endpoint can receive it twice. The
+//! runtime needs its time and IO drivers (`enable_all`): without them the request
+//! task panics and the write fails with a permanent error that says so. Dropping
+//! a write aborts its request. Construct the Logger with [`tokio_spawner`] to run
+//! its per-transport task on tokio too:
 //!
 //! ```ignore
 //! let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-//! logger.add_transport(HttpTransport::builder().url("https://...").build());
+//! logger.add_transport(HttpTransport::builder().url("https://...").build()?);
 //! ```
+//!
+//! A current-thread runtime runs a request only while its thread is driving the
+//! runtime. A write awaited while that thread is blocked, as with the synchronous
+//! `Logger::close` and `Logger::flush`, or idle, never progresses, and the
+//! request timeout cannot fire. Use `Logger::close_async` there, or a
+//! multi-thread runtime.
+//!
+//! # Errors
+//!
+//! A non-2xx answer is an [`HttpError`] that carries the status and any
+//! `Retry-After` delay; reach it with `TransportError::downcast_ref`. Redirects
+//! are never followed, whatever the client configuration: a followed redirect
+//! turns the POST into a GET without its body. A 3xx is an error. A 3xx and a 4xx
+//! other than 408 and 429 are permanent. Other failures are transient, except a
+//! request that cannot be built, which is permanent. No error text contains the
+//! URL.
+//!
+//! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
+//! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
+//! gets one attempt, so closing against an endpoint that hangs takes up to the
+//! number of queued batches times the timeout. Keep the timeout well below the
+//! `Retry` limit.
 
 use logform::{FormattedEntry, LogInfo};
-use reqwest::Client;
+use reqwest::{
+    header::{HeaderValue, RETRY_AFTER},
+    redirect, Client, ClientBuilder,
+};
 use serde_json::Value;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::runtime::Handle;
 use winston_transport::{
     content_id, DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
 };
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Flatten `entry` to JSON and stamp an `_id` field with its [`content_id`].
 /// The endpoint can dedup on `_id` to make a re-POST (after a crash-retry on
@@ -36,128 +85,346 @@ fn flat_with_id(entry: &LogInfo) -> Value {
     v
 }
 
+/// The endpoint answered with a status other than 2xx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpError {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The delay from a `Retry-After` header given in seconds. A date is ignored.
+    /// [`Retry`](winston_transport::Retry) does not read it.
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP error: {}", self.status)
+    }
+}
+
+impl Error for HttpError {}
+
+/// A failure of the request itself, with the URL removed from its text.
+#[derive(Debug)]
+struct RequestError(reqwest::Error);
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl Error for RequestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
+
+#[derive(Debug)]
+struct NoRuntime;
+
+impl fmt::Display for NoRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the HTTP transport needs a tokio runtime and none is running")
+    }
+}
+
+impl Error for NoRuntime {}
+
+#[derive(Debug)]
+struct RuntimeGone;
+
+impl fmt::Display for RuntimeGone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the tokio runtime the HTTP transport was built in has shut down and none is running",
+        )
+    }
+}
+
+impl Error for RuntimeGone {}
+
+#[derive(Debug)]
+struct RequestPanicked;
+
+impl fmt::Display for RequestPanicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the request task panicked; the tokio runtime needs its time and IO drivers, \
+             so build it with `enable_all`",
+        )
+    }
+}
+
+impl Error for RequestPanicked {}
+
+/// Aborts the request task when the write that spawned it is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+struct SendAborted;
+
+impl fmt::Display for SendAborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the request task was cancelled before it finished")
+    }
+}
+
+impl Error for SendAborted {}
+
+fn is_permanent_status(status: u16) -> bool {
+    (300..500).contains(&status) && status != 408 && status != 429
+}
+
+/// Adjusts the `reqwest` client the transport builds.
+type ConfigureClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>;
+
 #[derive(Clone)]
 pub struct HttpTransportOptions {
     pub url: String,
     pub headers: Option<HashMap<String, String>>,
+    /// Timeout for each request. Defaults to 10 seconds. It is applied after
+    /// [`configure_client`](HttpTransportOptions::configure_client), so a timeout
+    /// set there is replaced.
     pub timeout: Option<Duration>,
-    /// When set and > 1, buffer entries and POST them as an array when the
-    /// buffer reaches this size. Final buffer drains during `close()`.
-    pub batch_size: Option<usize>,
+    /// Adjusts the client before it is built, for a private CA, a proxy or a
+    /// connection pool setting. The transport then turns redirects off and sets
+    /// the timeout, replacing whatever the closure chose for either. The type is
+    /// `reqwest` 0.12's, so the caller needs that version.
+    pub configure_client: Option<ConfigureClient>,
+}
+
+/// What a request needs, cheap to clone into a spawned task or an ingest handle.
+#[derive(Clone)]
+struct Sender {
+    client: Client,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    runtime: Arc<Mutex<Option<Handle>>>,
+}
+
+impl Sender {
+    async fn post(&self, logs: &[LogInfo]) -> TransportResult<()> {
+        if logs.is_empty() {
+            return Ok(());
+        }
+        // One entry goes as an object and several as an array. Each carries an
+        // `_id` so a dedup-aware endpoint absorbs a repeated POST.
+        let body = if logs.len() == 1 {
+            serde_json::to_vec(&flat_with_id(&logs[0]))
+        } else {
+            serde_json::to_vec(&logs.iter().map(flat_with_id).collect::<Vec<_>>())
+        }
+        .map_err(TransportError::permanent)?;
+
+        let mut request = self.client.post(&self.url).body(body);
+        if let Some(headers) = &self.headers {
+            for (key, value) in headers {
+                request = request.header(key, value);
+            }
+        }
+        let mut request = request
+            .build()
+            .map_err(|e| TransportError::permanent(RequestError(e.without_url())))?;
+        request
+            .headers_mut()
+            .entry(reqwest::header::CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/json"));
+
+        let response = self.execute(request).await?;
+
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let err = HttpError {
+            status: status.as_u16(),
+            retry_after,
+        };
+        Err(if is_permanent_status(err.status) {
+            TransportError::permanent(err)
+        } else {
+            TransportError::other(err)
+        })
+    }
+
+    /// Sends `request` on a tokio runtime, whichever executor polls this. The task
+    /// is aborted if this future is dropped, so a cancelled write does not
+    /// deliver later.
+    async fn execute(&self, request: reqwest::Request) -> TransportResult<reqwest::Response> {
+        let first = self
+            .runtime()
+            .ok_or_else(|| TransportError::permanent(NoRuntime))?;
+        let again = request.try_clone();
+
+        let outcome = match self.spawn_on(&first, request).await {
+            // The runtime the transport was built in has shut down. Another one
+            // may be running the Logger now.
+            Err(e) if e.is_cancelled() => match (again, self.replace_runtime()) {
+                (Some(request), Some(current)) => self.spawn_on(&current, request).await,
+                _ => return Err(TransportError::permanent(RuntimeGone)),
+            },
+            other => other,
+        };
+        match outcome {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => {
+                let permanent = e.is_builder();
+                let err = RequestError(e.without_url());
+                Err(if permanent {
+                    TransportError::permanent(err)
+                } else {
+                    TransportError::other(err)
+                })
+            }
+            Err(e) if e.is_cancelled() => Err(TransportError::permanent(RuntimeGone)),
+            Err(e) if e.is_panic() => Err(TransportError::permanent(RequestPanicked)),
+            Err(_) => Err(TransportError::other(SendAborted)),
+        }
+    }
+
+    /// The runtime requests go to: the one found by an earlier write, else the one
+    /// running now, which is then kept.
+    fn runtime(&self) -> Option<Handle> {
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Handle::try_current().ok();
+        }
+        slot.clone()
+    }
+
+    /// Moves to the runtime running now, after the kept one shut down.
+    fn replace_runtime(&self) -> Option<Handle> {
+        let current = Handle::try_current().ok()?;
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(current.clone());
+        Some(current)
+    }
+
+    async fn spawn_on(
+        &self,
+        runtime: &Handle,
+        request: reqwest::Request,
+    ) -> Result<Result<reqwest::Response, reqwest::Error>, tokio::task::JoinError> {
+        let client = self.client.clone();
+        let mut task = AbortOnDrop(runtime.spawn(async move { client.execute(request).await }));
+        (&mut task.0).await
+    }
 }
 
 pub struct HttpTransport {
-    client: Client,
-    options: HttpTransportOptions,
-    /// Owned by `&mut self` access through the `WritableStream` task — no Mutex.
-    buffer: Vec<LogInfo>,
+    sender: Sender,
+}
+
+/// Why [`HttpTransportBuilder::build`] refused to build a transport.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// No URL was set.
+    MissingUrl,
+    /// The URL does not parse. The reason never repeats the URL.
+    InvalidUrl(String),
+    /// The `reqwest` client could not be built, for example from a setting made in
+    /// [`configure_client`](HttpTransportBuilder::configure_client).
+    Client(reqwest::Error),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildError::MissingUrl => f.write_str("the HTTP transport needs a URL"),
+            BuildError::InvalidUrl(reason) => {
+                write!(f, "the HTTP transport URL is invalid: {reason}")
+            }
+            BuildError::Client(_) => f.write_str("the HTTP client could not be built"),
+        }
+    }
+}
+
+impl Error for BuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            BuildError::Client(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 impl HttpTransport {
-    pub fn new(options: HttpTransportOptions) -> Self {
-        let client = Client::builder()
-            .timeout(options.timeout.unwrap_or(Duration::from_secs(10)))
-            .build()
-            .expect("Failed to build HTTP client");
-
-        Self {
-            client,
-            options,
-            buffer: Vec::new(),
+    pub fn new(options: HttpTransportOptions) -> Result<Self, BuildError> {
+        if options.url.is_empty() {
+            return Err(BuildError::MissingUrl);
         }
+        if let Err(e) = reqwest::Url::parse(&options.url) {
+            return Err(BuildError::InvalidUrl(e.to_string()));
+        }
+        let mut client = ClientBuilder::new();
+        if let Some(configure) = &options.configure_client {
+            client = configure(client);
+        }
+        // A followed redirect turns the POST into a GET without its body, so
+        // redirects stay off whatever the closure chose.
+        let client = client
+            .redirect(redirect::Policy::none())
+            .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
+            .build()
+            .map_err(|e| BuildError::Client(e.without_url()))?;
+
+        Ok(Self {
+            sender: Sender {
+                client,
+                url: options.url,
+                headers: options.headers,
+                runtime: Arc::new(Mutex::new(Handle::try_current().ok())),
+            },
+        })
     }
 
     pub fn builder() -> HttpTransportBuilder {
         HttpTransportBuilder::new()
     }
-
-    async fn send_logs(&self, logs: &[LogInfo]) -> TransportResult<()> {
-        if logs.is_empty() {
-            return Ok(());
-        }
-
-        let mut request = self.client.post(&self.options.url);
-        if let Some(headers) = &self.options.headers {
-            for (key, value) in headers {
-                request = request.header(key, value);
-            }
-        }
-
-        // Single-entry payload as JSON object; multi-entry as an array —
-        // matches the legacy wire format. Each entry carries an `_id` so a
-        // dedup-aware endpoint can absorb retried POSTs.
-        let response = if logs.len() == 1 {
-            request.json(&flat_with_id(&logs[0]))
-        } else {
-            let flat_logs: Vec<_> = logs.iter().map(flat_with_id).collect();
-            request.json(&flat_logs)
-        }
-        .send()
-        .await
-        .map_err(TransportError::other)?;
-
-        if !response.status().is_success() {
-            return Err(TransportError::from(format!(
-                "HTTP error: {}",
-                response.status()
-            )));
-        }
-        Ok(())
-    }
 }
 
 impl Transport for HttpTransport {
     const MEDIUM: Medium = Medium::Remote;
+    const BATCHED: bool = true;
 
     // No query — HTTP transport doesn't keep a local log store.
 
     async fn log(&mut self, entry: FormattedEntry) -> TransportResult<()> {
         // HTTP ships the structured entry as JSON; the rendered string is unused.
-        let info = entry.info;
-        if let Some(batch_size) = self.options.batch_size {
-            if batch_size > 1 {
-                self.buffer.push(info);
-                if self.buffer.len() >= batch_size {
-                    let to_send: Vec<LogInfo> = std::mem::take(&mut self.buffer);
-                    self.send_logs(&to_send).await?;
-                }
-                return Ok(());
-            }
-        }
-        self.send_logs(&[info]).await?;
-        Ok(())
+        self.sender.post(&[entry.info]).await
     }
 
-    async fn flush(&mut self) -> TransportResult<()> {
-        if !self.buffer.is_empty() {
-            let to_send: Vec<LogInfo> = std::mem::take(&mut self.buffer);
-            self.send_logs(&to_send).await?;
-        }
-        Ok(())
-    }
-
-    async fn close(mut self) -> TransportResult<()> {
-        self.flush().await
+    async fn log_batch(&mut self, entries: Vec<FormattedEntry>) -> TransportResult<()> {
+        let logs: Vec<LogInfo> = entries.into_iter().map(|e| e.info).collect();
+        self.sender.post(&logs).await
     }
 }
 
 impl Ingestible for HttpTransport {
     fn ingest_handle(&self) -> Box<dyn DynIngestHandle> {
         Box::new(HttpIngestHandle {
-            client: self.client.clone(),
-            url: self.options.url.clone(),
-            headers: self.options.headers.clone(),
+            sender: self.sender.clone(),
         })
     }
 }
 
 /// Out-of-band ingest target. Each call POSTs the batch as a single JSON
-/// payload — single entry as an object, multi-entry as an array — matching
-/// the wire shape of the live transport's batched send.
+/// payload, in the wire shape of the live transport's send.
 struct HttpIngestHandle {
-    client: Client,
-    url: String,
-    headers: Option<HashMap<String, String>>,
+    sender: Sender,
 }
 
 impl DynIngestHandle for HttpIngestHandle {
@@ -165,34 +432,7 @@ impl DynIngestHandle for HttpIngestHandle {
         &'s self,
         logs: Vec<LogInfo>,
     ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
-        Box::pin(async move {
-            if logs.is_empty() {
-                return Ok(());
-            }
-            let mut request = self.client.post(&self.url);
-            if let Some(headers) = &self.headers {
-                for (key, value) in headers {
-                    request = request.header(key, value);
-                }
-            }
-            let response = if logs.len() == 1 {
-                request.json(&flat_with_id(&logs[0]))
-            } else {
-                let flat: Vec<_> = logs.iter().map(flat_with_id).collect();
-                request.json(&flat)
-            }
-            .send()
-            .await
-            .map_err(TransportError::other)?;
-
-            if !response.status().is_success() {
-                return Err(TransportError::from(format!(
-                    "HTTP error: {}",
-                    response.status()
-                )));
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.sender.post(&logs).await })
     }
 }
 
@@ -213,7 +453,7 @@ impl HttpTransportBuilder {
                 url: String::new(),
                 headers: None,
                 timeout: None,
-                batch_size: None,
+                configure_client: None,
             },
         }
     }
@@ -233,15 +473,28 @@ impl HttpTransportBuilder {
         self
     }
 
-    pub fn batch_size(mut self, size: usize) -> Self {
-        self.options.batch_size = Some(size);
+    /// Adjusts the client the transport builds, for example to trust a private CA:
+    ///
+    /// ```ignore
+    /// HttpTransport::builder()
+    ///     .url("https://logs.internal/ingest")
+    ///     .configure_client(|client| client.add_root_certificate(ca.clone()))
+    ///     .build()?;
+    /// ```
+    ///
+    /// Redirects stay off and the timeout is the transport's, whatever `configure`
+    /// sets for them. [`build`](HttpTransportBuilder::build) returns
+    /// [`BuildError::Client`] if the configured client cannot be built.
+    pub fn configure_client(
+        mut self,
+        configure: impl Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static,
+    ) -> Self {
+        self.options.configure_client = Some(Arc::new(configure));
         self
     }
 
-    pub fn build(self) -> HttpTransport {
-        if self.options.url.is_empty() {
-            panic!("URL is required for HTTP transport");
-        }
+    /// Builds the transport, or says why it cannot be built.
+    pub fn build(self) -> Result<HttpTransport, BuildError> {
         HttpTransport::new(self.options)
     }
 }
@@ -256,7 +509,7 @@ pub type TokioSpawner =
 ///
 /// ```ignore
 /// let logger = Logger::new_with_spawner(None, winston_http::tokio_spawner());
-/// logger.add_transport(HttpTransport::builder().url("https://...").build());
+/// logger.add_transport(HttpTransport::builder().url("https://...").build()?);
 /// ```
 ///
 /// Must be called from inside a tokio runtime — panics otherwise.
@@ -282,89 +535,97 @@ mod tests {
     };
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
     use winston_streams::TransportSink;
+    use winston_transport::Retry;
 
-    /// Mock HTTP server that records POSTed JSON bodies and (optionally) the
-    /// request headers from each POST. A body is recorded before its response is
-    /// written, so a completed send is already visible to the test. Binds an
-    /// OS-assigned port and returns it, so concurrent tests never collide.
-    fn run_mock_server(
-        received_data: Arc<Mutex<Vec<Value>>>,
-        last_headers: Option<Arc<Mutex<HashMap<String, String>>>>,
-    ) -> u16 {
+    /// What a scripted server saw of one request.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        status: u16,
+        method: String,
+        headers: HashMap<String, String>,
+        raw_headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Seen {
+        fn entries(&self) -> Vec<Value> {
+            match serde_json::from_slice::<Value>(&self.body) {
+                Ok(Value::Array(items)) => items,
+                Ok(one) => vec![one],
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+
+    /// Answers requests in order with the scripted `(status, extra headers)`, then
+    /// 200 once the script runs out.
+    fn scripted_server(
+        script: Vec<(u16, Vec<(&'static str, String)>)>,
+    ) -> (u16, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+        let recorded = seen.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let received_data = received_data.clone();
-                let last_headers = last_headers.clone();
-                thread::spawn(move || {
-                    let mut reader = std::io::BufReader::new(&stream);
-                    let mut request = String::new();
-                    if reader.read_line(&mut request).is_err() {
-                        return;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).is_err() {
+                    continue;
+                }
+                let mut parts = request.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                let mut raw_headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
                     }
-
-                    if !request.starts_with("POST") {
-                        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                        return;
+                    if let Some((k, v)) = line.split_once(':') {
+                        raw_headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+                        headers.insert(k.trim().to_lowercase(), v.trim().to_string());
                     }
-
-                    let mut headers = HashMap::new();
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).is_err() {
-                            break;
-                        }
-                        if line.trim().is_empty() {
-                            break;
-                        }
-                        if let Some(colon_index) = line.find(':') {
-                            let key = line[..colon_index].trim().to_lowercase();
-                            let value = line[colon_index + 1..].trim().to_string();
-                            headers.insert(key, value);
-                        }
-                    }
-
-                    if let Some(slot) = &last_headers {
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = headers.clone();
-                        }
-                    }
-
-                    let content_length = headers
-                        .get("content-length")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0);
-
-                    if content_length > 0 {
-                        let mut body_buffer = vec![0; content_length];
-                        if reader.read_exact(&mut body_buffer).is_ok() {
-                            let body = String::from_utf8_lossy(&body_buffer).to_string();
-                            if let Ok(data) = serde_json::from_str::<Value>(&body) {
-                                if let Ok(mut received) = received_data.lock() {
-                                    received.push(data);
-                                }
-                            } else if let Ok(data_array) = serde_json::from_str::<Vec<Value>>(&body)
-                            {
-                                if let Ok(mut received) = received_data.lock() {
-                                    received.extend(data_array);
-                                }
-                            }
-                        }
-                    }
-
-                    let response =
-                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
+                }
+                let len = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let (status, extra) = script.lock().unwrap().pop_front().unwrap_or((200, vec![]));
+                recorded.lock().unwrap().push(Seen {
+                    status,
+                    method,
+                    headers,
+                    raw_headers,
+                    body,
                 });
+                let mut response =
+                    format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n");
+                for (k, v) in extra {
+                    response.push_str(&format!("{k}: {v}\r\n"));
+                }
+                response.push_str("\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
             }
         });
-        port
+        (port, seen)
+    }
+
+    fn entry(message: &str) -> FormattedEntry {
+        FormattedEntry::new(LogInfo::new("info", message), None)
+    }
+
+    fn messages(seen: &[Seen]) -> Vec<String> {
+        seen.iter()
+            .filter(|s| s.status / 100 == 2)
+            .flat_map(Seen::entries)
+            .filter_map(|e| e["message"].as_str().map(String::from))
+            .collect()
     }
 
     /// Spawner that schedules tasks onto the current tokio runtime. Same shape
@@ -377,13 +638,19 @@ mod tests {
         tokio::spawn(fut);
     }
 
+    fn url_of(port: u16) -> String {
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn retrying(transport: HttpTransport) -> Retry<HttpTransport> {
+        Retry::new(transport, Duration::from_secs(5)).initial_delay(Duration::from_millis(1))
+    }
+
     #[tokio::test]
     async fn test_single_log_http_send() {
-        let received_data = Arc::new(Mutex::new(Vec::new()));
-        let port = run_mock_server(received_data.clone(), None);
-        let url = format!("http://127.0.0.1:{}", port);
+        let (port, seen) = scripted_server(vec![]);
 
-        let transport = HttpTransport::builder().url(&url).build();
+        let transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
@@ -398,178 +665,559 @@ mod tests {
             .expect("write");
         writer.close().await.expect("close");
 
-        let received = received_data.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        let log_entry = &received[0];
-        assert_eq!(log_entry.get("level").and_then(Value::as_str), Some("info"));
-        assert_eq!(
-            log_entry.get("message").and_then(Value::as_str),
-            Some("Test single log")
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let body = &seen[0].entries()[0];
+        assert!(seen[0].body.starts_with(b"{"), "one entry is an object");
+        assert_eq!(body["level"], "info");
+        assert_eq!(body["message"], "Test single log");
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_one_post_carrying_every_entry() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+
+        transport
+            .log_batch(vec![entry("a"), entry("b"), entry("c")])
+            .await
+            .expect("log_batch");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request per batch");
+        assert!(
+            seen[0].body.starts_with(b"["),
+            "several entries are an array"
         );
+        assert_eq!(messages(&seen), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_transport_opts_into_queue_batching() {
+        const { assert!(<HttpTransport as Transport>::BATCHED) };
     }
 
     #[tokio::test]
-    async fn test_batched_logs_http_send() {
-        let received_data = Arc::new(Mutex::new(Vec::new()));
-        let port = run_mock_server(received_data.clone(), None);
+    async fn a_failed_batch_is_delivered_once_when_retried() {
+        let (port, seen) = scripted_server(vec![(503, vec![])]);
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
 
-        let url = format!("http://127.0.0.1:{}", port);
-        let transport = HttpTransport::builder().url(&url).batch_size(2).build();
-        let stream = WritableStream::builder(TransportSink(transport))
-            .strategy(CountQueuingStrategy::new(8))
-            .spawn(test_spawner);
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
-
-        let log1 = timestamp()
-            .transform(LogInfo::new("warn", "Test log 1 in batch"))
-            .unwrap();
-        let log2 = timestamp()
-            .transform(LogInfo::new("error", "Test log 2 in batch"))
-            .unwrap();
-        // First two trigger a batch send (size=2).
-        writer
-            .write(FormattedEntry::new(log1, None))
+        transport
+            .log_batch(vec![entry("a"), entry("b"), entry("c")])
             .await
-            .expect("write");
-        writer
-            .write(FormattedEntry::new(log2, None))
-            .await
-            .expect("write");
+            .expect("retry delivers");
 
-        // Third stays buffered until close() drains it.
-        let log3 = timestamp()
-            .transform(LogInfo::new("info", "Test log for flush"))
-            .unwrap();
-        writer
-            .write(FormattedEntry::new(log3, None))
-            .await
-            .expect("write");
-        writer.close().await.expect("close");
-
-        let received = received_data.lock().unwrap();
-        assert!(!received.is_empty(), "No logs received");
-
-        let batch = received
-            .first()
-            .and_then(|v| v.as_array())
-            .expect("first payload should be a 2-element array");
-        assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].get("level").and_then(Value::as_str), Some("warn"));
-        assert_eq!(batch[1].get("level").and_then(Value::as_str), Some("error"));
-
-        let flushed = received.iter().find(|entry| {
-            entry.get("message").and_then(Value::as_str) == Some("Test log for flush")
-        });
-        assert!(flushed.is_some(), "flush-on-close drained log not found");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one failed attempt, one delivery");
+        assert_eq!(messages(&seen), ["a", "b", "c"]);
     }
 
     #[tokio::test]
-    async fn flush_posts_the_partial_batch() {
-        let received_data = Arc::new(Mutex::new(Vec::new()));
-        let port = run_mock_server(received_data.clone(), None);
-        let url = format!("http://127.0.0.1:{}", port);
+    async fn a_failed_log_leaves_nothing_for_the_next_call() {
+        let (port, seen) = scripted_server(vec![(503, vec![])]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
-        let mut transport = HttpTransport::builder().url(&url).batch_size(10).build();
+        assert!(transport.log(entry("lost")).await.is_err());
+        transport.log(entry("next")).await.expect("log");
+        transport.flush().await.expect("flush");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["next"]);
+    }
+
+    #[tokio::test]
+    async fn test_http_headers() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut headers = HashMap::new();
+        headers.insert("X-Custom-Header".to_string(), "test-value".to_string());
+
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .build()
+            .unwrap();
         let log = timestamp()
-            .transform(LogInfo::new("info", "buffered"))
+            .transform(LogInfo::new("info", "Test with custom headers"))
             .unwrap();
         transport
             .log(FormattedEntry::new(log, None))
             .await
             .expect("log");
-        assert!(
-            received_data.lock().unwrap().is_empty(),
-            "sent before the batch filled"
-        );
 
-        transport.flush().await.expect("flush");
-
-        assert_eq!(received_data.lock().unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].headers["x-custom-header"], "test-value");
+        assert_eq!(seen[0].headers["content-type"], "application/json");
+        let body = &seen[0].entries()[0];
+        assert_eq!(body["message"], "Test with custom headers");
+        assert!(body.get("timestamp").is_some(), "timestamp at root level");
     }
 
     #[tokio::test]
-    async fn test_http_headers() {
-        let received_data = Arc::new(Mutex::new(Vec::new()));
-        let received_headers: Arc<Mutex<HashMap<String, String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let port = run_mock_server(received_data.clone(), Some(received_headers.clone()));
+    async fn ingest_handle_posts_batch() {
+        let (port, seen) = scripted_server(vec![]);
+        let transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+        let handle = transport.ingest_handle();
 
-        let url = format!("http://127.0.0.1:{}", port);
+        let a = LogInfo::new("info", "ingest a");
+        let b = LogInfo::new("warn", "ingest b");
+        handle.ingest(vec![a, b]).await.expect("ingest");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(messages(&seen), ["ingest a", "ingest b"]);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_an_error_and_the_body_is_not_replayed_elsewhere() {
+        let (target_port, target) = scripted_server(vec![]);
+        let location = format!("{}/moved", url_of(target_port));
+        let (port, origin) = scripted_server(vec![(302, vec![("Location", location)])]);
         let mut headers = HashMap::new();
-        headers.insert("X-Custom-Header".to_string(), "test-value".to_string());
+        headers.insert("X-Api-Key".to_string(), "secret".to_string());
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .build()
+            .unwrap();
 
-        let transport = HttpTransport::builder().url(&url).headers(headers).build();
+        let err = transport
+            .log(entry("a"))
+            .await
+            .expect_err("302 is an error");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(302));
+        assert_eq!(origin.lock().unwrap().len(), 1);
+        assert!(
+            target.lock().unwrap().is_empty(),
+            "the redirect was followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_error_is_permanent_and_retry_does_not_repeat_it() {
+        let (port, seen) = scripted_server(vec![(400, vec![]), (200, vec![])]);
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
+
+        let err = transport.log(entry("a")).await.expect_err("400");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(400));
+        assert_eq!(seen.lock().unwrap().len(), 1, "no second attempt");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_transient() {
+        let (port, _) = scripted_server(vec![(503, vec![])]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("503");
+
+        assert!(!err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(503));
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_and_request_timeout_are_transient() {
+        let (port, _) = scripted_server(vec![
+            (429, vec![("Retry-After", "7".to_string())]),
+            (408, vec![]),
+        ]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+
+        let limited = transport.log(entry("a")).await.expect_err("429");
+        let timed_out = transport.log(entry("a")).await.expect_err("408");
+
+        assert!(!limited.is_permanent());
+        assert!(!timed_out.is_permanent());
+        assert_eq!(
+            limited.downcast_ref::<HttpError>().unwrap().retry_after,
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_does_not_carry_the_url() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let url = format!("http://user:pw@127.0.0.1:{port}/ingest?token=SECRET");
+        let mut transport = HttpTransport::builder().url(&url).build().unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("refused");
+
+        assert!(!err.is_permanent());
+        let mut text = format!("{err} {err:?}");
+        let mut source = err.source();
+        while let Some(e) = source {
+            text.push_str(&format!(" {e} {e:?}"));
+            source = e.source();
+        }
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("pw"), "{text}");
+    }
+
+    /// Accepts connections and never answers. The returned streams keep them open.
+    fn hanging_server() -> (u16, Arc<Mutex<Vec<std::net::TcpStream>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                keep.lock().unwrap().push(stream);
+            }
+        });
+        (port, held)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_answers_times_out() {
+        let (port, _held) = hanging_server();
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
+            .await
+            .expect("the transport bounded its own request")
+            .expect_err("timeout");
+
+        assert!(!err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_configured_client_is_used() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .configure_client(|client| {
+                let mut defaults = reqwest::header::HeaderMap::new();
+                defaults.insert("x-from-client", "yes".parse().unwrap());
+                client.default_headers(defaults)
+            })
+            .build()
+            .unwrap();
+
+        transport.log(entry("a")).await.expect("log");
+
+        assert_eq!(seen.lock().unwrap()[0].headers["x-from-client"], "yes");
+    }
+
+    #[tokio::test]
+    async fn a_configured_timeout_gives_way_to_the_transports() {
+        let (port, _held) = hanging_server();
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .timeout(Duration::from_millis(150))
+            .configure_client(|client| client.timeout(Duration::from_secs(3600)))
+            .build()
+            .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), transport.log(entry("a")))
+            .await
+            .expect("the transport's timeout applied")
+            .expect_err("timeout");
+
+        assert!(!err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_url_with_a_fragment_is_delivered() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder()
+            .url(&format!("{}/a#frag", url_of(port)))
+            .build()
+            .unwrap();
+
+        transport.log(entry("a")).await.expect("log");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_the_same_url_is_an_error_whatever_the_configured_policy() {
+        let (port, seen) = scripted_server(vec![(302, vec![("Location", "/".to_string())])]);
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
+            .build()
+            .unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("302");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(302));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn a_307_never_reaches_the_second_host_whatever_the_configured_policy() {
+        let (target_port, target) = scripted_server(vec![]);
+        let location = format!("{}/moved", url_of(target_port));
+        let (port, _) = scripted_server(vec![(307, vec![("Location", location)])]);
+        let mut headers = HashMap::new();
+        headers.insert("X-Api-Key".to_string(), "secret".to_string());
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .configure_client(|client| client.redirect(redirect::Policy::limited(5)))
+            .build()
+            .unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("307");
+
+        assert!(err.is_permanent());
+        assert!(
+            target.lock().unwrap().is_empty(),
+            "the second host was reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_is_permanent_and_names_no_url() {
+        let mut headers = HashMap::new();
+        headers.insert("bad header".to_string(), "x".to_string());
+        let mut transport = HttpTransport::builder()
+            .url("http://127.0.0.1:1/?token=SECRET")
+            .headers(headers)
+            .build()
+            .unwrap();
+
+        let err = transport
+            .log(entry("a"))
+            .await
+            .expect_err("bad header name");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_url_without_a_host_is_permanent_and_names_no_url() {
+        let mut transport = HttpTransport::builder()
+            .url("mailto:ops@example.com?token=SECRET")
+            .build()
+            .unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("no host");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_scheme_is_permanent_and_names_no_url() {
+        let mut transport = HttpTransport::builder()
+            .url("ftp://127.0.0.1/?token=SECRET")
+            .build()
+            .unwrap();
+
+        let err = transport.log(entry("a")).await.expect_err("scheme");
+
+        assert!(err.is_permanent());
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+
+    #[test]
+    fn a_runtime_found_by_the_first_write_serves_later_writes_from_any_executor() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(transport.log(entry("first")))
+            .expect("first write inside a runtime");
+        futures::executor::block_on(transport.log(entry("second")))
+            .expect("second write from another executor");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_runtime_without_drivers_gives_a_permanent_error_naming_enable_all() {
+        let (port, _) = scripted_server(vec![]);
+        let bare = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let mut transport =
+            bare.block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("panicked");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("enable_all"), "{err}");
+    }
+
+    #[test]
+    fn a_write_with_no_runtime_is_a_permanent_error() {
+        let (port, _) = scripted_server(vec![]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("no runtime");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("tokio runtime"), "{err}");
+    }
+
+    #[test]
+    fn a_transport_built_in_a_runtime_sends_from_another_executor() {
+        let (port, seen) = scripted_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut transport = runtime
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
+
+        futures::executor::block_on(transport.log(entry("a"))).expect("log");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_a_failed_write_on_the_tokio_spawner() {
+        let (port, seen) = scripted_server(vec![(503, vec![]), (503, vec![])]);
+        let transport = retrying(HttpTransport::builder().url(&url_of(port)).build().unwrap());
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
         let (_locked, writer) = stream.get_writer().expect("get_writer");
 
-        let log = timestamp()
-            .transform(LogInfo::new("info", "Test with custom headers"))
-            .unwrap();
-        writer
-            .write(FormattedEntry::new(log, None))
-            .await
-            .expect("write");
+        writer.write(entry("a")).await.expect("write");
         writer.close().await.expect("close");
 
-        let h = received_headers.lock().unwrap();
-        assert_eq!(
-            h.get("x-custom-header").map(String::as_str),
-            Some("test-value")
-        );
-        assert_eq!(
-            h.get("content-type").map(String::as_str),
-            Some("application/json")
-        );
-
-        let received = received_data.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        let body = &received[0];
-        assert_eq!(body.get("level").and_then(Value::as_str), Some("info"));
-        assert_eq!(
-            body.get("message").and_then(Value::as_str),
-            Some("Test with custom headers")
-        );
-        assert!(
-            body.get("timestamp").is_some(),
-            "Timestamp should be at root level"
-        );
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
     }
 
-    /// Verifies `ingest_handle`: extract a handle, ingest a batch, confirm
-    /// the mock server received a single batched JSON array. The live sink
-    /// is not used in this path — out-of-band ingestion only.
+    #[test]
+    fn a_write_after_its_runtime_shut_down_uses_the_runtime_that_is_running() {
+        let (port, seen) = scripted_server(vec![]);
+        let built_in = tokio::runtime::Runtime::new().unwrap();
+        let mut transport = built_in
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
+        drop(built_in);
+        let running = tokio::runtime::Runtime::new().unwrap();
+
+        running
+            .block_on(transport.log(entry("a")))
+            .expect("log through the live runtime");
+
+        assert_eq!(messages(&seen.lock().unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn a_write_after_its_runtime_shut_down_with_none_running_is_permanent() {
+        let (port, _) = scripted_server(vec![]);
+        let built_in = tokio::runtime::Runtime::new().unwrap();
+        let mut transport = built_in
+            .block_on(async { HttpTransport::builder().url(&url_of(port)).build().unwrap() });
+        drop(built_in);
+
+        let err = futures::executor::block_on(transport.log(entry("a"))).expect_err("gone");
+
+        assert!(err.is_permanent());
+        assert!(err.to_string().contains("shut down"), "{err}");
+    }
+
     #[tokio::test]
-    async fn ingest_handle_posts_batch() {
-        let received_data = Arc::new(Mutex::new(Vec::new()));
-        let port = run_mock_server(received_data.clone(), None);
-        let url = format!("http://127.0.0.1:{}", port);
+    async fn dropping_a_write_cancels_its_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = closed.clone();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let flag = flag.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    // The request is read to its end, then the connection idles until
+                    // the client hangs up.
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build().unwrap();
 
-        let transport = HttpTransport::builder().url(&url).build();
-        let handle = transport.ingest_handle();
+        let dropped = tokio::time::timeout(Duration::from_millis(300), transport.log(entry("a")));
+        assert!(dropped.await.is_err(), "the server never answers");
 
-        let log_a = timestamp()
-            .transform(LogInfo::new("info", "ingest a"))
-            .unwrap();
-        let log_b = timestamp()
-            .transform(LogInfo::new("warn", "ingest b"))
-            .unwrap();
-        handle.ingest(vec![log_a, log_b]).await.expect("ingest");
+        for _ in 0..40 {
+            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the request was still open 2 s after its write was dropped");
+    }
 
-        let received = received_data.lock().unwrap();
-        let batch = received
-            .first()
-            .and_then(|v| v.as_array())
-            .expect("ingest sends a JSON array for >1 entry");
-        assert_eq!(batch.len(), 2);
-        assert_eq!(
-            batch[0].get("message").and_then(Value::as_str),
-            Some("ingest a")
+    #[tokio::test]
+    async fn a_caller_content_type_is_the_only_one_sent() {
+        let (port, seen) = scripted_server(vec![]);
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/vnd.api+json".to_string(),
         );
-        assert_eq!(
-            batch[1].get("message").and_then(Value::as_str),
-            Some("ingest b")
-        );
+        let mut transport = HttpTransport::builder()
+            .url(&url_of(port))
+            .headers(headers)
+            .build()
+            .unwrap();
+
+        transport.log(entry("a")).await.expect("log");
+
+        let seen = seen.lock().unwrap();
+        let types: Vec<_> = seen[0]
+            .raw_headers
+            .iter()
+            .filter(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(types, ["application/vnd.api+json"]);
+    }
+
+    #[test]
+    fn a_missing_url_is_a_build_error() {
+        let err = HttpTransport::builder().build().err().expect("no url");
+
+        assert!(matches!(err, BuildError::MissingUrl), "{err:?}");
+    }
+
+    #[test]
+    fn an_invalid_url_is_a_build_error_that_does_not_repeat_it() {
+        let err = HttpTransport::builder()
+            .url("//user:SECRET@")
+            .build()
+            .err()
+            .expect("relative url");
+
+        assert!(matches!(err, BuildError::InvalidUrl(_)), "{err:?}");
+        assert!(!format!("{err} {err:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_built_is_a_build_error_with_its_cause() {
+        let err = HttpTransport::builder()
+            .url("http://127.0.0.1:1/?token=SECRET")
+            .configure_client(|client| client.use_preconfigured_tls(0u8))
+            .build()
+            .err()
+            .expect("unusable tls config");
+
+        assert!(matches!(err, BuildError::Client(_)), "{err:?}");
+        assert!(err.source().is_some());
+        let mut text = format!("{err} {err:?}");
+        let mut source = err.source();
+        while let Some(e) = source {
+            text.push_str(&format!(" {e} {e:?}"));
+            source = e.source();
+        }
+        assert!(!text.contains("SECRET"), "{text}");
     }
 }

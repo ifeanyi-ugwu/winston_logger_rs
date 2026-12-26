@@ -72,6 +72,14 @@ the transport has flushed; `close()` does that and shuts the workers down. Call 
 of them before the process exits, or queued entries are lost. `winston::init_guarded`
 returns a guard that closes the global logger when it drops.
 
+**Async runtimes.** `flush` and `close` block the calling thread, and so do
+`remove_transport`, `configure` when it replaces transports, and dropping the last
+handle of an open logger. `flush_async` and `close_async` yield instead, also while a
+queue is full, so they finish on a current-thread runtime that runs the workers. Await
+`close_async` before the last handle drops. The default spawner gives each worker its
+own thread; `Logger::builder().spawner(..)` puts workers on a runtime. Inside a
+`futures` executor, such as `futures::executor::block_on`, the blocking calls panic.
+
 **Console is direct.** `stdout()` and `stderr()` write on the calling thread, so the
 line is out before `log` returns.
 
@@ -80,6 +88,27 @@ terminal) blocks the caller when its queue is full. A `Remote` transport (HTTP,
 MongoDB) drops the newest entry, so an unreachable service cannot stall the
 application. Override either with `LoggerTransport::with_overflow_policy`. Drops and
 failed writes are counted in `Logger::transport_stats`.
+
+**Logging from a transport.** A transport may log, directly or through a library that
+emits `log` or `tracing` events. An entry it logs on its worker's thread is dropped and
+counted if the target queue is full, because the worker could be waiting for itself.
+`winston::is_delivering` tells a bridge that the current thread is a worker, or is inside
+a direct sink's writer, so that it can leave such entries out. On that thread `flush`
+and `query_blocking` return an error, and `close` returns at once while the workers
+finish on their own. The next `flush` or `close` that can wait, or the guard from
+`init_guarded`, waits for them.
+
+Work that a transport moves to another thread, such as `spawn_blocking`, is not covered.
+It blocks on a full queue, and a transport that waits for work logging into its own full
+queue hangs. A transport also hangs if it waits for a thread that flushes or closes the
+logger that feeds it, for example a helper thread that its `close` joins.
+
+A transport that forwards entries to another logger should await `log_async` (feature
+`async-log`) and `flush_async`. Forwarding with `log` drops whatever the other queue has
+no room for: 972 of 1000 entries in one run with a queue of 8. Its `flush` must await
+`flush_async` on that logger and its `close` must await `close_async`, or closing the
+outer logger returns before the inner one has written its entries. It must never await
+either on the logger that feeds it.
 
 **Failed writes.** An error from a transport is counted and reported, and the
 transport keeps receiving entries. By default the report is a rate-limited line on
@@ -150,9 +179,10 @@ fn main() {
 
 A transport that connects to a service opens the connection on its first `log` and
 retries on the next, so a failed connection recovers. A transport with a bulk write
-path overrides `log_batch` and sets `BATCHED = true`. A transport that can be read
-back implements `Queryable`; one that accepts batches from another implements
-`Ingestible`.
+path overrides `log_batch` and sets `BATCHED = true`. A transport that overrides
+`close` flushes there too, since `close` can run without a `flush` before it. A
+transport that can be read back implements `Queryable`; one that accepts batches from
+another implements `Ingestible`.
 
 ## Crates
 

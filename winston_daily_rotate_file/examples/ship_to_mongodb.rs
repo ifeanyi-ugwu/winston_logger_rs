@@ -52,10 +52,9 @@ async fn main() {
     // Pull the rotation handle off BEFORE the Logger consumes the transport.
     let rotation = drf.rotation_handle();
 
-    // MongoDB needs a tokio reactor; the Logger's per-transport WritableStream
-    // tasks must run inside one. (DailyRotate itself doesn't need tokio, but
-    // using a single tokio spawner for the whole Logger keeps things simple
-    // when a tokio transport is in the mix.)
+    // The MongoDB transport runs its driver on the runtime it was built in, so
+    // the Logger's spawner does not have to be a tokio one; this example uses
+    // the tokio spawner anyway so every task shares the one runtime.
     let logger = Logger::new_with_spawner(
         Some(LoggerOptions::new().level("trace").format(json())),
         winston_mongodb::tokio_spawner(),

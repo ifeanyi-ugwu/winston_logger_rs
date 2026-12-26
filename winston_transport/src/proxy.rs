@@ -1,8 +1,9 @@
 //! Proxying: moving log entries from one transport to another.
 //!
-//! Built on the [`Transport`](crate::Transport) trait's three handle kinds —
-//! `query_handle` (non-destructive read), `ingest_handle` (write), and the
-//! transport-specific *destructive* reads
+//! Built on the handles a transport hands out: `query_handle` from
+//! [`Queryable`](crate::Queryable) (non-destructive read), `ingest_handle` from
+//! [`Ingestible`](crate::Ingestible) (write), and the transport-specific
+//! *destructive* reads
 //! ([`FileRotateHandle::rotate_and_drain`](../../winston_file/struct.FileRotateHandle.html#method.rotate_and_drain),
 //! [`MongoDBQueryHandle::query_consuming`](../../winston_mongodb/struct.MongoDBQueryHandle.html#method.query_consuming)).
 //!
@@ -19,8 +20,8 @@
 //!   dedups on a stable key). The target absorbs the re-ship, so it converges
 //!   with no net duplicates.
 //!
-//! There is no fourth option without distributed-transaction machinery the
-//! stream layer can't provide. So: the building blocks are at-least-once
+//! There is no fourth option without distributed-transaction machinery these
+//! helpers can't provide. So: the building blocks are at-least-once
 //! (they never lose data); "exactly-once" means layering idempotency on top.
 //!
 //! # The pieces
@@ -30,7 +31,7 @@
 //! | source | destructive read | crash-recoverable? |
 //! |---|---|---|
 //! | `DailyRotateFile` | rotated files via `rotation_handle().list_rotated_files()` | ✅ rotated files have predictable names; re-discovered every pass |
-//! | `MongoDBTransport` | `query_handle().query_consuming(opts)` → `(source, token)` | ✅ docs stay in the collection until `token.delete_consumed(receipt)` |
+//! | `MongoDBTransport` | `consume_handle().query_consuming(opts)` → `(source, token)` | ✅ docs stay in the collection until `token.delete_consumed(receipt)` |
 //! | `FileTransport` | `rotate_handle().rotate_and_drain()` → `FileDrain` | ⚠️ a crash after the rename orphans the `*.drain-*` file — recover with `rotate_handle().list_pending_drains()` at startup |
 //! | `HttpTransport`, stdout/stderr | — | n/a (no local store to read from) |
 //!
@@ -91,12 +92,14 @@
 //!    upserts no-op the docs that made it, insert the rest ⇒ converges. No
 //!    loss, no net duplicates — given rules 2 and 3 above.
 
+use std::fmt;
+
 use futures::future::join_all;
 use logform::LogInfo;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{DynIngestHandle, DynQuerySource, TransportResult};
+use crate::{DynIngestHandle, DynQuerySource, TransportError, TransportResult};
 
 /// A stable content-derived identifier for a log entry — the dedup key that
 /// turns at-least-once delivery into effectively exactly-once *for an
@@ -155,29 +158,27 @@ fn canonicalize(v: &Value) -> Value {
 ///
 /// Returned by [`pipe_to_ingest`] only on full success, and by
 /// [`FanOutStats::into_drain_receipt`] only when every fan-out target
-/// succeeded. It exists so that source-side commit operations that *delete*
-/// the just-shipped data — most notably
+/// succeeded. No other code can construct one. A source-side operation that
+/// *deletes* the shipped data — most notably
 /// [`MongoDBConsumeToken::delete_consumed`](../../winston_mongodb/struct.MongoDBConsumeToken.html#method.delete_consumed)
-/// — can require one as a parameter, turning "I deleted the source before the
-/// ship actually completed" from a silent data-loss footgun into a
-/// type error.
+/// — takes one as a parameter, which makes deleting the source before the ship
+/// completed a type error.
 ///
 /// Non-`Clone`, consumed when passed to a commit op — one drain, one receipt,
 /// one commit. Pass the receipt from the drain that shipped *this* source's
 /// data; the type system can't verify that linkage, so don't mix receipts
 /// from different drains.
+///
+/// ```compile_fail,E0451
+/// let forged = winston_transport::DrainReceipt { entries_shipped: 3 };
+/// ```
 #[derive(Debug)]
+#[must_use = "a receipt authorizes deleting the source; drop it explicitly to keep the source"]
 pub struct DrainReceipt {
     entries_shipped: usize,
 }
 
 impl DrainReceipt {
-    /// Records a completed drain. Called by drain functions after the target
-    /// acknowledged every entry; do not construct one to bypass that check.
-    pub fn new(entries_shipped: usize) -> Self {
-        Self { entries_shipped }
-    }
-
     /// How many entries the drain shipped.
     pub fn entries_shipped(&self) -> usize {
         self.entries_shipped
@@ -249,12 +250,16 @@ pub async fn pipe_to_ingest(
 /// the source is exhausted.
 ///
 /// Independent per-target accounting via [`FanOutStats`]: a failing target
-/// records the failure and the function keeps going — the remaining targets
-/// still receive the rest of the source. This is the "best-effort
-/// broadcast" semantic: every target gets as many entries as it can. To
-/// require all-or-nothing semantics, inspect `stats` and only commit the
-/// downstream side-effect (e.g. delete the source file) when every target
-/// shows zero failures.
+/// records the failure and its last error, and the function keeps going — the
+/// remaining targets still receive the rest of the source. This is the
+/// "best-effort broadcast" semantic: every target gets as many entries as it
+/// can. Delete the source only when
+/// [`into_drain_receipt`](FanOutStats::into_drain_receipt) yields a receipt.
+///
+/// A source that fails ends the fan-out with a [`FanOutError`], which carries
+/// the accounting of the batches already sent. Entries read since the last full
+/// batch are not sent. `?` converts it to a
+/// [`TransportError`] and drops the accounting.
 ///
 /// Empty target list short-circuits with `Ok(FanOutStats::default())` —
 /// nothing to do.
@@ -267,8 +272,11 @@ pub async fn pipe_to_ingest(
 ///     &[&*http_ingest, &*mongo_ingest, &*archive_file_ingest],
 ///     /*batch_size*/ 100,
 /// ).await?;
+/// for err in stats.per_target_last_error().iter().flatten() {
+///     eprintln!("a target fell behind: {err}");
+/// }
 /// // Only delete the source if every target took the full payload.
-/// if stats.per_target_failed.iter().all(|f| *f == 0) {
+/// if stats.into_drain_receipt().is_some() {
 ///     std::fs::remove_file(path)?;
 /// }
 /// ```
@@ -276,7 +284,7 @@ pub async fn fan_out_to_ingests(
     mut source: Box<dyn DynQuerySource>,
     targets: &[&dyn DynIngestHandle],
     batch_size: usize,
-) -> TransportResult<FanOutStats> {
+) -> Result<FanOutStats, FanOutError> {
     if targets.is_empty() {
         return Ok(FanOutStats::default());
     }
@@ -284,12 +292,18 @@ pub async fn fan_out_to_ingests(
     let mut stats = FanOutStats {
         per_target_shipped: vec![0; targets.len()],
         per_target_failed: vec![0; targets.len()],
+        per_target_last_error: vec![None; targets.len()],
+        source_exhausted: false,
     };
     let cap = batch_size.max(1);
     let mut batch: Vec<LogInfo> = Vec::with_capacity(cap);
 
-    while let Some(entry) = source.next_dyn().await? {
-        batch.push(entry);
+    loop {
+        match source.next_dyn().await {
+            Ok(Some(entry)) => batch.push(entry),
+            Ok(None) => break,
+            Err(source) => return Err(FanOutError { source, stats }),
+        }
         if batch.len() >= cap {
             send_batch_to_all(&mut batch, targets, &mut stats).await;
         }
@@ -297,6 +311,7 @@ pub async fn fan_out_to_ingests(
     if !batch.is_empty() {
         send_batch_to_all(&mut batch, targets, &mut stats).await;
     }
+    stats.source_exhausted = true;
     Ok(stats)
 }
 
@@ -319,38 +334,81 @@ async fn send_batch_to_all(
     for (i, result) in results {
         match result {
             Ok(()) => stats.per_target_shipped[i] += n,
-            Err(_) => stats.per_target_failed[i] += 1,
+            Err(err) => {
+                stats.per_target_failed[i] += 1;
+                stats.per_target_last_error[i] = Some(err);
+            }
         }
     }
 }
 
 /// Per-target accounting for [`fan_out_to_ingests`]. Indexed by the position
 /// of the target in the input slice. A target that failed N batches has
-/// `per_target_failed[i] == N`; the entries from those batches are NOT
-/// counted in `per_target_shipped[i]`. Cross-checking: a target with zero
-/// failures received `per_target_shipped[i]` entries in total.
-#[derive(Debug, Default, Clone)]
+/// `per_target_failed()[i] == N`; the entries from those batches are NOT
+/// counted in `per_target_shipped()[i]`, although a failed batch may have been
+/// written in part. A target with zero failures received
+/// `per_target_shipped()[i]` entries in total.
+///
+/// The counters are read-only, since a receipt is built from them:
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_failed.clear();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_shipped.clear();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # fn ex(mut stats: winston_transport::FanOutStats) {
+/// stats.per_target_last_error.clear();
+/// # }
+/// ```
+#[derive(Debug, Default)]
 pub struct FanOutStats {
-    /// Number of entries successfully shipped to each target.
-    pub per_target_shipped: Vec<usize>,
-    /// Number of batches each target failed.
-    pub per_target_failed: Vec<usize>,
+    per_target_shipped: Vec<usize>,
+    per_target_failed: Vec<usize>,
+    per_target_last_error: Vec<Option<TransportError>>,
+    /// False while the source has entries left, so counters cut short by a
+    /// source error never yield a receipt.
+    source_exhausted: bool,
 }
 
 impl FanOutStats {
+    /// Number of entries successfully shipped to each target.
+    pub fn per_target_shipped(&self) -> &[usize] {
+        &self.per_target_shipped
+    }
+
+    /// Number of batches each target failed.
+    pub fn per_target_failed(&self) -> &[usize] {
+        &self.per_target_failed
+    }
+
+    /// The error of each target's most recent failed batch, `None` for a target
+    /// that failed none.
+    pub fn per_target_last_error(&self) -> &[Option<TransportError>] {
+        &self.per_target_last_error
+    }
+
     /// `true` iff there was at least one target and none of them failed any
-    /// batch.
+    /// batch. The stats inside a [`FanOutError`] can be clean although the
+    /// source was not read to its end.
     pub fn all_targets_clean(&self) -> bool {
         !self.per_target_shipped.is_empty() && self.per_target_failed.iter().all(|&n| n == 0)
     }
 
     /// Consume the stats and produce a [`DrainReceipt`] *iff* every target
-    /// took the full payload — i.e. there was at least one target and zero
-    /// failures. `None` otherwise (no targets, or some target fell behind),
-    /// which is the signal to NOT delete the source: the next run must
-    /// re-ship so the lagging target catches up.
+    /// took the full payload — i.e. the source was read to its end, there was
+    /// at least one target and zero failures. `None` otherwise, which is the
+    /// signal to NOT delete the source: the next run must re-ship so the
+    /// lagging target catches up.
     pub fn into_drain_receipt(self) -> Option<DrainReceipt> {
-        if self.all_targets_clean() {
+        if self.source_exhausted && self.all_targets_clean() {
             Some(DrainReceipt {
                 // On a fully-clean fan-out every target got the same count.
                 entries_shipped: self.per_target_shipped.first().copied().unwrap_or(0),
@@ -361,10 +419,38 @@ impl FanOutStats {
     }
 }
 
+/// The source of a [`fan_out_to_ingests`] failed before it was exhausted.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FanOutError {
+    /// Why the source failed.
+    pub source: TransportError,
+    /// What each target had received by then.
+    pub stats: FanOutStats,
+}
+
+impl fmt::Display for FanOutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "fan-out source failed: {}", self.source)
+    }
+}
+
+impl std::error::Error for FanOutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl From<FanOutError> for TransportError {
+    fn from(e: FanOutError) -> Self {
+        e.source
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{QuerySource, TransportError};
+    use crate::QuerySource;
     use std::sync::{Arc, Mutex};
     use std::{future::Future, pin::Pin};
 
@@ -454,8 +540,8 @@ mod tests {
         ))
         .expect("fan_out_to_ingests");
 
-        assert_eq!(stats.per_target_shipped, vec![5, 5, 5]);
-        assert_eq!(stats.per_target_failed, vec![0, 0, 0]);
+        assert_eq!(stats.per_target_shipped(), vec![5, 5, 5]);
+        assert_eq!(stats.per_target_failed(), vec![0, 0, 0]);
         assert!(stats.all_targets_clean());
 
         for store in [&c1, &c2, &c3] {
@@ -479,8 +565,8 @@ mod tests {
             futures::executor::block_on(fan_out_to_ingests(source, &[], /*batch_size*/ 1))
                 .expect("fan_out_to_ingests");
 
-        assert!(stats.per_target_shipped.is_empty());
-        assert!(stats.per_target_failed.is_empty());
+        assert!(stats.per_target_shipped().is_empty());
+        assert!(stats.per_target_failed().is_empty());
         assert!(!stats.all_targets_clean(), "no targets → not clean");
         assert!(
             stats.into_drain_receipt().is_none(),
@@ -518,13 +604,48 @@ mod tests {
         .expect("fan_out_to_ingests");
 
         // Good target gets everything; bad target records two batch failures.
-        assert_eq!(stats.per_target_shipped, vec![4, 0]);
-        assert_eq!(stats.per_target_failed, vec![0, 2]);
+        assert_eq!(stats.per_target_shipped(), vec![4, 0]);
+        assert_eq!(stats.per_target_failed(), vec![0, 2]);
         assert_eq!(captured.lock().unwrap().len(), 4);
+        let last_errors: Vec<_> = stats
+            .per_target_last_error()
+            .iter()
+            .map(|e| e.as_ref().map(ToString::to_string))
+            .collect();
+        assert_eq!(last_errors, [None, Some("simulated failure".to_owned())]);
         assert!(!stats.all_targets_clean());
         assert!(
             stats.into_drain_receipt().is_none(),
             "a failing target → no receipt (don't delete the source)"
+        );
+    }
+
+    #[test]
+    fn a_source_error_keeps_the_stats_and_yields_no_receipt() {
+        struct BreaksAfter(usize);
+        impl QuerySource for BreaksAfter {
+            async fn next(&mut self) -> TransportResult<Option<LogInfo>> {
+                if self.0 == 0 {
+                    return Err("cursor lost".into());
+                }
+                self.0 -= 1;
+                Ok(Some(LogInfo::new("info", "x")))
+            }
+        }
+        let target = CaptureIngest(Arc::default());
+
+        let err = futures::executor::block_on(fan_out_to_ingests(
+            Box::new(BreaksAfter(3)),
+            &[&target],
+            /*batch_size*/ 2,
+        ))
+        .expect_err("the source fails");
+
+        assert_eq!(err.source.to_string(), "cursor lost");
+        assert_eq!(err.stats.per_target_shipped(), [2]);
+        assert!(
+            err.stats.into_drain_receipt().is_none(),
+            "a part-read source → no receipt (don't delete the source)"
         );
     }
 
