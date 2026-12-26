@@ -53,7 +53,8 @@ impl LoggerBuilder {
         self
     }
 
-    /// Appends a transport.
+    /// Adds one transport after those already given: a bare transport, or a
+    /// [`LoggerTransport`](crate::LoggerTransport) with settings of its own.
     pub fn transport(mut self, transport: impl IntoLoggerTransport) -> Self {
         self.options = self.options.transport(transport);
         self

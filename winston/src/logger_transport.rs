@@ -138,10 +138,11 @@ impl LoggerTransport {
     /// transport gets none of its enrichment; `timestamp().finalize(json())` keeps the
     /// two apart.
     ///
-    /// A format with no rendering step does not fall back to the logger's: a string
-    /// transport then writes the unrendered [`LogInfo`](logform::LogInfo). An entry
-    /// that `format` drops is missed by this transport only. A structured transport
-    /// runs the transforms and never renders.
+    /// A format with no rendering step, made with
+    /// [`into_pipeline`](logform::FinalizeExt::into_pipeline), does not fall back to
+    /// the logger's: a string transport then writes the `Display` form of
+    /// [`LogInfo`](logform::LogInfo). An entry that `format` drops is missed by this
+    /// transport only. A structured transport runs the transforms and never renders.
     pub fn with_format<F>(mut self, format: F) -> Self
     where
         F: IntoFormatPipeline,

@@ -630,9 +630,10 @@ impl Logger {
     ///
     /// The logger keeps `spawn_fn` and uses it for transports added later too. Each
     /// queued transport's worker is one future passed to it. A transport made with
-    /// [`from_sink`](LoggerTransport::from_sink) has no worker. The workers for the
-    /// transports in `options` are spawned before this returns, so a runtime that
-    /// `spawn_fn` relies on must exist already.
+    /// [`from_sink`](LoggerTransport::from_sink) has no worker, but a `close` of it
+    /// that a transport starts and that does not finish at once is passed to
+    /// `spawn_fn`. The workers for the transports in `options` are spawned before this
+    /// returns, so a runtime that `spawn_fn` relies on must exist already.
     ///
     /// `spawn_fn` must run each future to completion. A worker that is never polled
     /// writes nothing, and `flush` and `close` then wait for it forever. If the
@@ -941,8 +942,7 @@ impl Logger {
     /// `with_format`, `with_overflow_policy` and `with_queue_capacity`, then call
     /// `add`, which returns the [`TransportHandle`].
     ///
-    /// Nothing is attached until `add`. Dropping the chain before it attaches
-    /// nothing, and the compiler does not warn.
+    /// Nothing is attached until `add`.
     ///
     /// It takes a transport that accepts [`FormattedEntry`](logform::FormattedEntry),
     /// not a [`LoggerTransport`] such as [`stdout()`](crate::transports::stdout)
