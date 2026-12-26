@@ -76,9 +76,10 @@ the rest. A line longer than 16 MiB is treated as not an entry.
 **Several processes.** They can append to one file, with two limits.
 
 - One process drains the file at most, or a tool like `logrotate` renames it. On Unix the
-  others notice on their next write and open the path again. An entry one of them writes
-  after the drain reached the end of the renamed file, and before that is deleted, is
-  lost.
+  others notice on their next write and open the path again. Two moments are not covered,
+  and `log` returns `Ok` for an entry that is lost in them: after the drain has reached
+  the end of the renamed file and before that is deleted, and between the check a write
+  starts with and the write itself.
 - If a process is cut short in the middle of a line, the next entry of another process is
   joined to that line. Queries skip it, and a drain saves it in `.torn`.
 

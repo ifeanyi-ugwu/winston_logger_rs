@@ -83,8 +83,16 @@ different names or separate directories.
 **One process per filename.** Processes that log to the same filename and directory
 each write a file of their own, and compression leaves the others' alone until their
 date has passed. Retention and shipping do not: they treat another process's current
-file as rotated once it has entries, and can delete it while that process writes. On Unix
-its next write notices and starts a new file, but entries written in between are lost.
+file as rotated once it has entries, and can delete it while that process writes.
+
+On Unix a process whose file was deleted notices on its next write and starts a new one.
+`log` returns `Ok` for an entry that is lost in these moments:
+
+- after shipping has read the end of the file and before it deletes it,
+- between the check a write starts with and the write itself, if the file is deleted
+  then,
+- when a process is still writing to a file of a date that has passed: between the last
+  look at its size and its deletion, by compression or by the cleanup at startup.
 
 **Durability.** A logged entry is with the operating system when the write returns, and
 survives a crash of the process. `flush` and `close` also wait for the disk, which

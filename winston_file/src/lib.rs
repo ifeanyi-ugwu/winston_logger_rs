@@ -145,9 +145,11 @@ impl FileTransportBuilder {
 /// Several processes can append to one file, with two limits:
 ///
 /// - Only one of them should drain it, or a tool like `logrotate` rename it. On
-///   Unix the others notice on their next write and open the path again. An entry
-///   written after the drain read the end of the renamed file and before it was
-///   deleted is lost. Elsewhere they notice only if the path is empty.
+///   Unix the others notice on their next write and open the path again. Elsewhere
+///   they notice only if the path is empty. An entry is lost, although `log`
+///   returned `Ok`, if it is written after the drain read the end of the renamed
+///   file and before that is deleted, or if the file is deleted between the check a
+///   write starts with and the write itself.
 /// - If one of them is cut short in the middle of a line, the next entry of another
 ///   is joined to it. Queries skip that line, and a drain saves it in `.torn`.
 pub struct FileTransport {
