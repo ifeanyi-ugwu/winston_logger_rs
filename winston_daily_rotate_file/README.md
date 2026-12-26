@@ -80,9 +80,11 @@ each other's files for their own, even if their date patterns differ: an hourly
 that is another one plus `_<number>`, such as `app` and `app_1`. Give those loggers
 different names or separate directories.
 
-**One process per filename.** A second process or transport with the same filename and
-directory treats this one's current file as rotated once it has entries, and can
-compress, ship or delete it. On Unix the next write notices and starts a new file.
+**One process per filename.** Processes that log to the same filename and directory
+each write a file of their own, and compression leaves the others' alone until their
+date has passed. Retention and shipping do not: they treat another process's current
+file as rotated once it has entries, and can delete it while that process writes. On Unix
+its next write notices and starts a new file, but entries written in between are lost.
 
 **Durability.** A logged entry is with the operating system when the write returns, and
 survives a crash of the process. `flush` and `close` also wait for the disk, which
@@ -94,7 +96,8 @@ succeeded.
 
 **Failures.** If a new file cannot be created, entries keep going to the current one,
 which grows past `max_size` for as long as that lasts. The rotation is tried again once a
-second. Problems with rotation, compression and retention are reported on stderr.
+second. Problems with rotation, compression and retention are reported on stderr. A file that
+could not be compressed stays as it is and is tried again once its date has passed.
 
 **Blocking.** Compression runs on the transport's worker as part of the rotation.
 Entries logged meanwhile wait in the queue. A call to an ingest handle waits too, and

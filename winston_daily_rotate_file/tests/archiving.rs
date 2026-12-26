@@ -376,8 +376,8 @@ mod unix {
         }
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
-        let archive = logs.join(format!("{}.gz", today("app.log")));
-        assert!(std::fs::symlink_metadata(archive).unwrap().is_file());
+        // Neither compressed nor lost.
+        assert_eq!(messages(&logs.join(today("app.log"))), ["a"]);
     }
 
     #[test]

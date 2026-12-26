@@ -7,7 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use parking_lot::Mutex;
-use winston_file::{create_beside, report};
+use winston_file::{create_beside, is_at, report};
 
 use crate::file_names::{FileNames, GeneratedName};
 
@@ -124,7 +124,7 @@ impl LogFiles {
             let Some(_claim) = self.claim(&path) else {
                 continue;
             };
-            if let Err(e) = remove_file(&path) {
+            if let Err(e) = remove_if_present(&path) {
                 report(format_args!(
                     "Failed to remove old log file {}: {e}",
                     path.display()
@@ -133,18 +133,24 @@ impl LogFiles {
         }
     }
 
-    /// Compress every rotated file that is not compressed yet, which includes
-    /// any that an earlier attempt failed on. An archive of an empty file would
-    /// count as one with entries in [`prune`](Self::prune).
-    pub fn compress_rotated(self: &Arc<Self>) {
-        let rotated = match self.rotated() {
+    /// Compress `rotated_out`, which this transport has stopped writing to, and
+    /// every plain file of an earlier date.
+    ///
+    /// Any other file can be the one another process is writing to. A file that
+    /// could not be compressed is therefore tried again only once its date has
+    /// passed. Empty files are left alone, because an archive of one would count
+    /// as a file with entries in [`prune`](Self::prune).
+    pub fn compress_rotated(self: &Arc<Self>, rotated_out: Option<&Path>, now: &DateTime<Utc>) {
+        let rotated = match self.rotated_by_name() {
             Ok(rotated) => rotated,
             Err(e) => return report(format_args!("Failed to list rotated log files: {e}")),
         };
-        for path in rotated
+        let current = self.names.period(now);
+        let finished = rotated
             .iter()
-            .filter(|path| **path == key(path) && !is_empty(path))
-        {
+            .filter(|(path, name)| Some(path.as_path()) == rotated_out || Some(name.date) < current)
+            .map(|(path, _)| path);
+        for path in finished.filter(|path| **path == key(path) && !is_empty(path)) {
             let Some(_claim) = self.claim(path) else {
                 continue;
             };
@@ -165,7 +171,7 @@ impl LogFiles {
             let name = entry.file_name();
             let archive = name.to_str().and_then(|n| n.strip_suffix(PARTIAL_SUFFIX));
             if archive.is_some_and(|n| self.is_archive_name(n)) && !entry.file_type()?.is_dir() {
-                remove_file(entry.path())?;
+                remove_if_present(&entry.path())?;
             }
         }
         for path in self.rotated()? {
@@ -178,7 +184,7 @@ impl LogFiles {
             };
             // An unreadable archive is no copy of anything, so both files stay.
             if archive.exists() && holds_same_content(&path, &archive).unwrap_or(false) {
-                remove_file(&path)?;
+                remove_if_present(&path)?;
             }
         }
         Ok(())
@@ -239,41 +245,81 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
+/// For files that another process may be removing as well.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Replace `path` with `path.gz`. The archive gets its name only once it is
 /// complete, and the original goes last.
+///
+/// Another process can be compressing the same file. The partial archive is
+/// created as a new file, so only one of them gets past that.
 fn compress(path: &Path) -> io::Result<()> {
     let archive = append_suffix(path, ".gz");
+    let partial = append_suffix(&archive, PARTIAL_SUFFIX);
+    let log = match File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        log => log?,
+    };
+    let output = match create_beside(&partial, &log.metadata()?) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
+        output => output?,
+    };
     // `recover` keeps a pair only when the two differ, so overwriting this one
     // would lose entries.
     if archive.exists() {
-        return Ok(());
+        return remove_file(&partial);
     }
-    let partial = append_suffix(&archive, PARTIAL_SUFFIX);
-    let result = write_archive(path, &partial).and_then(|()| rename(&partial, &archive));
-    if result.is_err() {
-        let _ = remove_file(&partial);
-        return result;
+    let result = write_archive(&log, &output).and_then(|size| {
+        // A process that starts takes the partial archives it finds for the
+        // remains of a crash.
+        if !is_at(&output, &partial)? {
+            return Err(io::Error::other("the partial archive was deleted"));
+        }
+        rename(&partial, &archive)?;
+        Ok(size)
+    });
+    match result {
+        Ok(size) => remove_original(path, &log, size, &archive),
+        Err(e) => {
+            if is_at(&output, &partial).unwrap_or(false) {
+                let _ = remove_file(&partial);
+            }
+            Err(e)
+        }
     }
-    let result = remove_file(path);
-    if result.is_err() {
-        // Both copies would be shipped.
-        let _ = remove_file(&archive);
-    }
-    result
 }
 
-fn write_archive(path: &Path, partial: &Path) -> io::Result<()> {
-    let mut input = File::open(path)?;
-    match remove_file(partial) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let output = create_beside(partial, &input.metadata()?)?;
+/// Write `log` to `output` and return how much of `log` that was.
+fn write_archive(mut log: &File, output: &File) -> io::Result<u64> {
     let mut encoder = GzEncoder::new(output, Compression::default());
-    io::copy(&mut input, &mut encoder)?;
+    let size = io::copy(&mut log, &mut encoder)?;
     // The original, which a `flush` may have promised is on disk, is deleted
     // next.
-    encoder.finish()?.sync_all()
+    encoder.finish()?.sync_all()?;
+    Ok(size)
+}
+
+/// Delete `log`, of which `archive` holds the first `size` bytes, from `path`. If
+/// that fails the archive is deleted, since both copies would be shipped.
+fn remove_original(path: &Path, log: &File, size: u64, archive: &Path) -> io::Result<()> {
+    if !is_at(log, path)? {
+        // Something else deleted it, so the archive is the only copy.
+        return Ok(());
+    }
+    let removed = if log.metadata()?.len() == size {
+        remove_if_present(path)
+    } else {
+        Err(io::Error::other("another process is writing to it"))
+    };
+    if removed.is_err() {
+        let _ = remove_file(archive);
+    }
+    removed
 }
 
 fn holds_same_content(path: &Path, archive: &Path) -> io::Result<bool> {
@@ -285,5 +331,47 @@ fn holds_same_content(path: &Path, archive: &Path) -> io::Result<bool> {
             (a, b) if a != b => return Ok(false),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A log that has been archived as far as it was written, before the
+    /// original is deleted.
+    fn archived() -> (tempfile::TempDir, PathBuf, File, PathBuf) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (path, archive) = (temp.path().join("log"), temp.path().join("log.gz"));
+        std::fs::write(&path, "one\n").unwrap();
+        std::fs::write(&archive, "archive").unwrap();
+        let log = File::open(&path).unwrap();
+        (temp, path, log, archive)
+    }
+
+    #[test]
+    fn an_archive_stays_when_something_else_deleted_the_original() {
+        let (_temp, path, log, archive) = archived();
+        remove_file(&path).unwrap();
+        remove_original(&path, &log, 4, &archive).unwrap();
+        assert!(archive.exists());
+
+        // A new log has the name now.
+        std::fs::write(&path, "two\n").unwrap();
+        remove_original(&path, &log, 4, &archive).unwrap();
+        assert!(archive.exists());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn a_log_that_grew_while_it_was_compressed_stays() {
+        let (_temp, path, log, archive) = archived();
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        writer.write_all(b"two\n").unwrap();
+        assert!(remove_original(&path, &log, 4, &archive).is_err());
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
 }

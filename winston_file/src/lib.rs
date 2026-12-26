@@ -38,6 +38,28 @@ pub fn report(message: std::fmt::Arguments) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
+/// Whether `path` still leads to the open `file`. Another process can have
+/// renamed or deleted it, and put a different file there.
+#[doc(hidden)]
+#[cfg(unix)]
+pub fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let there = match std::fs::metadata(path) {
+        Ok(there) => there,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let open = file.metadata()?;
+    Ok((there.dev(), there.ino()) == (open.dev(), open.ino()))
+}
+
+#[doc(hidden)]
+#[cfg(not(unix))]
+pub fn is_at(_file: &File, path: &Path) -> io::Result<bool> {
+    path.try_exists()
+}
+
 pub struct FileTransportOptions {
     pub filename: PathBuf,
 }

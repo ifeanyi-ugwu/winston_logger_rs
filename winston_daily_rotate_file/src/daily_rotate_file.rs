@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use winston_file::{report, LineWriter};
+use winston_file::{is_at, report, LineWriter};
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
@@ -171,6 +171,11 @@ impl ActiveFile {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return false;
         }
+        // Another file can have taken the name of one that was deleted.
+        let active = self.files.active();
+        let rotated_out = is_at(self.writer.get_ref(), &active)
+            .unwrap_or(false)
+            .then_some(active);
         let new_file = match self.writer.drain().and_then(|()| self.files.advance(now)) {
             Ok(file) => file,
             Err(e) => {
@@ -195,7 +200,7 @@ impl ActiveFile {
             self.files.prune(max_files, now);
         }
         if self.options.zipped_archive {
-            self.files.compress_rotated();
+            self.files.compress_rotated(rotated_out.as_deref(), now);
         }
         true
     }
