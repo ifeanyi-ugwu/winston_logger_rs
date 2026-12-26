@@ -77,7 +77,7 @@ fn a_span_field_named_message_is_not_the_events_message() {
     });
 
     assert_eq!(entry.message, "");
-    assert_eq!(entry.meta["field.message"], "about the span");
+    assert_eq!(entry.meta["meta_message"], "about the span");
     assert!(!entry.meta.contains_key("message"));
 }
 
@@ -90,7 +90,7 @@ fn fields_named_level_do_not_replace_the_severity() {
     });
 
     assert_eq!(entry.level, "warn");
-    assert_eq!(entry.meta["field.level"], "lava");
+    assert_eq!(entry.meta["meta_level"], "lava");
     assert_eq!(entry.to_flat_value()["level"], "warn");
 }
 

@@ -182,8 +182,8 @@ fn add_location(meta: &mut Meta, metadata: &Metadata<'_>) {
 /// write one flat object let a metadata key of the same name replace them.
 fn unreserved(name: &'static str) -> MetaKey {
     MetaKey::Borrowed(match name {
-        "level" => "field.level",
-        "message" => "field.message",
+        "level" => "meta_level",
+        "message" => "meta_message",
         other => other,
     })
 }
