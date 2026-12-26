@@ -19,9 +19,12 @@ use winston_transport::{
 use winston_transport::{EntryView, record_filter::Filter};
 
 mod line_writer;
+mod side_file;
 
 #[doc(hidden)]
 pub use line_writer::LineWriter;
+#[doc(hidden)]
+pub use side_file::{create_beside, set_aside};
 
 pub struct FileTransportOptions {
     pub filename: PathBuf,
@@ -88,14 +91,25 @@ impl FileTransport {
     /// path is resolved once, here, so a later change of working directory does
     /// not affect queries or rotation.
     ///
-    /// If the file ends in the middle of a line, which a crash or a full disk
-    /// can cause, that line is terminated so the next entry gets its own.
+    /// A crash or a full disk can leave the file without a final newline. If its
+    /// last line is a complete entry, the newline is added. Otherwise the line is
+    /// moved to `<filename>.torn`, where it does not stop a later drain.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
         let path = std::path::absolute(&options.filename)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let mut writer = LineWriter::new(file);
-        if ends_mid_line(writer.get_ref(), &path)? {
-            writer.append(b"\n")?;
+        if let Some((start, line)) = unterminated_line(writer.get_ref(), &path)? {
+            let moved = parse_log_entry(&line).is_none()
+                && set_aside(&path, &line)
+                    // An append-only handle cannot truncate on every platform.
+                    .and_then(|()| OpenOptions::new().write(true).open(&path))
+                    .and_then(|file| file.set_len(start))
+                    .is_ok();
+            // Logging matters more than the drain, so a line that cannot be
+            // moved is terminated in place.
+            if !moved {
+                writer.append(b"\n")?;
+            }
         }
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
@@ -121,21 +135,40 @@ impl FileTransport {
     }
 }
 
-fn ends_mid_line(file: &File, path: &Path) -> io::Result<bool> {
+/// The last line and its offset, if the file does not end in a newline.
+fn unterminated_line(file: &File, path: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
+    const BLOCK: u64 = 8192;
+
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Ok(false);
+    if !metadata.is_file() {
+        return Ok(None);
     }
     let mut reader = match File::open(path) {
         Ok(reader) => reader,
         // A log may be writable without being readable.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
         Err(e) => return Err(e),
     };
-    reader.seek(SeekFrom::End(-1))?;
-    let mut last = [0];
-    reader.read_exact(&mut last)?;
-    Ok(last != *b"\n")
+    let mut start = metadata.len();
+    let mut line = Vec::new();
+    while start > 0 {
+        let length = start.min(BLOCK);
+        start -= length;
+        let mut block = vec![0; length as usize];
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut block)?;
+        let newline = block.iter().rposition(|b| *b == b'\n');
+        if let Some(newline) = newline {
+            block.drain(..=newline);
+            start += newline as u64 + 1;
+        }
+        block.append(&mut line);
+        line = block;
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok((!line.is_empty()).then_some((start, line)))
 }
 
 impl Transport for FileTransport {
@@ -963,14 +996,44 @@ mod tests {
         });
     }
 
+    fn drain(rotate: &FileRotateHandle) -> TransportResult<Vec<String>> {
+        let (renamed, mut source) = rotate.rotate_and_drain().unwrap().into_parts();
+        let mut drained = Vec::new();
+        let result = futures::executor::block_on(async {
+            while let Some(entry) = source.next_dyn().await? {
+                drained.push(entry.message);
+            }
+            Ok(())
+        });
+        let _ = std::fs::remove_file(renamed);
+        result.map(|()| drained)
+    }
+
     #[test]
-    fn an_entry_after_a_torn_line_gets_its_own_line() {
+    fn a_torn_last_line_is_set_aside_and_does_not_block_a_drain() {
         let path = unique_path("torn");
-        std::fs::write(
-            &path,
-            "{\"level\":\"info\",\"message\":\"whole\"}\n{\"level\":\"in",
-        )
-        .unwrap();
+        let sidecar = PathBuf::from(format!("{}.torn", path.display()));
+        let torn = r#"{"level":"in"#;
+        let content = format!("{}\n{torn}", r#"{"level":"info","message":"before"}"#);
+        std::fs::write(&path, content).unwrap();
+
+        let mut transport = FileTransport::builder().filename(&path).build();
+        futures::executor::block_on(transport.log(json_log("info", "after"))).unwrap();
+        let drained = drain(&transport.rotate_handle());
+        let saved = std::fs::read_to_string(&sidecar);
+
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(drained.unwrap(), ["before", "after"]);
+        assert_eq!(saved.unwrap(), torn);
+    }
+
+    #[test]
+    fn a_complete_last_line_without_a_newline_is_kept() {
+        let path = unique_path("unterminated");
+        // Longer than one read of the search for the start of the line.
+        let long = "x".repeat(20_000);
+        std::fs::write(&path, format!(r#"{{"level":"info","message":"{long}"}}"#)).unwrap();
 
         // Opened twice: a file that ends in a newline is left as it is.
         for message in ["first", "second"] {
@@ -979,12 +1042,12 @@ mod tests {
         }
 
         let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         assert_eq!(
             messages(&content, LogQuery::all()),
-            ["whole", "first", "second"]
+            [long.as_str(), "first", "second"]
         );
-        assert_eq!(content.lines().count(), 4, "{content:?}");
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(content.lines().count(), 3);
     }
 
     #[test]
