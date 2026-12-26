@@ -418,6 +418,9 @@ fn refused(reason: impl Into<String>) -> TransportError {
     ))
 }
 
+/// How many `_id`s one delete names. A command is limited to 16 MB.
+const DELETE_CHUNK: usize = 10_000;
+
 /// Companion to [`MongoDBQueryHandle::query_consuming`]. Holds the `_id`s of
 /// every document the paired source emitted; [`Self::delete_consumed`]
 /// removes exactly those documents.
@@ -441,6 +444,9 @@ impl MongoDBConsumeToken {
     /// This isn't airtight, since two equal-sized drains would pass, but it
     /// catches the common mistake.
     ///
+    /// The documents are deleted 10,000 at a time. An error can leave some of
+    /// them in the collection, and the next move ships those again.
+    ///
     /// If the source emitted nothing, this is `Ok(0)` without hitting the
     /// server (and the receipt's count must be 0 too).
     pub async fn delete_consumed(self, receipt: DrainReceipt) -> TransportResult<u64> {
@@ -453,17 +459,19 @@ impl MongoDBConsumeToken {
                 ids.len(),
             )));
         }
-        if ids.is_empty() {
-            return Ok(0);
+        let mut deleted = 0;
+        for chunk in ids.chunks(DELETE_CHUNK) {
+            deleted += self
+                .connection
+                .run_write(async {
+                    let collection = self.connection.collection::<Document>().await?;
+                    let filter = doc! { "_id": { "$in": chunk } };
+                    let result = collection.delete_many(filter).await;
+                    Ok(result.map_err(driver_error)?.deleted_count)
+                })
+                .await?;
         }
-        self.connection
-            .run_write(async {
-                let collection = self.connection.collection::<Document>().await?;
-                let filter = doc! { "_id": { "$in": ids } };
-                let result = collection.delete_many(filter).await;
-                Ok(result.map_err(driver_error)?.deleted_count)
-            })
-            .await
+        Ok(deleted)
     }
 }
 

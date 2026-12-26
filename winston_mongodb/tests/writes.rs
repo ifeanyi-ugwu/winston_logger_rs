@@ -1,19 +1,18 @@
 //! What a write leaves behind when the server, the network or an entry is at
 //! fault.
 
-// The stub can do more than these tests ask of it.
-#[allow(dead_code)]
 mod support;
 
 use serde_json::json;
-use std::time::Duration;
+use std::{future::Future, pin::Pin, time::Duration};
 use support::{FakeMongo, Fault};
 use winston_mongodb::{
     mongodb::bson::doc, mongodb::bson::DateTime, mongodb::bson::Document, mongodb::Client,
     MongoDBTransport, MongoDBTransportBuilder, RejectedEntries,
 };
 use winston_transport::{
-    FormattedEntry, Ingestible, LogInfo, LogQuery, Queryable, Retry, Transport, TransportError,
+    proxy::pipe_to_ingest, DynIngestHandle, FormattedEntry, Ingestible, LogInfo, LogQuery,
+    Queryable, Retry, Transport, TransportError, TransportResult,
 };
 
 fn entry(message: &str) -> FormattedEntry {
@@ -389,6 +388,38 @@ async fn a_client_of_the_applications_is_used_as_it_is() {
         .unwrap();
 
     assert_eq!(server.state().messages(), ["a"]);
+}
+
+/// Accepts whatever it is given.
+struct Accept;
+
+impl DynIngestHandle for Accept {
+    fn ingest<'s>(
+        &'s self,
+        _: Vec<LogInfo>,
+    ) -> Pin<Box<dyn Future<Output = TransportResult<()>> + Send + 's>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_large_move_is_deleted_in_chunks() {
+    let server = FakeMongo::start();
+    let time = DateTime::now();
+    server.state().docs = (0..20_001)
+        .map(|id| doc! { "_id": id, "timestamp": time, "level": "info", "message": "m" })
+        .collect();
+
+    let (source, token) = transport(&server)
+        .consume_handle()
+        .query_consuming(&LogQuery::all())
+        .unwrap();
+    let receipt = pipe_to_ingest(source, &Accept, 1000).await.unwrap();
+    let deleted = token.delete_consumed(receipt).await.unwrap();
+
+    assert_eq!(deleted, 20_001);
+    assert!(server.state().docs.is_empty());
+    assert_eq!(server.state().delete_sizes, [10_000, 10_000, 1]);
 }
 
 #[tokio::test]
