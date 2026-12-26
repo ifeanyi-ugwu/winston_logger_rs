@@ -146,10 +146,8 @@ impl ActiveFile {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return false;
         }
-        // The transport's next `flush` reaches only the new file.
-        let created = self.writer.sync().and_then(|()| self.files.advance(now));
-        let new_file = match created {
-            Ok(created) => created,
+        let new_file = match self.writer.drain().and_then(|()| self.files.advance(now)) {
+            Ok(file) => file,
             Err(e) => {
                 self.retry_at = Some(Instant::now() + ROTATION_RETRY);
                 report(format_args!(
@@ -160,6 +158,11 @@ impl ActiveFile {
             }
         };
         self.retry_at = None;
+        // The transport's next `flush` reaches only the new file. Some
+        // filesystems reject a sync, which must not rule out rotation.
+        if let Err(e) = self.writer.sync() {
+            report(format_args!("Failed to sync a rotated log file: {e}"));
+        }
         self.writer = LineWriter::new(new_file);
         self.date = self.files.names().date(now);
 

@@ -266,8 +266,11 @@ impl FileRotateHandle {
     pub fn rotate_and_drain(&self) -> std::io::Result<FileDrain> {
         let renamed_path = {
             let mut writer = self.writer.lock();
-            // The transport's next `flush` reaches only the new file.
-            writer.sync()?;
+            // Entries still held go to the file they were accepted for.
+            writer.drain()?;
+            // The transport's next `flush` reaches only the new file. Some
+            // filesystems reject a sync, which must not rule out rotation.
+            let _ = writer.sync();
             let renamed = unique_renamed_path(&self.path)?;
             std::fs::rename(&self.path, &renamed)?;
             // Reopen at the original path so the live writer keeps going.
