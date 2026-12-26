@@ -7,9 +7,14 @@
 //! and [`Retry`](winston_transport::Retry) can repeat the call.
 
 use logform::{FormattedEntry, LogInfo};
-use reqwest::{header::HeaderValue, Client};
+use reqwest::{
+    header::{HeaderValue, RETRY_AFTER},
+    Client,
+};
 use serde_json::Value;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration,
+};
 use winston_transport::{
     content_id, DynIngestHandle, Ingestible, Medium, Transport, TransportError, TransportResult,
 };
@@ -27,6 +32,28 @@ fn flat_with_id(entry: &LogInfo) -> Value {
             .or_insert_with(|| Value::String(content_id(entry)));
     }
     v
+}
+
+/// The endpoint answered with a status other than 2xx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpError {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The delay from a `Retry-After` header given in seconds. A date is ignored.
+    /// [`Retry`](winston_transport::Retry) does not read it.
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP error: {}", self.status)
+    }
+}
+
+impl Error for HttpError {}
+
+fn is_permanent_status(status: u16) -> bool {
+    (300..500).contains(&status) && status != 408 && status != 429
 }
 
 #[derive(Clone)]
@@ -65,22 +92,39 @@ impl Sender {
                 request = request.header(key, value);
             }
         }
-        let mut request = request.build().map_err(TransportError::other)?;
+        let mut request = request.build().map_err(TransportError::permanent)?;
         request
             .headers_mut()
             .entry(reqwest::header::CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
 
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(TransportError::other)?;
+        let response = self.client.execute(request).await.map_err(|e| {
+            let permanent = e.is_builder();
+            if permanent {
+                TransportError::permanent(e)
+            } else {
+                TransportError::other(e)
+            }
+        })?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
-        Err(TransportError::from(format!("HTTP error: {status}")))
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let err = HttpError {
+            status: status.as_u16(),
+            retry_after,
+        };
+        Err(if is_permanent_status(err.status) {
+            TransportError::permanent(err)
+        } else {
+            TransportError::other(err)
+        })
     }
 }
 
@@ -458,6 +502,48 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(messages(&seen), ["ingest a", "ingest b"]);
+    }
+
+    #[tokio::test]
+    async fn a_client_error_is_permanent_and_retry_does_not_repeat_it() {
+        let (port, seen) = scripted_server(vec![(400, vec![]), (200, vec![])]);
+        let mut transport = retrying(HttpTransport::builder().url(&url_of(port)).build());
+
+        let err = transport.log(entry("a")).await.expect_err("400");
+
+        assert!(err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(400));
+        assert_eq!(seen.lock().unwrap().len(), 1, "no second attempt");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_transient() {
+        let (port, _) = scripted_server(vec![(503, vec![])]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+
+        let err = transport.log(entry("a")).await.expect_err("503");
+
+        assert!(!err.is_permanent());
+        assert_eq!(err.downcast_ref::<HttpError>().map(|e| e.status), Some(503));
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_and_request_timeout_are_transient() {
+        let (port, _) = scripted_server(vec![
+            (429, vec![("Retry-After", "7".to_string())]),
+            (408, vec![]),
+        ]);
+        let mut transport = HttpTransport::builder().url(&url_of(port)).build();
+
+        let limited = transport.log(entry("a")).await.expect_err("429");
+        let timed_out = transport.log(entry("a")).await.expect_err("408");
+
+        assert!(!limited.is_permanent());
+        assert!(!timed_out.is_permanent());
+        assert_eq!(
+            limited.downcast_ref::<HttpError>().unwrap().retry_after,
+            Some(Duration::from_secs(7))
+        );
     }
 
     #[tokio::test]
