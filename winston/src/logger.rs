@@ -473,6 +473,12 @@ impl Logger {
     /// Sync dispatch to every transport. Under `OverflowPolicy::Block` this
     /// parks the calling thread on the transport's `Condvar` until room appears
     /// — the slowest Block transport sets the producer's rate.
+    ///
+    /// Called by a transport or a writer while it delivers an entry (see
+    /// [`is_delivering`](crate::is_delivering)), it does not wait for room, since
+    /// the calling thread can be the one that makes it. An entry that finds the
+    /// queue full is dropped and counted in
+    /// [`dropped_total`](crate::TransportStats::dropped_total).
     #[cfg_attr(
         feature = "async-log",
         doc = "",
@@ -510,6 +516,11 @@ impl Logger {
     ///   every transport that already accepted it and is dropped only for those
     ///   still awaiting room; partial delivery across transports is possible.
     /// - **No retry handle** — a cancelled `log_async` does not return the entry.
+    ///
+    /// # From a transport
+    ///
+    /// A transport must not await this on a logger whose entries reach that
+    /// transport again. It would wait for room that only its own worker can make.
     #[cfg(feature = "async-log")]
     pub async fn log_async(&self, entry: LogInfo) {
         self.core.log_async(self.bound(entry)).await;

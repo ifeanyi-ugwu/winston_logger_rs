@@ -88,6 +88,12 @@ MongoDB) drops the newest entry, so an unreachable service cannot stall the
 application. Override either with `LoggerTransport::with_overflow_policy`. Drops and
 failed writes are counted in `Logger::transport_stats`.
 
+**Logging from a transport.** A transport may log, directly or through a library that
+emits `log` or `tracing` events. If its queue is full the entry is dropped and counted
+instead of blocking, because the worker would wait for itself. `winston::is_delivering`
+tells a bridge that the current thread is a worker, or is inside a direct sink's writer,
+so that it can leave such entries out.
+
 **Failed writes.** An error from a transport is counted and reported, and the
 transport keeps receiving entries. By default the report is a rate-limited line on
 stderr. Replace it with `LoggerTransport::on_error`. Wrap a transport in

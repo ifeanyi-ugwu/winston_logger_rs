@@ -169,12 +169,18 @@ is removed by the next one.
 queue is saturated, and dispatch is two-phase: offer to every sink, then wait on the
 pending ones, so a slow `Block` sink does not delay the others.
 
+A thread that is delivering an entry never waits to log another. Workers and `WriteSink`
+writers are marked with a thread-local flag (`is_delivering`), and while it is set `block`
+drops an entry that finds a full queue. Comparing the target with the transport's own queue
+is not enough: workers can share a thread, and two transports can log into each other.
+
 Combinators:
 
 - `Queued<E>`: transport, queue and one worker task. The only combinator that spawns. The
   worker takes whatever is waiting, up to a batch limit, with no timer.
 - `WriteSink<W: io::Write>`: a mutex around a writer, implementing `Sink<FormattedEntry>`
-  directly. No queue, no task, no async.
+  directly. No queue, no task, no async. A thread already inside a writer only tries the
+  lock, and the entry is dropped and counted when it is taken.
 - `Formatted<F, S>`, `LevelFilter<S>`, `Fanout<R>`, `Observed<S>` (stats and events).
 
 `LevelFilter` and `Fanout` require `E: Leveled`. `Queue` and `Transport` do not.

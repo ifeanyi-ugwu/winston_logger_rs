@@ -10,6 +10,7 @@ use logform::FormattedEntry;
 use winston_transport::{Transport, TransportEntry};
 
 use crate::{
+    delivery::{is_delivering, MarkedWorker},
     logger::TransportHandle,
     logger_options::OverflowPolicy,
     mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
@@ -167,9 +168,10 @@ struct QueuedInner {
 /// task that owns the transport.
 ///
 /// A full mailbox applies the [`OverflowPolicy`]: `Block` returns
-/// [`Offer::Pending`], the drop policies discard an entry. `flush` and
-/// `close` never wait for room in the mailbox and never park the thread. Cloning
-/// shares the queue.
+/// [`Offer::Pending`], the drop policies discard an entry. Blocking on a pending
+/// offer from a thread that [is delivering](crate::is_delivering) an entry drops
+/// it instead of waiting. `flush` and `close` never wait for room in the mailbox
+/// and never park the thread. Cloning shares the queue.
 #[derive(Clone)]
 pub struct Queued {
     inner: Arc<QueuedInner>,
@@ -206,7 +208,8 @@ impl Queued {
     ) -> Self {
         let (mailbox_tx, mailbox_rx) = mailbox::channel::<SlotMessage>(capacity);
         let (done_tx, done_rx) = oneshot::channel();
-        spawn(builder(mailbox_rx, done_tx, Arc::clone(&stats)));
+        let worker = builder(mailbox_rx, done_tx, Arc::clone(&stats));
+        spawn(Box::pin(MarkedWorker::new(worker)));
         Self {
             inner: Arc::new(QueuedInner {
                 handle,
@@ -322,7 +325,20 @@ struct PendingPush {
 impl Pending for PendingPush {
     fn block(self: Box<Self>) {
         let PendingPush { queued, msg } = *self;
-        if queued.mailbox_tx.push_blocking(msg).is_ok() {
+        // The thread that delivers entries can be the one that makes room in
+        // this queue, directly or through other transports and writers.
+        let pushed = if is_delivering() {
+            match queued.mailbox_tx.try_push(msg) {
+                Err(TryPushError::Full(_)) => {
+                    queued.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                pushed => pushed.is_ok(),
+            }
+        } else {
+            queued.mailbox_tx.push_blocking(msg).is_ok()
+        };
+        if pushed {
             queued
                 .stats
                 .dispatched_total

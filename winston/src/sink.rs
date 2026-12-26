@@ -12,6 +12,8 @@ use futures::future::BoxFuture;
 use logform::{FormatPipeline, FormattedEntry, LogInfo};
 use parking_lot::Mutex;
 
+use crate::delivery::{in_writer, Mark};
+
 /// A destination for entries of type `E`.
 pub trait Sink<E>: Send + Sync {
     /// Offer one entry. Never blocks: a sink that cannot take the entry now
@@ -57,7 +59,7 @@ pub enum Offer {
 
 impl Offer {
     /// Park the calling thread until a pending offer is delivered. No-op for
-    /// every other outcome.
+    /// every other outcome. See [`Pending::block`] for when it does not park.
     pub fn block(self) {
         if let Offer::Pending(p) = self {
             p.block();
@@ -76,7 +78,9 @@ impl Offer {
 
 /// A full sink's claim on the next free slot, holding the entry until then.
 pub trait Pending: Send {
-    /// Park the calling thread until the entry is delivered.
+    /// Park the calling thread until the entry is delivered. While
+    /// [`is_delivering`](crate::is_delivering) is `true` the thread can be the
+    /// one that makes room, so an implementation drops the entry instead.
     fn block(self: Box<Self>);
 
     /// Yield the task until the entry is delivered. Dropping the future
@@ -201,6 +205,11 @@ impl<S: Sink<FormattedEntry>> Sink<LogInfo> for Formatted<S> {
 /// Writes each entry as a line to `W` on the caller's thread. There is no
 /// queue and no worker, so the line is written before `offer` returns and
 /// survives a crash that follows. The caller pays for the write.
+///
+/// An entry or a flush that arrives from inside this sink's own writer, as when
+/// the writer emits a `tracing` event, is dropped and counted. The same applies
+/// to a second `WriteSink` that another thread is writing to at that moment,
+/// because the two threads could be waiting for each other.
 pub struct WriteSink<W> {
     writer: Mutex<W>,
     failed: AtomicU64,
@@ -214,29 +223,43 @@ impl<W: io::Write + Send> WriteSink<W> {
         }
     }
 
-    /// Writes and flushes that returned an error.
+    /// Writes and flushes that returned an error or were refused because they
+    /// came from inside a writer.
     pub fn failed_total(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Runs `write` under the lock and counts it unless it succeeds.
+    fn with_writer(&self, write: impl FnOnce(&mut W) -> io::Result<()>) -> Result<(), ()> {
+        // A thread already inside a writer never waits for a lock: it can hold
+        // this one, or one that this lock's owner is waiting for.
+        let writer = if in_writer() {
+            self.writer.try_lock()
+        } else {
+            Some(self.writer.lock())
+        };
+        let written = writer.and_then(|mut writer| {
+            let _mark = Mark::writer();
+            write(&mut writer).ok()
+        });
+        written.ok_or_else(|| {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        })
     }
 }
 
 impl<W: io::Write + Send> Sink<FormattedEntry> for WriteSink<W> {
     fn offer(&self, entry: FormattedEntry) -> Offer {
-        let mut writer = self.writer.lock();
-        match writeln!(writer, "{entry}") {
+        match self.with_writer(|writer| writeln!(writer, "{entry}")) {
             Ok(()) => Offer::Accepted,
-            Err(_) => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
-                Offer::Dropped
-            }
+            Err(()) => Offer::Dropped,
         }
     }
 
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if self.writer.lock().flush().is_err() {
-                self.failed.fetch_add(1, Ordering::Relaxed);
-            }
+            // Counted by `with_writer`.
+            let _ = self.with_writer(|writer| writer.flush());
         })
     }
 

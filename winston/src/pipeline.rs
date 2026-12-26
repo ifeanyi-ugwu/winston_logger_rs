@@ -33,7 +33,9 @@ pub struct TransportStats {
     /// Entries successfully handed to the transport's mailbox.
     pub dispatched_total: u64,
     /// Entries dropped at the mailbox boundary because the mailbox was
-    /// full and the slot's [`OverflowPolicy`] selected a drop variant.
+    /// full and the slot's [`OverflowPolicy`](crate::OverflowPolicy) selected a
+    /// drop variant, or because the entry was logged by a thread that
+    /// [is delivering](crate::is_delivering) another and so cannot wait.
     pub dropped_total: u64,
     /// Entries lost when a `log_async` future was cancelled while this slot
     /// was backpressured — the awaiting `send` dropped before it enqueued
@@ -66,7 +68,8 @@ impl TransportOp {
 }
 
 /// Receives every failed transport call, on the transport's worker. It runs
-/// outside the logger, so it must not log through the logger it observes.
+/// outside the logger, so it must not log through the logger it observes: each
+/// failure would log an entry that fails in turn.
 pub type ErrorHook = Arc<dyn Fn(TransportOp, &TransportError) + Send + Sync>;
 
 #[derive(Default)]

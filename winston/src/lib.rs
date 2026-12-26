@@ -1,3 +1,4 @@
+mod delivery;
 mod global;
 mod log_macros;
 mod logger;
@@ -11,6 +12,7 @@ mod queued;
 mod sink;
 pub mod transports;
 
+pub use delivery::is_delivering;
 #[cfg(feature = "async-log")]
 pub use global::log_async;
 #[cfg(feature = "log-backend")]
