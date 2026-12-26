@@ -1,7 +1,7 @@
 use logform::LogInfo;
 
 #[test]
-#[should_panic(expected = "Global logger not initialized")]
+#[should_panic(expected = "Global logger not initialized. Call winston::init() first.")]
 fn test_log_without_init_panics() {
     winston::log(LogInfo::new("info", "Should panic"));
 }

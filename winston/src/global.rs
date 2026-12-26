@@ -75,7 +75,7 @@ impl Drop for Guard {
 fn global_logger() -> &'static Logger {
     GLOBAL_LOGGER
         .get()
-        .expect("Global logger not initialized. Call winston::global::init() first.")
+        .expect("Global logger not initialized. Call winston::init() first.")
 }
 
 /// Try to get the global logger instance without panicking.
