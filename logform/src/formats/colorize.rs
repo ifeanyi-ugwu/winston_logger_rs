@@ -116,6 +116,31 @@ impl Format<LogInfo> for Colorizer {
     }
 }
 
+/// Wraps the level, and optionally the message, in the ANSI colour chosen for
+/// the level name.
+///
+/// By default the level is coloured and the message is not, using the colours of
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
+/// Configure it with these methods:
+///
+/// - `with_level(bool)` and `with_message(bool)` select what is coloured.
+/// - `with_all(true)` colours both, whatever the other two say.
+/// - `with_color(level, value)` and `with_colors(iter)` add or replace the
+///   colours of individual levels and keep the other defaults.
+///
+/// A colour is a string of whitespace-separated names, such as `"bold red"`, or a
+/// JSON array of strings. Colour names are case-insensitive, and the
+/// [crate root](crate) lists them. An unknown name is reported on stderr when it
+/// is set.
+///
+/// The level lookup is case-sensitive: `ERROR` is not coloured by default. A
+/// level with no colour is left unchanged. The message takes the level's colour.
+/// Colour already on the level is ignored for the lookup.
+///
+/// Escape sequences are always emitted, whether or not the output is a terminal
+/// and regardless of `NO_COLOR`. The entry's own level and message are
+/// rewritten, so a later [`json`](crate::json) writes the escapes into its
+/// output. [`cli`](crate::cli) colours its rendered line only.
 pub fn colorize() -> Colorizer {
     Colorizer::new()
 }

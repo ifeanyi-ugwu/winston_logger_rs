@@ -73,6 +73,21 @@ impl Finalizer for CliFormat {
     }
 }
 
+/// Renders a padded, coloured `level:message` line for a terminal, such as
+/// `info:    ready`. The space after the colon is the padding. Metadata is not
+/// printed.
+///
+/// It combines [`pad_levels`](crate::pad_levels) and
+/// [`colorize`](crate::colorize) with their defaults: the level is coloured and
+/// the message is not.
+///
+/// - `with_levels` and `with_filler` affect padding only, so a custom level also
+///   needs a colour.
+/// - `with_color`, `with_colors`, `with_level`, `with_message` and `with_all`
+///   affect colour.
+///
+/// Escape sequences are always emitted. The entry's own level and message stay
+/// unmodified, so structured transports receive them without padding or colour.
 pub fn cli() -> CliFormat {
     CliFormat::new()
 }

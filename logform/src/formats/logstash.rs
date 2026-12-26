@@ -60,6 +60,24 @@ impl Finalizer for LogstashFormat {
     }
 }
 
+/// Renders one compact line of the form
+/// `{"@fields":{..},"@message":..,"@timestamp":..}`.
+///
+/// `@fields` holds `level` and the metadata other than `timestamp`; metadata
+/// entries named `level` or `message` are omitted.
+///
+/// `@timestamp` comes from the `timestamp` metadata entry:
+///
+/// - A string is copied without validation, so a custom
+///   [`Timestamp`](crate::Timestamp) pattern may not be a date Logstash parses.
+/// - A number is a Unix epoch, read as seconds when its magnitude is below
+///   100,000,000,000 and as milliseconds from there up, and written as RFC 3339 in
+///   UTC.
+/// - A missing entry, another type or an out-of-range number gives the current
+///   time.
+///
+/// Run [`timestamp`](crate::timestamp) first to record when the entry passed the
+/// format.
 pub fn logstash() -> LogstashFormat {
     LogstashFormat
 }

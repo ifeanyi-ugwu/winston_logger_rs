@@ -45,6 +45,14 @@ impl Serialize for Flat<'_> {
     }
 }
 
+/// Renders the entry as one compact JSON object on a single line, with the
+/// metadata beside `level` and `message` and the top-level keys sorted.
+///
+/// A metadata entry named `level` or `message` is omitted. The output parses back
+/// into a [`LogInfo`](crate::LogInfo), with the exception noted at the
+/// [crate root](crate).
+///
+/// Use it as the last step, with [`finalize`](crate::FinalizeExt::finalize).
 pub fn json() -> JsonFormat {
     JsonFormat
 }

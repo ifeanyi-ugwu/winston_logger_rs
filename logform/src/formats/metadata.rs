@@ -65,6 +65,20 @@ impl Format<LogInfo> for MetadataFormat {
     }
 }
 
+/// Moves metadata entries into one JSON object stored under a single key,
+/// `metadata` by default. The entry's level and message stay where they are.
+///
+/// - `with_key(key)` renames the target key.
+/// - `with_fill_with(keys)` moves only these entries. An empty list means all.
+/// - `with_fill_except(keys)` leaves these at the top level, and wins over
+///   `with_fill_with` for a key named in both.
+///
+/// Each call to one of the list methods replaces that list, and listed keys that
+/// are absent are ignored. The object is added even when it is empty.
+///
+/// A `timestamp` added by an earlier step is moved too, and
+/// [`logstash`](crate::logstash) then does not find it. Run
+/// [`timestamp`](crate::timestamp) after this format, or exclude `timestamp`.
 pub fn metadata() -> MetadataFormat {
     MetadataFormat::new()
 }

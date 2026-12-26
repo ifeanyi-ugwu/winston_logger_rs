@@ -47,6 +47,16 @@ impl Format<LogInfo> for Uncolorize {
     }
 }
 
+/// Strips ANSI colour from the level and the message.
+///
+/// Both are stripped by default, and `with_level(false)` or `with_message(false)`
+/// leaves one alone. Metadata is not touched.
+///
+/// Only `ESC [`, digits and semicolons, `m` sequences are removed. Cursor
+/// movement, line erase and colon-separated parameters stay, so this does not
+/// sanitize untrusted text. It edits the entry, so it cannot remove colour that
+/// [`cli`](crate::cli) or a colourizing [`pretty_print`](crate::pretty_print)
+/// adds while rendering.
 pub fn uncolorize() -> Uncolorize {
     Uncolorize::new()
 }

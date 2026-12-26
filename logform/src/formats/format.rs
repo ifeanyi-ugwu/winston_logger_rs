@@ -3,8 +3,18 @@
 /// (`json` takes a `LogInfo` and yields a `FormattedEntry`). `None` drops the
 /// entry.
 pub trait Format<In> {
+    /// What [`transform`](Format::transform) yields. A transform of log entries
+    /// uses [`LogInfo`](crate::LogInfo) and a terminal format uses
+    /// [`FormattedEntry`](crate::FormattedEntry). In a chain it is the input type
+    /// of the next step.
     type Out;
 
+    /// Apply the format to one value. `None` drops it, and later steps of a chain
+    /// do not run.
+    ///
+    /// A stateful format needs interior mutability. A format held by a
+    /// [`FormatPipeline`](crate::FormatPipeline) must be `Send + Sync` and can be
+    /// called from several threads at once.
     fn transform(&self, input: In) -> Option<Self::Out>;
 
     /// Run `self`, then `next` on its output. The output type of `self` must be

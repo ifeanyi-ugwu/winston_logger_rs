@@ -45,6 +45,11 @@ impl Format<LogInfo> for LabelFormat {
     }
 }
 
+/// Tags entries with a fixed label, such as a component name.
+///
+/// The label is empty until `with_label` sets it. By default it is stored in the
+/// metadata under `label`, replacing an existing entry. `with_message(true)`
+/// prefixes the message with `[label] ` instead and adds no metadata.
 pub fn label() -> LabelFormat {
     LabelFormat::new()
 }

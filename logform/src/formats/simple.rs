@@ -17,6 +17,14 @@ impl Finalizer for SimpleFormat {
     }
 }
 
+/// Renders `level: message`, followed by a space and the metadata as compact JSON
+/// when there is any.
+///
+/// The message is written as is, so a newline in it splits the line. A
+/// `timestamp` entry appears inside the JSON, not as a prefix; for another layout
+/// use [`printf`](crate::printf). Metadata entries named `level` or `message` are
+/// omitted. The output is not the `[LEVEL] message {..}` text form that
+/// [`LogInfo`](crate::LogInfo) parses.
 pub fn simple() -> SimpleFormat {
     SimpleFormat
 }
