@@ -213,7 +213,7 @@ pub trait List {
     /// so return `Some(ValueRef::Null)` for a null element.
     fn at(&self, index: usize) -> Option<ValueRef<'_>>;
 
-    /// True if [`List::len`] is zero.
+    /// Follows [`List::len`] unless overridden. Matching does not call it.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -225,10 +225,11 @@ pub enum ValueRef<'a> {
     /// A value that is present and null. For an absent key, [`Record::get`] returns
     /// `None`.
     Null,
-    /// A boolean.
+    /// A boolean. Only equality tests and [`Test::Exists`](crate::Test::Exists) can
+    /// hold for it.
     Bool(bool),
-    /// An integer or a float. `.into()` builds it from a primitive integer up to
-    /// `i128` or from a float.
+    /// An integer or a float. `.into()` converts every primitive number type to a
+    /// [`Number`] except `u128`.
     Number(Number),
     /// A string, borrowed from the record or computed on request. One holding an
     /// RFC 3339 time also compares with a time in a filter.
@@ -236,8 +237,10 @@ pub enum ValueRef<'a> {
     /// A time. It compares only with a time in a filter, not with a string, and the
     /// text tests do not apply to it.
     Time(DateTime<Utc>),
-    /// An array. A path enters the records in it, and a test at the end of a path
-    /// applies to each element. Arrays nested directly inside are not entered.
+    /// An array. A path enters the records in it. At the end of a path
+    /// [`Test::Exists`](crate::Test::Exists) holds for the array itself, even if
+    /// empty, and any other test applies to each element. Arrays nested directly
+    /// inside are not entered.
     List(&'a dyn List),
     /// A nested record, in which the next key of a path is looked up. At the end of
     /// a path only [`Test::Exists`](crate::Test::Exists) holds for it.

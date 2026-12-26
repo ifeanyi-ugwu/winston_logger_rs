@@ -12,8 +12,8 @@ pub trait Backend {
     type Query;
 
     /// Translates one field test, or returns `None` if the store cannot decide it
-    /// as [`Filter::matches`] does. That includes the handling of missing fields,
-    /// arrays, types and string order described on [`Test`].
+    /// as [`Filter::matches`] does. That covers missing fields, arrays and
+    /// mismatched types, described on [`Test`], and the byte order of strings.
     ///
     /// [`Test`] is non-exhaustive, so an implementation in another crate needs a
     /// wildcard arm, where `None` is the safe answer.
@@ -52,9 +52,10 @@ impl Filter {
     /// Splits the filter between `backend` and the client. Nothing is run against
     /// the store or a record.
     ///
-    /// Parts of an `And` are pushed or kept one by one. An `Or` is pushed only if
-    /// every branch pushes a query, and stays whole in the residual if any branch
-    /// is inexact. A `Not` is pushed only if its inner filter is exact. A refused
+    /// Each part of an `And` is planned on its own. An `Or` is pushed only if every
+    /// branch pushes a query, and stays whole in the residual if it is not pushed or
+    /// any branch has a residual. A `Not` is pushed only if its inner filter is
+    /// pushed with no residual, and is otherwise left to the client. A refused
     /// [`Test::Between`] pushes whichever of its bounds the store accepts and stays
     /// in the residual. An empty `Or` is not pushed, although it matches nothing.
     pub fn plan<B: Backend>(&self, backend: &B) -> Plan<B::Query> {

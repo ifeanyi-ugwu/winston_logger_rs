@@ -86,9 +86,10 @@ impl Field {
     /// Matches a value greater than `bound`.
     ///
     /// Numbers compare by value, times by instant and strings by bytes, so
-    /// `"10"` is less than `"9"` and uppercase sorts before lowercase. A value of
-    /// another type does not match, so `!field("a").gt(1)` matches more than
-    /// `field("a").lte(1)` does.
+    /// `"10"` is less than `"9"` and `"Z"` is less than `"a"`. A time bound also
+    /// compares with a string holding an RFC 3339 time. No other mix of types
+    /// matches, so a record whose `a` is missing or a string satisfies
+    /// `!field("a").gt(1)` but not `field("a").lte(1)`.
     ///
     /// To hold one value inside a range use [`Field::between`], because separate
     /// bounds may be met by different elements of an array.
