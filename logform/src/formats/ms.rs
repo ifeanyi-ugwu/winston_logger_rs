@@ -59,8 +59,8 @@ impl Format<LogInfo> for MsFormat {
 /// Each call to `ms()` has its own state, so an instance shared between loggers
 /// or threads measures across all of them. End the pipeline with
 /// [`finalize`](crate::FinalizeExt::finalize): a global format chained into its
-/// terminal runs once per transport and measures from the previous transport's
-/// call.
+/// terminal runs once per rendering transport and measures from the previous
+/// transport's call.
 pub fn ms() -> MsFormat {
     MsFormat::new()
 }

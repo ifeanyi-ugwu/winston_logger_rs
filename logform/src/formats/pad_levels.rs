@@ -86,8 +86,8 @@ impl Format<LogInfo> for Padder {
 /// different length. The level itself is not changed.
 ///
 /// The column is set by the longest known level: that level gets one filler
-/// character and shorter ones get more. The known levels are those of the
-/// [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
+/// character and shorter ones get more. By default the known levels are those of
+/// the [`cli`](crate::config::cli) and [`rust`](crate::config::rust) sets.
 ///
 /// - `with_levels(levels)` replaces the set of known levels.
 /// - `with_filler(filler)` replaces the default single space. A longer filler is

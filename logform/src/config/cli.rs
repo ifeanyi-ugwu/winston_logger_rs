@@ -1,4 +1,5 @@
-//! The ten-level, npm-style vocabulary for command-line programs.
+//! Ten levels for command-line programs, including `prompt`, `input` and
+//! `help`.
 
 use std::collections::HashMap;
 

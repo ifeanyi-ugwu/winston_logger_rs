@@ -2,9 +2,9 @@
 /// `a.chain(b).chain(c)`.
 ///
 /// Takes at least two formats and allows a trailing comma. It expands to method
-/// calls, so [`Format`](crate::Format) must be in scope. Use it for the transforms and end the
-/// pipeline with [`finalize`](crate::FinalizeExt::finalize), for the reasons
-/// given on [`FinalizeExt`](crate::FinalizeExt).
+/// calls, so [`Format`](crate::Format) must be in scope. Use it for transforms
+/// and end the pipeline with [`finalize`](crate::FinalizeExt::finalize);
+/// [`FinalizeExt`](crate::FinalizeExt) describes what a chained terminal loses.
 ///
 /// ```
 /// use logform::{chain, json, label, timestamp, FinalizeExt, Format, LogInfo};

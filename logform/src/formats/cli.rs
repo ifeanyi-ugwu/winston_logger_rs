@@ -86,8 +86,9 @@ impl Finalizer for CliFormat {
 /// - `with_color`, `with_colors`, `with_level`, `with_message` and `with_all`
 ///   affect colour.
 ///
-/// Escape sequences are always emitted. The entry's own level and message stay
-/// unmodified, so structured transports receive them without padding or colour.
+/// Colour does not depend on `NO_COLOR` or on whether the output is a terminal.
+/// The entry's own level and message stay unmodified, so structured transports
+/// receive them without padding or colour.
 pub fn cli() -> CliFormat {
     CliFormat::new()
 }

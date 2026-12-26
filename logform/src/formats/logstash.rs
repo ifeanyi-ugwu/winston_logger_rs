@@ -76,8 +76,9 @@ impl Finalizer for LogstashFormat {
 /// - A missing entry, another type or an out-of-range number gives the current
 ///   time.
 ///
-/// Run [`timestamp`](crate::timestamp) first to record when the entry passed the
-/// format.
+/// The current time is read at each rendering, so transports that share an entry
+/// can differ. Put [`timestamp`](crate::timestamp) before
+/// [`finalize`](crate::FinalizeExt::finalize) to give them one value.
 pub fn logstash() -> LogstashFormat {
     LogstashFormat
 }
