@@ -10,11 +10,11 @@ pub use winston_file::FileTransport as File;
 pub use winston_transport::*;
 
 /// Generic transport that forwards each log entry to an `io::Write` writer
-/// via `Display`. The `WritableStream` the Logger spawns serializes calls,
-/// so no `Mutex` is needed around the writer.
+/// via `Display`. The transport's worker owns the writer and makes one call at
+/// a time, so the writer needs neither a `Mutex` nor `Sync`.
 pub struct WriterTransport<W, L>
 where
-    W: Write + Send + Sync + 'static,
+    W: Write + Send + 'static,
     L: Display + Send + Sync + 'static,
 {
     writer: W,
@@ -23,7 +23,7 @@ where
 
 impl<W, L> WriterTransport<W, L>
 where
-    W: Write + Send + Sync + 'static,
+    W: Write + Send + 'static,
     L: Display + Send + Sync + 'static,
 {
     pub fn new(writer: W) -> Self {
@@ -36,7 +36,7 @@ where
 
 impl<W> Transport for WriterTransport<W, FormattedEntry>
 where
-    W: Write + Send + Sync + 'static,
+    W: Write + Send + 'static,
 {
     const MEDIUM: Medium = Medium::Local;
 
