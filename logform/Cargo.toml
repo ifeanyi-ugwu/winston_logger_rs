@@ -11,6 +11,9 @@ authors = ["ifeanyi ugwu"]
 keywords = ["winston", "logging", "format"]
 categories = ["development-tools::debugging"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 chrono = "0.4.40"
 serde = "1.0.217"
