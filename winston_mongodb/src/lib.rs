@@ -382,10 +382,18 @@ impl MongoDBQueryHandle {
     ///
     /// If you delete before the source is fully drained, only the documents
     /// emitted so far are removed.
+    ///
+    /// A query with `fields` is refused: it would ship part of each entry, and
+    /// the delete would then remove all of it.
     pub fn query_consuming(
         &self,
         options: &LogQuery,
-    ) -> (Box<dyn DynQuerySource>, MongoDBConsumeToken) {
+    ) -> TransportResult<(Box<dyn DynQuerySource>, MongoDBConsumeToken)> {
+        if !options.fields.is_empty() {
+            return Err(refused(
+                "query_consuming: a query with `fields` would delete the fields it did not ship",
+            ));
+        }
         let consumed: Arc<Mutex<Vec<Bson>>> = Arc::new(Mutex::new(Vec::new()));
         let source = MongoDBConsumingSource {
             source: MongoDBSource {
@@ -399,7 +407,7 @@ impl MongoDBQueryHandle {
             connection: Arc::clone(&self.connection),
             consumed,
         };
-        (Box::new(source), token)
+        Ok((Box::new(source), token))
     }
 }
 
@@ -844,7 +852,7 @@ mod tests {
         page.limit = Some(1);
         assert_eq!(messages(handle.query(&page).unwrap()).await, ["a2"]);
 
-        let (source, token) = handle.query_consuming(&starts_with_a);
+        let (source, token) = handle.query_consuming(&starts_with_a).unwrap();
         let capture = CaptureIngest::default();
         let receipt = pipe_to_ingest(source, &capture, 8).await.expect("move");
         assert_eq!(capture.messages(), ["a1", "a2", "a3"]);
@@ -871,7 +879,7 @@ mod tests {
                 .expect("ingest");
         }
 
-        let (source, token) = handle.query_consuming(&LogQuery::all());
+        let (source, token) = handle.query_consuming(&LogQuery::all()).unwrap();
         let receipt = pipe_to_ingest(source, &CaptureIngest::default(), 8)
             .await
             .expect("move");
@@ -969,7 +977,7 @@ mod tests {
 
         let copy = handle.query(&LogQuery::all()).expect("query");
         let _ = pipe_to_ingest(copy, &*target, 8).await.expect("copy");
-        let (moved, token) = handle.query_consuming(&LogQuery::all());
+        let (moved, token) = handle.query_consuming(&LogQuery::all()).unwrap();
         let receipt = pipe_to_ingest(moved, &*target, 8).await.expect("move");
         token.delete_consumed(receipt).await.expect("delete");
 
@@ -999,7 +1007,7 @@ mod tests {
             let asked = query.clone().fields(vec!["_id"]);
             for (mut source, expected) in [
                 (handle.query(&query).expect("query"), false),
-                (handle.query_consuming(&query).0, false),
+                (handle.query_consuming(&query).expect("query").0, false),
                 (handle.query(&asked).expect("query"), true),
             ] {
                 let entry = source.next_dyn().await.expect("read").expect("an entry");
@@ -1178,7 +1186,7 @@ mod tests {
         q.levels = vec!["info".to_string()];
         // Note: this query matches *all* info docs; we rely on the regex
         // cleanup above to keep the collection scoped to this test's data.
-        let (source, token) = handle.query_consuming(&q);
+        let (source, token) = handle.query_consuming(&q).unwrap();
 
         let capture = CaptureIngest::default();
         let receipt = pipe_to_ingest(source, &capture, 8)

@@ -390,3 +390,13 @@ async fn a_client_of_the_applications_is_used_as_it_is() {
 
     assert_eq!(server.state().messages(), ["a"]);
 }
+
+#[tokio::test]
+async fn a_move_of_part_of_each_entry_is_refused() {
+    let server = FakeMongo::start();
+    let query = LogQuery::all().fields(vec!["message"]);
+
+    let refused = transport(&server).consume_handle().query_consuming(&query);
+
+    assert!(refused.err().unwrap().is_permanent());
+}
