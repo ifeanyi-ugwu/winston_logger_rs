@@ -1,7 +1,7 @@
 //! A bounded queue feeding one worker task that owns a transport.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -10,6 +10,8 @@ use logform::FormattedEntry;
 use winston_transport::{Transport, TransportEntry};
 
 use crate::{
+    completion::{self, Completion, Reporter},
+    delivery::{is_delivering, MarkedWorker},
     logger::TransportHandle,
     logger_options::OverflowPolicy,
     mailbox::{self, ForcePush, MailboxReceiver, MailboxSender, TryPushError},
@@ -25,7 +27,7 @@ use crate::{
 pub(crate) type TransportWorkerBuilder = Box<
     dyn FnOnce(
             MailboxReceiver<SlotMessage>,
-            oneshot::Sender<()>,
+            Reporter,
             Arc<TransportStatsInner>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
         + Send,
@@ -70,6 +72,11 @@ impl SlotMessage {
     pub(crate) fn is_droppable(&self) -> bool {
         matches!(self, SlotMessage::Entry(_))
     }
+
+    /// A flush whose caller stopped waiting for it.
+    fn is_abandoned(&self) -> bool {
+        matches!(self, SlotMessage::Flush(ack) if ack.is_canceled())
+    }
 }
 
 /// The worker: owns the transport and drains the mailbox in order, one entry
@@ -81,7 +88,7 @@ impl SlotMessage {
 async fn worker<E: TransportEntry, T: Transport<E>>(
     mut transport: T,
     mut mailbox_rx: MailboxReceiver<SlotMessage>,
-    done: oneshot::Sender<()>,
+    done: Reporter,
     stats: Arc<TransportStatsInner>,
 ) {
     // A barrier read while collecting a batch is handled after the batch.
@@ -97,6 +104,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
         match msg {
             SlotMessage::Entry(entry) => {
                 let first = E::from_formatted(entry);
+                let mut entries = 1;
                 // A lone entry is written without allocating a batch.
                 let result = if !T::BATCHED {
                     transport.log(first).await
@@ -117,6 +125,7 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
                                     None => break,
                                 }
                             }
+                            entries = batch.len();
                             transport.log_batch(batch).await
                         }
                         Some(barrier) => {
@@ -126,12 +135,12 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
                     }
                 };
                 if let Err(err) = result {
-                    stats.record_failure(TransportOp::Log, &err);
+                    stats.record_failure(TransportOp::Log, entries, &err);
                 }
             }
             SlotMessage::Flush(ack) => {
                 if let Err(err) = transport.flush().await {
-                    stats.record_failure(TransportOp::Flush, &err);
+                    stats.record_failure(TransportOp::Flush, 1, &err);
                 }
                 let _ = ack.send(());
             }
@@ -139,17 +148,53 @@ async fn worker<E: TransportEntry, T: Transport<E>>(
         }
     }
     if let Err(err) = transport.close().await {
-        stats.record_failure(TransportOp::Close, &err);
+        stats.record_failure(TransportOp::Close, 1, &err);
     }
-    let _ = done.send(());
+    drop(done);
+}
+
+/// A queue that ends by itself once nothing can send to it. A sender can be
+/// held for as long as its owner likes, as by a suspended `log_async`, so a
+/// caller that has to wait for the end does not rely on it.
+#[derive(Clone)]
+pub(crate) struct WatchedQueue {
+    queue: Weak<QueuedInner>,
+    /// Done when the worker has closed the transport or died.
+    pub(crate) worker_done: Completion,
+}
+
+impl WatchedQueue {
+    fn open(&self) -> Option<Queued> {
+        self.queue.upgrade().map(|inner| Queued { inner })
+    }
+
+    /// Ends the queue as [`Queued::close`] does, or waits for its worker when no
+    /// sender is left.
+    pub(crate) async fn close(&self) {
+        match self.open() {
+            Some(queue) => queue.close().await,
+            None => self.worker_done.wait().await,
+        }
+    }
+
+    /// Waits until earlier entries are written and flushed, and for the worker
+    /// to end unless someone else can still send.
+    pub(crate) async fn flush(&self) {
+        if let Some(queue) = self.open() {
+            queue.flush().await;
+        }
+        if self.queue.strong_count() == 0 {
+            self.worker_done.wait().await;
+        }
+    }
 }
 
 struct QueuedInner {
     handle: Option<TransportHandle>,
     overflow: OverflowPolicy,
     mailbox_tx: MailboxSender<SlotMessage>,
-    /// Resolves when the worker has exited. Taken by the first `close`.
-    worker_done: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
+    /// Done when the worker has closed the transport or died.
+    worker_done: Completion,
     stats: Arc<TransportStatsInner>,
     /// Edge-trigger state for `BackpressureEvent`. Not synchronised across
     /// concurrent producers: the swap on every push gives at least one
@@ -162,8 +207,10 @@ struct QueuedInner {
 /// task that owns the transport.
 ///
 /// A full mailbox applies the [`OverflowPolicy`]: `Block` returns
-/// [`Offer::Pending`], the drop policies discard an entry. Cloning shares the
-/// queue.
+/// [`Offer::Pending`], the drop policies discard an entry. Blocking on a pending
+/// offer from a thread that [is delivering](crate::is_delivering) an entry drops
+/// it instead of waiting. `flush` and `close` never wait for room in the mailbox
+/// and never park the thread. Cloning shares the queue.
 #[derive(Clone)]
 pub struct Queued {
     inner: Arc<QueuedInner>,
@@ -199,18 +246,27 @@ impl Queued {
         event_senders: Option<EventSenders>,
     ) -> Self {
         let (mailbox_tx, mailbox_rx) = mailbox::channel::<SlotMessage>(capacity);
-        let (done_tx, done_rx) = oneshot::channel();
-        spawn(builder(mailbox_rx, done_tx, Arc::clone(&stats)));
+        let (done, worker_done) = completion::channel();
+        let worker = builder(mailbox_rx, done, Arc::clone(&stats));
+        spawn(Box::pin(MarkedWorker::new(worker)));
         Self {
             inner: Arc::new(QueuedInner {
                 handle,
                 overflow,
                 mailbox_tx,
-                worker_done: parking_lot::Mutex::new(Some(done_rx)),
+                worker_done,
                 stats,
                 was_saturated: AtomicBool::new(false),
                 event_senders,
             }),
+        }
+    }
+
+    /// A handle that waits for the worker without keeping the queue open.
+    pub(crate) fn watch(&self) -> WatchedQueue {
+        WatchedQueue {
+            queue: Arc::downgrade(&self.inner),
+            worker_done: self.inner.worker_done.clone(),
         }
     }
 
@@ -282,13 +338,12 @@ impl Sink<FormattedEntry> for Queued {
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
-            // Blocking rather than `try_push`, so the barrier lands even when
-            // the mailbox is full. A closing queue takes it too, so this waits
-            // for the close.
+            // A closing queue takes the barrier too, so this waits for the
+            // close.
             if self
                 .inner
                 .mailbox_tx
-                .push_barrier_blocking(SlotMessage::Flush(tx))
+                .push_barrier(SlotMessage::Flush(tx), SlotMessage::is_abandoned)
                 .is_ok()
             {
                 let _ = rx.await;
@@ -299,11 +354,8 @@ impl Sink<FormattedEntry> for Queued {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.flush().await;
-            let _ = self.inner.mailbox_tx.push_last_blocking(SlotMessage::Close);
-            let done = self.inner.worker_done.lock().take();
-            if let Some(done) = done {
-                let _ = done.await;
-            }
+            let _ = self.inner.mailbox_tx.push_last(SlotMessage::Close);
+            self.inner.worker_done.wait().await;
         })
     }
 }
@@ -317,7 +369,20 @@ struct PendingPush {
 impl Pending for PendingPush {
     fn block(self: Box<Self>) {
         let PendingPush { queued, msg } = *self;
-        if queued.mailbox_tx.push_blocking(msg).is_ok() {
+        // The thread that delivers entries can be the one that makes room in
+        // this queue, directly or through other transports and writers.
+        let pushed = if is_delivering() {
+            match queued.mailbox_tx.try_push(msg) {
+                Err(TryPushError::Full(_)) => {
+                    queued.stats.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                pushed => pushed.is_ok(),
+            }
+        } else {
+            queued.mailbox_tx.push_blocking(msg).is_ok()
+        };
+        if pushed {
             queued
                 .stats
                 .dispatched_total
@@ -369,5 +434,32 @@ impl Drop for CancelGuard<'_> {
         if self.armed {
             self.stats.cancelled_total.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winston_transport::{Medium, TransportResult};
+
+    struct Null;
+
+    impl Transport for Null {
+        const MEDIUM: Medium = Medium::Local;
+
+        async fn log(&mut self, _: FormattedEntry) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closing_ends_the_worker_while_a_clone_is_kept() {
+        crate::test_support::finishes(|| {
+            let spawner = crate::pipeline::default_spawner();
+            let queue = Queued::new(Null, &spawner, 8, OverflowPolicy::Block);
+            let kept = queue.clone();
+            futures::executor::block_on(queue.close());
+            assert!(kept.inner.worker_done.is_done());
+        });
     }
 }

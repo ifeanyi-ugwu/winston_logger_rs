@@ -183,3 +183,21 @@ pub fn query_blocking(
     }
     Ok(all)
 }
+
+/// Runs `body` on its own thread and fails if it is still running after five
+/// seconds, so a deadlock fails one test instead of hanging the suite.
+pub fn finishes<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let (done, finished) = mpsc::channel();
+    let body = thread::spawn(move || {
+        let _ = done.send(body());
+    });
+    match finished.recv_timeout(Duration::from_secs(5)) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("still running after 5 s: deadlock"),
+        Err(RecvTimeoutError::Disconnected) => match body.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the body finished without sending its result"),
+        },
+    }
+}

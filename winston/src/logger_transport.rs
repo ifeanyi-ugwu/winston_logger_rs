@@ -138,8 +138,8 @@ impl LoggerTransport {
     }
 
     /// Replace the default failure report (rate-limited stderr) with `hook`,
-    /// called for every failed `log`, `flush` or `close` on this transport.
-    /// The failure is still counted in `failed_total`. The hook runs on the
+    /// called once per failed `log`, `log_batch`, `flush` or `close` call on this
+    /// transport. The failure is still counted in `failed_total`. The hook runs on the
     /// transport's worker and must not log through the logger.
     pub fn on_error<F>(mut self, hook: F) -> Self
     where

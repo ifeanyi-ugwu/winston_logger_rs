@@ -4166,6 +4166,7 @@ dependencies = [
  "flate2",
  "futures",
  "logform",
+ "parking_lot",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4196,6 +4197,7 @@ dependencies = [
 name = "winston_http"
 version = "0.5.0-dev"
 dependencies = [
+ "futures",
  "logform",
  "reqwest",
  "serde_json",
@@ -4217,7 +4219,6 @@ dependencies = [
  "proptest",
  "record_filter",
  "regex",
- "serde",
  "serde_json",
  "testcontainers-modules",
  "tokio",
@@ -4244,9 +4245,11 @@ name = "winston_tracing"
 version = "0.2.0-dev"
 dependencies = [
  "futures",
+ "log",
  "logform",
  "serde_json",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "winston",
  "winston_transport",
@@ -4262,10 +4265,9 @@ dependencies = [
  "logform",
  "parse_datetime",
  "record_filter",
- "regex",
- "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
