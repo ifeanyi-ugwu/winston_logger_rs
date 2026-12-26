@@ -16,7 +16,7 @@ on:
           - winston_daily_rotate_file
           - winston_http
           - winston_mongodb
-          - winston_proxy_transport
+          - winston_streams
           - winston_tracing
           - winston
       level:
@@ -100,6 +100,7 @@ jobs:
             RAW=$(find . -maxdepth 2 -name 'Cargo.toml' -not -path './Cargo.toml' \
               | xargs grep -l '^\[package\]' \
               | while read -r f; do
+                  grep -q '^publish[[:space:]]*=[[:space:]]*false' "$f" && continue
                   name=$(grep '^\s*name\s*=' "$f" | head -1 | sed 's/.*= *"\(.*\)"/\1/')
                   version=$(grep '^\s*version\s*=' "$f" | head -1 | sed 's/.*= *"\(.*\)"/\1/')
                   case "$version" in *-*) echo "$name $version" ;; esac
@@ -132,12 +133,15 @@ jobs:
       - name: Validate target versions not already published
         run: |
           FAILED=0
+          SEMVER_ARGS=""
           for entry in $TARGET_VERSIONS; do
             name="${entry%=*}"
             target="${entry#*=}"
             published=$(curl -sf "https://crates.io/api/v1/crates/$name/versions" \
               -H "User-Agent: publish-workflow (github.com/ifeanyi-ugwu/winston_logger_rs)" \
               | jq -r '.versions[].num' 2>/dev/null || true)
+            # A crate with no release has no baseline to compare against.
+            [ -n "$published" ] && SEMVER_ARGS="$SEMVER_ARGS --package $name"
             if echo "$published" | grep -qx "$target"; then
               echo "error: $name $target is already published on crates.io"
               FAILED=1
@@ -145,10 +149,12 @@ jobs:
               echo "ok: $name $target is unpublished"
             fi
           done
-          [ "$FAILED" -eq 1 ] && exit 1 || true
+          [ "$FAILED" -eq 1 ] && exit 1
+          echo "SEMVER_ARGS=${SEMVER_ARGS# }" >> "$GITHUB_ENV"
 
       - name: Check SemVer
-        run: cargo semver-checks $PACKAGE_ARGS
+        if: env.SEMVER_ARGS != ''
+        run: cargo semver-checks $SEMVER_ARGS
 
       - name: Publish
         env:
