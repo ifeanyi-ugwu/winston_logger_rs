@@ -50,8 +50,11 @@ impl Format<LogInfo> for MetadataFormat {
         let mut metadata = serde_json::Map::new();
         let mut kept = crate::Meta::new();
         for (key, value) in std::mem::take(&mut info.meta) {
-            let moves = !self.fill_except.contains(key.as_ref())
-                && (self.fill_with.is_empty() || self.fill_with.contains(key.as_ref()));
+            // The object is stored under `self.key`, so an entry left there
+            // would be overwritten.
+            let moves = key.as_ref() == self.key
+                || (!self.fill_except.contains(key.as_ref())
+                    && (self.fill_with.is_empty() || self.fill_with.contains(key.as_ref())));
             if moves {
                 metadata.insert(key.into_owned(), value);
             } else {
@@ -75,6 +78,11 @@ impl Format<LogInfo> for MetadataFormat {
 ///
 /// Each call to one of the list methods replaces that list, and listed keys that
 /// are absent are ignored. The object is added even when it is empty.
+///
+/// An entry already under the target key moves into the object under its own
+/// name, even if it is excluded or not listed, because the object takes its
+/// place. Applying the format twice with one key therefore nests the first
+/// object inside the second.
 ///
 /// A `timestamp` added by an earlier step is moved too, and
 /// [`logstash`](crate::logstash) then does not find it. Run
@@ -208,5 +216,22 @@ mod tests {
             result.meta.get("key3"),
             Some(&Value::String("value3".to_string()))
         );
+    }
+
+    #[test]
+    fn an_entry_already_under_the_target_key_is_not_lost() {
+        for (key, format) in [
+            ("metadata", metadata().with_fill_with(vec!["a"])),
+            ("metadata", metadata().with_fill_except(vec!["metadata"])),
+            ("metadata", metadata()),
+            ("ctx", metadata().with_key("ctx").with_fill_with(vec!["a"])),
+        ] {
+            let info = LogInfo::new("info", "m")
+                .with_meta("a", 1)
+                .with_meta(key, "keep");
+            let out = format.transform(info).unwrap();
+            assert_eq!(out.meta[key], serde_json::json!({"a": 1, key: "keep"}));
+            assert_eq!(out.meta.len(), 1);
+        }
     }
 }
