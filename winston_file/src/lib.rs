@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -47,11 +47,22 @@ impl FileTransportBuilder {
         self
     }
 
+    /// Open the file, creating it if needed.
+    ///
+    /// # Panics
+    ///
+    /// If no filename was given or the file cannot be opened. Use
+    /// [`try_build`](Self::try_build) to handle those cases.
     pub fn build(self) -> FileTransport {
-        FileTransport::new(FileTransportOptions {
-            filename: self.filename.expect("filename is required"),
-        })
-        .expect("failed to open log file")
+        self.try_build().expect("failed to open log file")
+    }
+
+    /// Open the file, creating it if needed. The parent directory must exist.
+    pub fn try_build(self) -> io::Result<FileTransport> {
+        let filename = self
+            .filename
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a filename is required"))?;
+        FileTransport::new(FileTransportOptions { filename })
     }
 }
 
@@ -915,6 +926,13 @@ mod tests {
             let error = source.next_dyn().await.unwrap_err().to_string();
             assert!(error.contains("line 2"), "{error}");
         });
+    }
+
+    #[test]
+    fn try_build_reports_a_missing_filename_and_an_unopenable_path() {
+        assert!(FileTransport::builder().try_build().is_err());
+        let path = unique_path("no_such_dir").join("app.log");
+        assert!(FileTransport::builder().filename(path).try_build().is_err());
     }
 
     #[test]
