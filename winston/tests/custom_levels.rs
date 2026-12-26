@@ -329,7 +329,7 @@ fn delivery_reports_an_unknown_level_that_skipped_the_pre_filter() {
     let case = "delivery_reports_an_unknown_level_that_skipped_the_pre_filter";
     let stderr = stderr_of(case, || {
         let unfiltered = custom_logger();
-        unfiltered.logi(LogInfo::new("info", "unfiltered"));
+        unfiltered.log_prechecked(LogInfo::new("info", "unfiltered"));
 
         // Held under the standard table, delivered under one without `info`.
         let held = Logger::new(None);

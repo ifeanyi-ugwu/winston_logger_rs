@@ -223,7 +223,7 @@ impl Core {
         }
     }
 
-    fn logi(&self, entry: LogInfo) {
+    fn log_prechecked(&self, entry: LogInfo) {
         if self.is_closed() {
             return;
         }
@@ -725,11 +725,13 @@ impl Logger {
         }
     }
 
-    /// Skip the fast-level pre-filter. Useful when the caller has already
-    /// decided the entry is interesting and wants the dispatch path
-    /// without re-checking.
-    pub fn logi(&self, entry: LogInfo) {
-        self.core.logi(self.bound(entry));
+    /// [`log`](Logger::log) without the logger-level pre-filter, for a caller
+    /// that has already called [`is_level_enabled`](Logger::is_level_enabled).
+    ///
+    /// Each transport's own level still applies. While the logger has no
+    /// transport the entry is held even if its level is disabled.
+    pub fn log_prechecked(&self, entry: LogInfo) {
+        self.core.log_prechecked(self.bound(entry));
     }
 
     /// Synchronous flush: block until every transport has written the entries
@@ -1049,7 +1051,7 @@ impl Log for Logger {
         }
 
         let log_info = LogInfo::from_parts(level_str.to_string(), record.args().to_string(), meta);
-        self.logi(log_info);
+        self.log_prechecked(log_info);
     }
 
     fn flush(&self) {
@@ -1515,7 +1517,7 @@ mod tests {
             logger.close();
 
             logger.log(LogInfo::new("info", "after close"));
-            logger.logi(LogInfo::new("info", "after close, unfiltered"));
+            logger.log_prechecked(LogInfo::new("info", "after close, unfiltered"));
 
             assert_eq!(
                 logger.core.hold.len(),
