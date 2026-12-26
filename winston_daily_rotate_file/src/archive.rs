@@ -10,13 +10,13 @@
 
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
 use flate2::read::GzDecoder;
-use winston_file::{set_aside, FileSource, LineReader, Span};
-use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, DynQuerySource, LogQuery};
+use winston_file::{non_entry_lines, set_aside, FileSource};
+use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, LogQuery};
 
 use crate::DailyRotateRotationHandle;
 
@@ -32,12 +32,14 @@ use crate::DailyRotateRotationHandle;
 /// surfaced via [`ShipStats`]. Failed files will be retried on the next call,
 /// which is the right behavior for periodic shipping.
 ///
-/// A file holding a line that is not a log entry ships nothing and is reported
-/// as a ship failure on every pass until the line is removed. The exception is the
-/// last line, which a crash or a full disk can cut short: it is saved beside the
-/// log in `<file>.torn`, which `max_files` does not count, and then the entries
-/// before it ship. A line longer than [`winston_file::MAX_LINE`] counts as not an
-/// entry.
+/// Lines that are not log entries, such as one that a crash cut short, would be
+/// deleted unread. They are first saved beside the log in `<file>.torn`, which
+/// `max_files` does not count, and then the entries ship. If they cannot be saved,
+/// that is a ship failure. A line longer than [`winston_file::MAX_LINE`] counts as
+/// not an entry, even a valid one.
+///
+/// The files must therefore hold JSON lines. One in another format ends up in its
+/// `.torn` file whole.
 ///
 /// # Recommended periodic-shipping pattern
 ///
@@ -84,9 +86,9 @@ pub async fn ship_rotated_files(
             continue;
         };
         match ship_one(&path, target, batch_size).await {
-            Ok((n, torn)) => {
+            Ok((n, set_aside)) => {
                 stats.entries_shipped += n;
-                stats.torn_lines += usize::from(torn);
+                stats.side_files += usize::from(set_aside);
                 match std::fs::remove_file(&path) {
                     Ok(()) => stats.files_shipped += 1,
                     Err(e) => {
@@ -113,56 +115,22 @@ async fn ship_one(
     target: &dyn DynIngestHandle,
     batch_size: usize,
 ) -> Result<(usize, bool), ShipError> {
-    // A failed pass is repeated, so a file that would fail partway must fail
-    // before any of it reaches the target.
-    let torn = check_lines(path).map_err(ShipError::Read)?;
-    if let Some(line) = torn {
-        // Before shipping, for the same reason: this can fail on every pass.
-        set_aside(path, || open_content(path), &[line]).map_err(ShipError::SetAside)?;
+    let lines = non_entry_lines(open_content(path).map_err(ShipError::Open)?);
+    let lines = lines.map_err(ShipError::Read)?;
+    if !lines.is_empty() {
+        // Before shipping, since this can fail on every pass.
+        set_aside(path, || open_content(path), &lines).map_err(ShipError::SetAside)?;
     }
 
-    let receipt = pipe_to_ingest(
-        open_rotated(path, torn.map(|line| line.start))?,
-        target,
-        batch_size,
-    )
-    .await
-    .map_err(|e| ShipError::Pipe(e.to_string()))?;
-    Ok((receipt.entries_shipped(), torn.is_some()))
-}
-
-/// The last line, if it is not a log entry. Any other line that is not one is an
-/// error.
-fn check_lines(path: &Path) -> std::io::Result<Option<Span>> {
-    let mut reader = LineReader::new(open_content(path)?);
-    let mut bad = None;
-    let mut number = 0;
-    while let Some(line) = reader.next_line()? {
-        number += 1;
-        if line.is_blank() {
-            continue;
-        }
-        if let Some((number, _)) = bad {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("line {number} is not a log entry"),
-            ));
-        }
-        if !line.is_entry() {
-            bad = Some((number, line.span));
-        }
-    }
-    Ok(bad.map(|(_, line)| line))
-}
-
-/// The file's content, up to `end` if given, as a source of entries.
-fn open_rotated(path: &Path, end: Option<u64>) -> Result<Box<dyn DynQuerySource>, ShipError> {
-    let reader = open_content(path)
-        .map_err(ShipError::Open)?
-        .take(end.unwrap_or(u64::MAX));
-    Ok(Box::new(
-        FileSource::from_reader(Box::new(reader), LogQuery::all()).reject_unparseable(),
-    ))
+    // Passes over the lines that were set aside.
+    let entries = FileSource::from_reader(
+        open_content(path).map_err(ShipError::Open)?,
+        LogQuery::all(),
+    );
+    let receipt = pipe_to_ingest(Box::new(entries), target, batch_size)
+        .await
+        .map_err(|e| ShipError::Pipe(e.to_string()))?;
+    Ok((receipt.entries_shipped(), !lines.is_empty()))
 }
 
 fn open_content(path: &Path) -> std::io::Result<Box<dyn BufRead + Send>> {
@@ -188,8 +156,8 @@ pub struct ShipStats {
     /// Files that ingested cleanly but couldn't be deleted afterward; the
     /// next pass will reship them.
     pub delete_failures: usize,
-    /// Incomplete last lines set aside in a `.torn` file.
-    pub torn_lines: usize,
+    /// Files with lines that are not entries, which are now in a `.torn` file.
+    pub side_files: usize,
     pub last_ship_error: Option<String>,
     pub last_delete_error: Option<String>,
 }
@@ -207,7 +175,7 @@ impl std::fmt::Display for ShipError {
         match self {
             ShipError::Open(e) => write!(f, "open: {e}"),
             ShipError::Read(e) => write!(f, "read: {e}"),
-            ShipError::SetAside(e) => write!(f, "save the incomplete last line: {e}"),
+            ShipError::SetAside(e) => write!(f, "save the lines that are not entries: {e}"),
             ShipError::Pipe(e) => write!(f, "pipe: {e}"),
         }
     }
@@ -381,23 +349,25 @@ mod tests {
     }
 
     #[test]
-    fn ship_rotated_files_keeps_a_file_with_an_unparseable_line() {
+    fn ship_rotated_files_sets_aside_every_line_that_is_not_an_entry() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let log_path = temp_dir.path().join("bad.log");
         let transport = DailyRotateFile::builder()
-            .filename(&log_path)
-            .date_pattern("%Y-%m-%d")
+            .filename(temp_dir.path().join("bad.log"))
             .build()
             .expect("build transport");
         let rotation = transport.rotation_handle();
-        drive(transport, |writer| async move {
-            writer.close().await.expect("close");
-        });
 
+        // A valid entry, but too long to be read as one.
+        let long = json_log("info", &"x".repeat(winston_file::MAX_LINE)).to_string();
         let rotated = temp_dir.path().join("bad.log.2000-01-01");
+        let entry = |message| format!("{}\n", json_log("info", message));
         std::fs::write(
             &rotated,
-            "plain text\n{\"level\":\"info\",\"message\":\"ok\"}\n",
+            format!(
+                "plain text\n{}{{\"level\":1}}\n{long}\n\n{}{{\"lev",
+                entry("one"),
+                entry("two")
+            ),
         )
         .expect("seed");
 
@@ -406,9 +376,15 @@ mod tests {
         let stats = futures::executor::block_on(ship_rotated_files(&rotation, &target, 1))
             .expect("ship_rotated_files");
 
-        assert_eq!(stats.ship_failures, 1);
-        assert!(rotated.exists());
-        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(stats.ship_failures, 0, "{:?}", stats.last_ship_error);
+        assert_eq!(stats.side_files, 1);
+        assert!(!rotated.exists());
+        let captured = captured.lock().unwrap();
+        let shipped: Vec<_> = captured.iter().map(|log| log.message.as_str()).collect();
+        assert_eq!(shipped, ["one", "two"]);
+        let saved = std::fs::read_to_string(temp_dir.path().join("bad.log.2000-01-01.torn"));
+        // Not `assert_eq`, which would print all of it.
+        assert!(saved.unwrap() == format!("plain text\n{{\"level\":1}}\n{long}\n{{\"lev"));
     }
 
     /// With `zipped_archive`, rotated files arrive as `.gz`. `ship_rotated_files`

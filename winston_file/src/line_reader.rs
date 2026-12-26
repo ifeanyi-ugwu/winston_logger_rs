@@ -7,14 +7,12 @@ use std::io::{self, BufRead, ErrorKind};
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
 /// Reads a log line by line in memory bounded by [`MAX_LINE`].
-#[doc(hidden)]
 pub struct LineReader<R> {
     reader: R,
     offset: u64,
     line: Vec<u8>,
 }
 
-#[doc(hidden)]
 pub struct Line<'a> {
     /// Where the line is in the file, its newline included.
     pub span: Span,

@@ -227,7 +227,7 @@ fn a_torn_final_line_is_set_aside_and_the_rest_ships() {
     let mut shipped = target.0.lock().unwrap().clone();
     shipped.sort();
     assert_eq!(shipped, ["complete", "ended", "whole"]);
-    assert_eq!(stats.torn_lines, 2);
+    assert_eq!(stats.side_files, 2);
     assert!(!torn.exists());
     assert_eq!(
         std::fs::read_to_string(temp.path().join("app.log.2000-01-01.torn")).unwrap(),

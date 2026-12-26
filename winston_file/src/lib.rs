@@ -23,13 +23,14 @@ mod line_writer;
 mod side_file;
 
 #[doc(hidden)]
-pub use line_reader::{Line, LineReader, Span};
+pub use line_reader::Span;
 #[doc(hidden)]
 pub use line_writer::LineWriter;
 #[doc(hidden)]
 pub use side_file::{create_beside, set_aside};
 
 pub use line_reader::MAX_LINE;
+use line_reader::{Line, LineReader};
 
 /// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
 /// is a pipe nobody reads any more, which must not take logging down with it.
@@ -448,7 +449,8 @@ impl FileDrain {
 }
 
 /// The parts of a log that hold neither entries nor blank lines.
-fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
+#[doc(hidden)]
+pub fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
     let mut reader = LineReader::new(log);
     let mut found: Vec<Span> = Vec::new();
     while let Some(line) = reader.next_line()? {
@@ -465,11 +467,11 @@ fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
 }
 
 impl Line<'_> {
-    pub fn is_blank(&self) -> bool {
+    fn is_blank(&self) -> bool {
         self.text.is_some_and(|text| text.trim_ascii().is_empty())
     }
 
-    pub fn is_entry(&self) -> bool {
+    fn is_entry(&self) -> bool {
         self.text
             .is_some_and(|text| parse_log_entry(text).is_some())
     }
