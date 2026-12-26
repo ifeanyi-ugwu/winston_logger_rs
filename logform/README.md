@@ -270,6 +270,10 @@ separators (U+2028, U+2029) and the bidirectional controls (U+061C, U+200E,
 U+200F, U+202A to U+202E, U+2066 to U+2069) are printed as `\u{202e}` and the
 like, in keys and values alike.
 
+A key prints bare when it is a plain word and in single quotes when it is
+empty or holds whitespace, a control character, `:`, `,`, a quote, a backslash
+or a bracket, so a key cannot read as two fields.
+
 Colour sequences (`ESC [ digits and semicolons m`) pass through only in the
 `level` and `message` values, the two fields `colorize` writes. In every other
 key and value, and in any other escape sequence, the escape character is

@@ -44,10 +44,21 @@ fn push_escaped(out: &mut String, s: &str, quoted: bool, sgr: bool) {
     }
 }
 
+/// A key prints bare when it is a plain identifier-like word, and quoted
+/// otherwise, so a key such as `a: 1,  b` cannot read as two fields.
 fn key(k: &str) -> String {
-    let mut out = String::with_capacity(k.len());
-    push_escaped(&mut out, k, false, false);
-    out
+    let bare = !k.is_empty()
+        && !k.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || is_layout_control(c)
+                || matches!(c, ':' | ',' | '\'' | '"' | '\\' | '{' | '}' | '[' | ']')
+        });
+    if bare {
+        k.to_string()
+    } else {
+        quote(k, false)
+    }
 }
 
 fn render(value: &Value, indent: usize, colorize: bool, sgr: bool, sgr_keys: &[&str]) -> String {
@@ -127,7 +138,7 @@ mod tests {
     #[test]
     fn strings_cannot_forge_lines_or_close_the_quote() {
         let out = format_json(&json!({"k\nx": "a'b\nINFO forged\r\\"}), false, &[]);
-        assert_eq!(out, "{\n  k\\nx: 'a\\'b\\nINFO forged\\r\\\\'\n}");
+        assert_eq!(out, "{\n  'k\\nx': 'a\\'b\\nINFO forged\\r\\\\'\n}");
         assert_eq!(out.lines().count(), 3);
     }
 

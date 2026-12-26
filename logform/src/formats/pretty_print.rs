@@ -115,11 +115,11 @@ mod tests {
 
         // Ensure empty structures are formatted properly
         assert!(
-            message.contains("empty object: {}"),
+            message.contains("'empty object': {}"),
             "Empty objects should be formatted as '{{}}'"
         );
         assert!(
-            message.contains("empty array: []"),
+            message.contains("'empty array': []"),
             "Empty arrays should be formatted as '[]'"
         );
 
@@ -177,6 +177,20 @@ mod tests {
             assert!(!out.contains(c), "U+{:04X} passed through", c as u32);
             assert!(out.contains(&format!("\\u{{{:04x}}}", c as u32)));
         }
+    }
+
+    #[test]
+    fn a_key_that_could_pass_for_two_fields_is_quoted() {
+        let info = LogInfo::new("info", "m")
+            .with_meta("a: 1,  b", 2)
+            .with_meta("two words", 3)
+            .with_meta("plain_key-1.x", 4)
+            .with_meta("", 5);
+        let out = pretty_print().finalize(&info).unwrap();
+        assert!(out.contains("'a: 1,  b': 2"), "{out}");
+        assert!(out.contains("'two words': 3"), "{out}");
+        assert!(out.contains("\n  plain_key-1.x: 4"), "{out}");
+        assert!(out.contains("'': 5"), "{out}");
     }
 
     #[test]
