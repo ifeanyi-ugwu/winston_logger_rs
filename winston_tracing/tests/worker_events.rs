@@ -57,10 +57,11 @@ fn a_direct_transport_does_not_log_its_own_events() {
     layer.flush();
 
     assert_eq!(capture.messages(), ["request"]);
-    assert_eq!(
-        neighbour.seen(),
-        ["request", "span write", "from the transport"]
-    );
+    // The transport runs on a worker thread, so its events and "request" reach
+    // the neighbour in either order.
+    let mut seen = neighbour.seen();
+    seen.sort();
+    assert_eq!(seen, ["from the transport", "request", "span write"]);
 }
 
 #[test]
@@ -90,10 +91,11 @@ fn a_logger_transport_does_not_log_its_own_events_or_spans() {
     logger.flush().unwrap();
 
     assert_eq!(capture.messages(), ["request"]);
-    assert_eq!(
-        neighbour.seen(),
-        ["request", "span write", "from the transport"]
-    );
+    // The transport runs on a worker thread, so its events and "request" reach
+    // the neighbour in either order.
+    let mut seen = neighbour.seen();
+    seen.sort();
+    assert_eq!(seen, ["from the transport", "request", "span write"]);
 }
 
 #[test]
