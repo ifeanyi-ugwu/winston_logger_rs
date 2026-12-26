@@ -56,7 +56,7 @@ fn main() {
 | `filename` | required | Name the files are built from. May include a directory. |
 | `dirname` | working directory | Directory `filename` is resolved in. An absolute `filename` ignores it. |
 | `date_pattern` | `%Y-%m-%d` | [strftime pattern](https://docs.rs/chrono/latest/chrono/format/strftime/). A new file starts when its output changes. |
-| `max_size` | none | Bytes at which a new file starts. A larger entry gets a file of its own. |
+| `max_size` | none | Bytes at which a new file starts. An entry of that size or more gets a file of its own. |
 | `max_files` | none | Files to keep, counting the current one. Empty files are not counted, and are deleted once their date has passed. |
 | `zipped_archive` | `false` | Compress a file with gzip once it is rotated. |
 | `utc` | `false` | Take dates in UTC in place of local time. |

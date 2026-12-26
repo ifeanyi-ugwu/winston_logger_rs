@@ -25,7 +25,8 @@ pub struct DailyRotateFileOptions {
     /// Files to keep, counting the current one. Empty files are not counted, and
     /// are deleted once their date has passed.
     pub max_files: Option<u32>,
-    /// Bytes at which a new file starts. A larger entry gets a file of its own.
+    /// Bytes at which a new file starts. An entry of that size or more gets a
+    /// file of its own.
     pub max_size: Option<u64>,
     /// Directory `filename` is resolved in, the working directory if `None`. An
     /// absolute `filename` ignores it.
@@ -46,9 +47,9 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 /// and `close` also wait for the disk.
 ///
 /// If a write fails part way, as on a full disk, `log` still returns `Ok`. The
-/// rest is held in memory and goes out ahead of the next write, and a crash
-/// before then loses it. An ingest handle instead returns an error and keeps
-/// none of the batch, part of which may be in the files.
+/// rest is held in memory and goes out with the next write or `flush` that
+/// succeeds. A crash before then loses it. An ingest handle instead returns an
+/// error and keeps none of the batch, part of which may be in the files.
 ///
 /// A new file is started when the rendered date changes, when the entry would
 /// take a file that is not empty to `max_size`, or when the file was deleted or
