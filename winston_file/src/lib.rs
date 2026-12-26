@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -87,11 +87,18 @@ impl FileTransport {
     /// Open `options.filename` for appending, creating it if needed. A relative
     /// path is resolved once, here, so a later change of working directory does
     /// not affect queries or rotation.
+    ///
+    /// If the file ends in the middle of a line, which a crash or a full disk
+    /// can cause, that line is terminated so the next entry gets its own.
     pub fn new(options: FileTransportOptions) -> std::io::Result<Self> {
         let path = std::path::absolute(&options.filename)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut writer = LineWriter::new(file);
+        if ends_mid_line(writer.get_ref(), &path)? {
+            writer.append(b"\n")?;
+        }
         Ok(Self {
-            writer: Arc::new(Mutex::new(LineWriter::new(file))),
+            writer: Arc::new(Mutex::new(writer)),
             path,
         })
     }
@@ -112,6 +119,23 @@ impl FileTransport {
             path: self.path.clone(),
         }
     }
+}
+
+fn ends_mid_line(file: &File, path: &Path) -> io::Result<bool> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(false);
+    }
+    let mut reader = match File::open(path) {
+        Ok(reader) => reader,
+        // A log may be writable without being readable.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    reader.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    reader.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 impl Transport for FileTransport {
@@ -939,6 +963,30 @@ mod tests {
             let error = source.next_dyn().await.unwrap_err().to_string();
             assert!(error.contains("line 2"), "{error}");
         });
+    }
+
+    #[test]
+    fn an_entry_after_a_torn_line_gets_its_own_line() {
+        let path = unique_path("torn");
+        std::fs::write(
+            &path,
+            "{\"level\":\"info\",\"message\":\"whole\"}\n{\"level\":\"in",
+        )
+        .unwrap();
+
+        // Opened twice: a file that ends in a newline is left as it is.
+        for message in ["first", "second"] {
+            let mut transport = FileTransport::builder().filename(&path).build();
+            futures::executor::block_on(transport.log(json_log("info", message))).unwrap();
+        }
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            messages(&content, LogQuery::all()),
+            ["whole", "first", "second"]
+        );
+        assert_eq!(content.lines().count(), 4, "{content:?}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
