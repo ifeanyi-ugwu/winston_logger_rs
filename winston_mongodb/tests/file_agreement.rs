@@ -113,7 +113,9 @@ async fn a_query_reads_the_same_from_a_file_and_from_mongodb() {
         .drop()
         .await
         .unwrap();
-    let mongo = MongoDBTransport::builder(uri, database, "file_agreement").build();
+    let mongo = MongoDBTransport::builder(uri, database, "file_agreement")
+        .build()
+        .unwrap();
 
     file.ingest_handle().ingest(entries()).await.unwrap();
     mongo.ingest_handle().ingest(entries()).await.unwrap();

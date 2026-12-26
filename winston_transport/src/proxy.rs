@@ -31,7 +31,7 @@
 //! | source | destructive read | crash-recoverable? |
 //! |---|---|---|
 //! | `DailyRotateFile` | rotated files via `rotation_handle().list_rotated_files()` | ✅ rotated files have predictable names; re-discovered every pass |
-//! | `MongoDBTransport` | `query_handle().query_consuming(opts)` → `(source, token)` | ✅ docs stay in the collection until `token.delete_consumed(receipt)` |
+//! | `MongoDBTransport` | `consume_handle().query_consuming(opts)` → `(source, token)` | ✅ docs stay in the collection until `token.delete_consumed(receipt)` |
 //! | `FileTransport` | `rotate_handle().rotate_and_drain()` → `FileDrain` | ⚠️ a crash after the rename orphans the `*.drain-*` file — recover with `rotate_handle().list_pending_drains()` at startup |
 //! | `HttpTransport`, stdout/stderr | — | n/a (no local store to read from) |
 //!

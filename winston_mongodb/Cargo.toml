@@ -2,6 +2,7 @@
 name = "winston_mongodb"
 version = "0.6.0-dev"
 edition = "2021"
+rust-version = "1.88"
 description = "winston-mongodb for rust"
 license = "MIT"
 authors = ["ifeanyi ugwu"]
@@ -15,9 +16,8 @@ logform.workspace = true
 mongodb = "3.2.0"
 record_filter.workspace = true
 regex = "1.11.1"
-serde = "1.0.217"
 serde_json = "1.0.138"
-tokio = { version = "1.43.0", features = ["rt"] }
+tokio = { version = "1.43.0", features = ["rt", "sync", "time"] }
 winston_transport.workspace = true
 bson = { version = "2.0", features = ["chrono-0_4"] }
 # Test-only, but dev-dependencies can't be optional — gated by the
