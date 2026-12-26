@@ -3,18 +3,18 @@ mod common;
 use common::MockTransport;
 use logform::LogInfo;
 use std::sync::{Arc, Barrier};
-use winston::{Logger, LoggerOptions};
+use winston::{Logger, LoggerOptions, LoggerTransport};
 
 fn entry(message: &str) -> LogInfo {
     LogInfo::new("info", message)
 }
 
 #[test]
-fn configure_none_keeps_entries_held_for_the_first_transport() {
+fn clearing_the_transports_keeps_held_entries() {
     let logger = Logger::new(None);
     logger.log(entry("held"));
 
-    logger.configure(None);
+    logger.clear_transports();
 
     let transport = MockTransport::new();
     logger.add_transport(transport.clone());
@@ -25,13 +25,13 @@ fn configure_none_keeps_entries_held_for_the_first_transport() {
 
 #[test]
 fn a_transport_that_cannot_be_attached_keeps_held_entries() {
-    let used = MockTransport::new();
-    let options = LoggerOptions::new().transport(used);
-    Logger::new(Some(options.clone())).close();
+    // A `LoggerTransport` can be attached once; its clones share it.
+    let used = LoggerTransport::new(MockTransport::new());
+    Logger::builder().transport(used.clone()).build().close();
 
     let logger = Logger::new(None);
     logger.log(entry("held"));
-    logger.configure(Some(options));
+    logger.configure(LoggerOptions::new().transport(used));
 
     let transport = MockTransport::new();
     logger.add_transport(transport.clone());
@@ -66,7 +66,7 @@ fn a_closed_logger_delivers_nothing_to_a_later_transport() {
     let added = MockTransport::new();
     logger.add_transport(added.clone());
     let configured = MockTransport::new();
-    logger.configure(Some(LoggerOptions::new().transport(configured.clone())));
+    logger.configure(LoggerOptions::new().transport(configured.clone()));
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     assert_eq!(added.log_count(), 0);

@@ -140,7 +140,7 @@ fn remove_transports(logger: Logger, handles: Vec<TransportHandle>) {
 }
 
 fn configure(logger: Logger, _: Vec<TransportHandle>) {
-    logger.configure(None);
+    logger.clear_transports();
     std::mem::forget(logger);
 }
 

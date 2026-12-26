@@ -3,19 +3,25 @@ use crate::{
     logger_levels::LoggerLevels,
     logger_transport::{IntoLoggerTransport, LoggerTransport},
 };
-use logform::{json, FormatPipeline, IntoFormatPipeline};
+use logform::{FormatPipeline, IntoFormatPipeline};
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Clone)]
+/// Settings for a new logger, or changes to a running one.
+///
+/// Every setting starts unset. A new logger gives an unset level `info`, an
+/// unset format JSON, unset levels the standard table, and no transports.
+/// [`Logger::configure`](crate::Logger::configure) leaves whatever is unset as it
+/// is.
+#[derive(Default)]
 pub struct LoggerOptions {
-    pub levels: Option<LoggerLevels>,
-    pub format: Option<Arc<FormatPipeline>>,
-    pub level: Option<String>,
-    pub transports: Option<Vec<(TransportHandle, LoggerTransport)>>,
+    pub(crate) levels: Option<LoggerLevels>,
+    pub(crate) format: Option<Arc<FormatPipeline>>,
+    pub(crate) level: Option<String>,
+    pub(crate) transports: Option<Vec<(TransportHandle, LoggerTransport)>>,
 }
 
 impl LoggerOptions {
-    /// Creates a new `LoggerOptions` instance with default settings.
+    /// Options with every setting unset.
     pub fn new() -> Self {
         Self::default()
     }
@@ -131,22 +137,6 @@ impl LoggerOptions {
     pub fn levels(mut self, levels: HashMap<String, u8>) -> Self {
         self.levels = Some(LoggerLevels::new(levels));
         self
-    }
-}
-
-impl Default for LoggerOptions {
-    /// Default: info-level filter, empty transport list, JSON format,
-    /// standard level table. There is no caller-side backpressure knob:
-    /// pressure is configured per transport via [`OverflowPolicy`] and
-    /// [`LoggerTransport::with_queue_capacity`]
-    /// (see `docs/adr/0002-direct-dispatch-backpressure.md`).
-    fn default() -> Self {
-        LoggerOptions {
-            levels: Some(LoggerLevels::default()),
-            level: Some("info".to_string()),
-            transports: Some(Vec::new()),
-            format: Some(Arc::new(json().into_format_pipeline())),
-        }
     }
 }
 

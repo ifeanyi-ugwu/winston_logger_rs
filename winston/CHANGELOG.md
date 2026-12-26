@@ -11,6 +11,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Added
 
+- `Logger::clear_transports` and `winston::clear_transports`, which remove every transport.
 - Per-transport `with_overflow_policy`, `with_queue_capacity` and `on_error`, and `LoggerTransport::structured` for transports that take the entry unrendered.
 - `Logger::transport_stats` and `Logger::subscribe_backpressure`.
 - `Logger::child`, which adds fixed metadata to every entry logged through it.
@@ -22,6 +23,9 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- **Breaking:** `configure` takes `LoggerOptions` instead of `Option<LoggerOptions>`. Replace `configure(Some(options))` with `configure(options)` and `configure(None)` with `clear_transports()`.
+- **Breaking:** `configure` changes only what the options set. A change of level, format or level table keeps the transports. To remove them, call `clear_transports`.
+- **Breaking:** The fields of `LoggerOptions` are private and it is no longer `Clone`. Set them with its methods, and build a new value for each call.
 - **Breaking:** Transports implement the new `Transport` trait; see the `winston_transport` changelog. Use it with the matching releases of the transport crates.
 - **Breaking:** Only transports registered as queryable are queried. Wrap a file transport in `LoggerTransport::queryable`, or use `queryable_transport` on the builder; `.transport(..)` alone returns no query results.
 - **Breaking:** `query` is async and returns one result per queryable transport instead of one combined `Result`. Use `query_blocking` from synchronous code.

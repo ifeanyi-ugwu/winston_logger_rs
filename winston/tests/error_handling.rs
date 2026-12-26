@@ -119,7 +119,7 @@ fn test_rapid_configure_calls() {
     // Rapidly reconfigure multiple times
     for i in 0..10 {
         let level = if i % 2 == 0 { "info" } else { "debug" };
-        logger.configure(Some(winston::LoggerOptions::new().level(level)));
+        logger.configure(winston::LoggerOptions::new().level(level));
     }
 
     // Logger should still be functional

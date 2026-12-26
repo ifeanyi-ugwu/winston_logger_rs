@@ -11,7 +11,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use futures::channel::mpsc as fmpsc;
 use futures::future::join_all;
-use logform::{LogInfo, Meta};
+use logform::{json, IntoFormatPipeline, LogInfo, Meta};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -157,9 +157,13 @@ impl Core {
         }
         let routing = ArcSwap::from_pointee(Routing::new(
             routes,
-            options.format,
-            options.level,
-            options.levels,
+            Some(
+                options
+                    .format
+                    .unwrap_or_else(|| Arc::new(json().into_format_pipeline())),
+            ),
+            Some(options.level.unwrap_or_else(|| "info".to_string())),
+            Some(options.levels.unwrap_or_default()),
             Arc::clone(&hold),
             Arc::clone(&event_senders),
         ));
@@ -486,9 +490,7 @@ impl Core {
         }
     }
 
-    fn configure(&self, new_options: Option<LoggerOptions>) {
-        let default_options = LoggerOptions::default();
-
+    fn configure(&self, options: LoggerOptions) {
         // Merge, build and publish under one admin lock hold, so a concurrent
         // add/remove can't land between reading the current routing and
         // storing the new one.
@@ -499,42 +501,14 @@ impl Core {
             }
             let cur = self.routing.load_full();
 
-            // `None` replaces nothing; `Some` (including empty) replaces the routes.
-            let (format, level, levels, replace_transports) = match new_options {
-                Some(options) => (
-                    options
-                        .format
-                        .or_else(|| cur.global_format.clone())
-                        .or(default_options.format),
-                    options
-                        .level
-                        .or_else(|| cur.global_level.clone())
-                        .or(default_options.level),
-                    options
-                        .levels
-                        .or_else(|| cur.levels.clone())
-                        .or(default_options.levels),
-                    options.transports,
-                ),
-                // configure(None) = clear transports, preserve everything else.
-                None => (
-                    cur.global_format.clone(),
-                    cur.global_level.clone(),
-                    cur.levels.clone(),
-                    Some(Vec::new()),
-                ),
-            };
-
-            let (routes, old_routes) = match replace_transports {
+            let (routes, old_routes) = match options.transports {
                 Some(new_transports) => {
-                    let mut routes = Vec::new();
-                    for (h, t) in new_transports {
-                        if let Some(route) =
+                    let routes = new_transports
+                        .into_iter()
+                        .filter_map(|(h, t)| {
                             build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
-                        {
-                            routes.push(route);
-                        }
-                    }
+                        })
+                        .collect();
                     (routes, cur.routes.clone())
                 }
                 None => (cur.routes.clone(), Vec::new()),
@@ -543,9 +517,9 @@ impl Core {
             let retired = self.retire(old_routes);
             let (routing, held) = self.publish(Routing::new(
                 routes,
-                format,
-                level,
-                levels,
+                options.format.or_else(|| cur.global_format.clone()),
+                options.level.or_else(|| cur.global_level.clone()),
+                options.levels.or_else(|| cur.levels.clone()),
                 Arc::clone(&self.hold),
                 Arc::clone(&self.event_senders),
             ));
@@ -898,18 +872,40 @@ impl Logger {
         self.core.remove_transport(handle)
     }
 
-    /// Replace the options that `new_options` sets and keep the rest. `None`
-    /// removes every transport and keeps the format and levels. Closing the
-    /// replaced transports blocks like [`remove_transport`](Logger::remove_transport),
-    /// and an entry logged on another thread at the same moment can miss both the
-    /// old transports and the new ones.
+    /// Change the settings that `options` sets and keep the rest.
     ///
-    /// Entries logged while there was no transport go to the new ones. Called
+    /// A level, format or level table replaces the current one and leaves the
+    /// transports running. A transport list replaces the transports: the ones
+    /// given to [`transport`](LoggerOptions::transport) and its relatives
+    /// become the whole set, and the previous ones close. Closing them blocks
+    /// like [`remove_transport`](Logger::remove_transport), and an entry logged
+    /// on another thread at the same moment can miss both the old transports and
+    /// the new ones.
+    ///
+    /// The change applies to every handle on this logger, children included,
+    /// and does nothing once the logger is closed.
+    ///
+    /// Entries held while there was no transport go to the new ones. Called
     /// from a transport, that does not wait for room either: what a full queue
     /// has no room for is dropped and counted in
     /// [`dropped_total`](crate::TransportStats::dropped_total).
-    pub fn configure(&self, new_options: Option<LoggerOptions>) {
-        self.core.configure(new_options);
+    ///
+    /// ```
+    /// use winston::{Logger, LoggerOptions};
+    ///
+    /// let logger = Logger::new(None);
+    /// logger.configure(LoggerOptions::new().level("debug"));
+    /// assert!(logger.is_level_enabled("debug"));
+    /// ```
+    pub fn configure(&self, options: LoggerOptions) {
+        self.core.configure(options);
+    }
+
+    /// Remove and close every transport, keeping the level, format and level
+    /// table. Entries logged afterwards are held for the next transport.
+    pub fn clear_transports(&self) {
+        let none = Vec::<LoggerTransport>::new();
+        self.configure(LoggerOptions::new().transports(none));
     }
 }
 
@@ -1471,15 +1467,9 @@ mod tests {
     #[test]
     fn test_prefilter_admits_level_for_transport_without_level() {
         finishes(|| {
-            // No global level: a transport without its own level takes every entry,
-            // even when a sibling transport is restricted to `error`.
-            let options = LoggerOptions {
-                levels: Some(crate::logger_levels::LoggerLevels::default()),
-                level: None,
-                format: None,
-                transports: Some(Vec::new()),
-            };
-            let logger = Logger::new(Some(options));
+            // A transport without its own level follows the logger's, even when a
+            // sibling transport is restricted to `error`.
+            let logger = Logger::new(None);
             let restricted = TestTransport::new();
             let open = TestTransport::new();
             logger
@@ -1526,8 +1516,7 @@ mod tests {
             logger.flush().unwrap();
             assert_eq!(transport.get_logs().len(), 0);
 
-            logger.configure(Some(LoggerOptions::new().level("debug")));
-            logger.add_transport(transport.clone());
+            logger.configure(LoggerOptions::new().level("debug"));
 
             logger.log(LogInfo::new("warn", "Should pass now"));
             logger.flush().unwrap();
@@ -1545,15 +1534,16 @@ mod tests {
             assert_eq!(state.routes.len(), 1);
             drop(state);
 
-            logger.configure(Some(LoggerOptions::new()));
+            logger.configure(LoggerOptions::new());
+            assert_eq!(logger.core.routing().routes.len(), 1);
 
-            let state = logger.core.routing();
-            assert!(state.routes.is_empty());
+            logger.clear_transports();
+            assert!(logger.core.routing().routes.is_empty());
         });
     }
 
     #[test]
-    fn test_configure_transports_none_preserves_live_slots() {
+    fn test_configure_without_transports_keeps_them() {
         finishes(|| {
             let logger = Logger::new(Some(LoggerOptions::new().level("info")));
             let transport = TestTransport::new();
@@ -1563,13 +1553,8 @@ mod tests {
             logger.flush().unwrap();
             assert_eq!(transport.get_logs().len(), 1);
 
-            // transports: None → preserve existing transport, only change the level.
-            logger.configure(Some(LoggerOptions {
-                level: Some("warn".to_string()),
-                transports: None,
-                format: None,
-                levels: None,
-            }));
+            // No transports set: the live one stays and only the level changes.
+            logger.configure(LoggerOptions::new().level("warn"));
 
             // "info" should now be filtered by the new level.
             logger.log(LogInfo::new("info", "filtered after configure"));

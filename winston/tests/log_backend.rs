@@ -20,11 +20,11 @@ fn test_log_backend_basic_integration() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register with log crate");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -54,11 +54,11 @@ fn test_log_backend_level_filtering() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("warn")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -89,11 +89,11 @@ fn test_log_backend_metadata_capture() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
-                .format(logform::passthrough().into_pipeline()), // Use passthrough to preserve metadata
-        ));
+                .format(logform::passthrough().into_pipeline()),
+        ); // Use passthrough to preserve metadata
         winston::add_transport(transport.clone());
     }
 
@@ -122,11 +122,11 @@ fn test_log_backend_with_format() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
                 .format(winston::format::json()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -151,11 +151,11 @@ fn test_log_backend_enabled_check() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("error")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -187,11 +187,11 @@ fn test_log_backend_concurrent_logging() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -227,11 +227,11 @@ fn test_log_backend_mixed_with_winston() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 
@@ -258,11 +258,11 @@ fn test_log_backend_with_key_values() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
-                .format(logform::passthrough().into_pipeline()), // Use passthrough to preserve metadata
-        ));
+                .format(logform::passthrough().into_pipeline()),
+        ); // Use passthrough to preserve metadata
         winston::add_transport(transport.clone());
     }
 
@@ -290,11 +290,11 @@ fn test_log_backend_flush() {
         winston::init(logger);
         winston::register_with_log().expect("Failed to register");
     } else {
-        winston::configure(Some(
+        winston::configure(
             winston::LoggerOptions::new()
                 .level("info")
                 .format(logform::passthrough().into_pipeline()),
-        ));
+        );
         winston::add_transport(transport.clone());
     }
 

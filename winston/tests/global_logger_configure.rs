@@ -12,11 +12,11 @@ fn test_global_configure() {
 
     let transport = MockTransport::new();
 
-    winston::configure(Some(
+    winston::configure(
         winston::LoggerOptions::new()
             .level("error")
             .transport(transport.clone()),
-    ));
+    );
 
     winston::log(LogInfo::new("info", "Filtered"));
     winston::log(LogInfo::new("error", "Passes"));

@@ -111,7 +111,10 @@ fn flush_waits_for_a_transport_a_worker_removed() {
 
 #[test]
 fn close_waits_for_transports_a_worker_replaced() {
-    waits(|logger, _| logger.configure(None), |logger| logger.close());
+    waits(
+        |logger, _| logger.clear_transports(),
+        |logger| logger.close(),
+    );
 }
 
 /// A caller that gave up on a hung transport must still be able to drop the

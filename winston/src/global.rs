@@ -129,8 +129,14 @@ pub fn try_log(entry: logform::LogInfo) -> bool {
     }
 }
 
-pub fn configure(new_options: Option<crate::LoggerOptions>) {
-    global_logger().configure(new_options);
+/// See [`Logger::configure`](crate::Logger::configure).
+pub fn configure(options: crate::LoggerOptions) {
+    global_logger().configure(options);
+}
+
+/// See [`Logger::clear_transports`](crate::Logger::clear_transports).
+pub fn clear_transports() {
+    global_logger().clear_transports();
 }
 
 /// See [`Logger::flush`](crate::Logger::flush).
