@@ -136,7 +136,9 @@ the millisecond, and reads back in UTC. Any other `timestamp` is kept as
 the new name, the prefix is repeated, as in `meta_meta_level` or
 `original_original_timestamp`. An integer beyond `i64` of up to 34 digits is stored as
 a `Decimal128` and read back as an integer. A longer one, possible only with
-serde_json's `arbitrary_precision`, is stored as the nearest double.
+serde_json's `arbitrary_precision`, is stored as the nearest double. A program built
+without that feature reads a stored integer that fits neither `i64` nor `u64` as
+`{"$numberDecimal": "18446744073709551616"}`.
 
 **Metadata keys are sent unchanged.** Servers before 5.0 reject an entry with a
 top-level key that starts with `$`, and it is reported as above. The names `$ref` and
