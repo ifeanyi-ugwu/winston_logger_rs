@@ -27,28 +27,66 @@ pub enum Medium {
 /// Wraps any `std::error::Error`. An `Err` from `log` is reported and counted by
 /// the Logger and the transport keeps receiving entries; it does not end the
 /// transport.
+///
+/// An error is transient unless it is built with
+/// [`permanent`](TransportError::permanent). An error hook can reach the wrapped
+/// error with [`downcast_ref`](TransportError::downcast_ref).
 #[derive(Debug, Clone)]
-pub struct TransportError(Arc<dyn Error + Send + Sync + 'static>);
+pub struct TransportError {
+    source: Arc<dyn Error + Send + Sync + 'static>,
+    permanent: bool,
+}
 
 impl TransportError {
-    /// Wrap any error type.
+    /// Wrap any error type as a transient failure, one that repeating the call
+    /// may clear.
     pub fn other<E>(e: E) -> Self
     where
         E: Error + Send + Sync + 'static,
     {
-        TransportError(Arc::new(e))
+        TransportError {
+            source: Arc::new(e),
+            permanent: false,
+        }
+    }
+
+    /// Wrap a failure that repeating the same call cannot clear, such as a
+    /// rejected payload or bad credentials. [`Retry`](crate::Retry) returns it
+    /// without another attempt.
+    pub fn permanent<E>(e: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        TransportError {
+            source: Arc::new(e),
+            permanent: true,
+        }
+    }
+
+    pub fn is_permanent(&self) -> bool {
+        self.permanent
+    }
+
+    /// The wrapped error, if it is an `E`.
+    pub fn downcast_ref<E>(&self) -> Option<&E>
+    where
+        E: Error + 'static,
+    {
+        self.source.downcast_ref()
     }
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, f)
+        fmt::Display::fmt(&*self.source, f)
     }
 }
 
 impl Error for TransportError {
+    /// The wrapped error itself. `Display` prints the same error, so a printer
+    /// that walks the chain shows its message twice.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.source()
+        Some(&*self.source)
     }
 }
 
@@ -276,5 +314,33 @@ where
         &mut self,
     ) -> Pin<Box<dyn Future<Output = TransportResult<Option<LogInfo>>> + Send + '_>> {
         Box::pin(<Q as QuerySource>::next(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn an_error_exposes_the_error_it_wraps() {
+        let err = TransportError::from(io::Error::from(io::ErrorKind::TimedOut));
+
+        let direct = err.downcast_ref::<io::Error>().map(io::Error::kind);
+        let through_source = err
+            .source()
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
+
+        assert_eq!(direct, Some(io::ErrorKind::TimedOut));
+        assert_eq!(through_source, Some(io::ErrorKind::TimedOut));
+        assert!(err.downcast_ref::<fmt::Error>().is_none());
+    }
+
+    #[test]
+    fn only_an_error_built_as_permanent_is_permanent() {
+        assert!(TransportError::permanent(fmt::Error).clone().is_permanent());
+        assert!(!TransportError::other(fmt::Error).is_permanent());
+        assert!(!TransportError::from("down").is_permanent());
     }
 }
