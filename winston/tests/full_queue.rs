@@ -162,8 +162,11 @@ fn abandoned_flushes_do_not_pile_up() {
             assert!(stalled.queue.flush().now_or_never().is_none());
         }
 
+        // Queued before the release, or the worker could take an abandoned one.
+        let mut last = stalled.queue.flush();
+        assert!((&mut last).now_or_never().is_none());
         drop(stalled.release);
-        futures::executor::block_on(stalled.queue.flush());
+        futures::executor::block_on(last);
         assert_eq!(*stalled.flushes.lock().unwrap(), 1);
     });
 }
