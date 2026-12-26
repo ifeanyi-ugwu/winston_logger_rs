@@ -242,6 +242,8 @@ pub fn pooled_spawner(n: usize) -> SpawnFn {
 /// queue that feeds it.
 pub(crate) struct Route {
     pub(crate) handle: TransportHandle,
+    /// What the route was built from, to recognise a clone of it.
+    source: LoggerTransport,
     pub(crate) level: Option<String>,
     pub(crate) format: Option<Arc<FormatPipeline>>,
     /// Read side of the transport, extracted before the worker took ownership.
@@ -256,8 +258,8 @@ pub(crate) struct Route {
 
 /// Build one route from a `LoggerTransport`: spawn its worker on `spawn_fn` and
 /// wire its mailbox at the transport's `queue_capacity`. Returns `None` if the
-/// transport's worker builder was already consumed (e.g. a duplicate add) —
-/// that route is silently skipped.
+/// transport's worker builder was already consumed (e.g. a duplicate add), which
+/// is reported.
 pub(crate) fn build_route(
     spawn_fn: &SpawnFn,
     stats_map: &TransportStatsMap,
@@ -265,6 +267,7 @@ pub(crate) fn build_route(
     handle: TransportHandle,
     transport: LoggerTransport,
 ) -> Option<Arc<Route>> {
+    let source = transport.clone();
     let level = transport.get_level().cloned();
     let format = transport.get_format();
     let query_handle = transport.query_handle().cloned();
@@ -307,6 +310,7 @@ pub(crate) fn build_route(
     };
     Some(Arc::new(Route {
         handle,
+        source,
         level,
         format,
         query_handle,
@@ -314,6 +318,35 @@ pub(crate) fn build_route(
         queue,
         renders,
     }))
+}
+
+impl Route {
+    pub(crate) fn runs(&self, transport: &LoggerTransport) -> bool {
+        self.source.is_clone_of(transport)
+    }
+
+    /// The same running transport under the level and format of `transport`. Its
+    /// queue was sized when it was attached, so other queue settings are
+    /// reported and not applied.
+    pub(crate) fn with_settings_of(&self, transport: &LoggerTransport) -> Arc<Route> {
+        if transport.queue_capacity() != self.source.queue_capacity()
+            || transport.overflow_policy() != self.source.overflow_policy()
+        {
+            report(format_args!(
+                "[winston] a transport already attached keeps its queue capacity and overflow policy"
+            ));
+        }
+        Arc::new(Route {
+            handle: self.handle,
+            source: self.source.clone(),
+            level: transport.get_level().cloned(),
+            format: transport.get_format(),
+            query_handle: self.query_handle.clone(),
+            sink: Arc::clone(&self.sink),
+            queue: self.queue.clone(),
+            renders: self.renders,
+        })
+    }
 }
 
 /// Feeds a direct sink's outcome into the route's stats, which a queued route

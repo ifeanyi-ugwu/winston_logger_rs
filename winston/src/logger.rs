@@ -499,6 +499,37 @@ impl Core {
         }
     }
 
+    /// The routes for `listed`, and those of `current` it leaves out. A transport
+    /// already running here goes on running.
+    fn replace_routes(
+        &self,
+        current: &[Arc<pipeline::Route>],
+        listed: Vec<(TransportHandle, LoggerTransport)>,
+    ) -> (Vec<Arc<pipeline::Route>>, Vec<Arc<pipeline::Route>>) {
+        let clearing = listed.is_empty();
+        let mut left = current.to_vec();
+        let mut routes = Vec::with_capacity(listed.len());
+        for (handle, transport) in listed {
+            if let Some(at) = left.iter().position(|route| route.runs(&transport)) {
+                routes.push(left.remove(at).with_settings_of(&transport));
+            } else {
+                routes.extend(build_route(
+                    &self.spawn_fn,
+                    &self.stats_map,
+                    &self.event_senders,
+                    handle,
+                    transport,
+                ));
+            }
+        }
+        // With none of them attached, closing the current ones would leave the
+        // logger silent.
+        if routes.is_empty() && !clearing {
+            return (current.to_vec(), Vec::new());
+        }
+        (routes, left)
+    }
+
     fn configure(&self, options: LoggerOptions) {
         let table_set = options.levels.is_some();
         let level_set = table_set || options.level.is_some();
@@ -514,20 +545,8 @@ impl Core {
             }
             let cur = self.routing.load_full();
 
-            let new_routes = options.transports.and_then(|new_transports| {
-                let asked = new_transports.len();
-                let routes: Vec<_> = new_transports
-                    .into_iter()
-                    .filter_map(|(h, t)| {
-                        build_route(&self.spawn_fn, &self.stats_map, &self.event_senders, h, t)
-                    })
-                    .collect();
-                // With none of them attached, closing the current ones would
-                // leave the logger silent.
-                (asked == 0 || !routes.is_empty()).then_some(routes)
-            });
-            let (routes, old_routes) = match new_routes {
-                Some(routes) => (routes, cur.routes.clone()),
+            let (routes, old_routes) = match options.transports {
+                Some(listed) => self.replace_routes(&cur.routes, listed),
                 None => (cur.routes.clone(), Vec::new()),
             };
 
@@ -913,12 +932,16 @@ impl Logger {
     /// on another thread at the same moment can miss both the old transports and
     /// the new ones.
     ///
-    /// A [`LoggerTransport`] can be attached once, its clones included. One that
-    /// already was is skipped and reported on stderr, and if that leaves none of
-    /// a non-empty list, the current transports stay.
-    /// A clone of a transport this logger already uses counts as attached, so it
-    /// does not carry over into the new set. To add a transport and keep the
-    /// others, use [`add_transport`](Logger::add_transport).
+    /// A listed clone of a transport this logger is running keeps it running,
+    /// with the same worker, queue, handle and stats, so no entry misses it.
+    /// Its level and format are those of the listed clone. Its queue capacity,
+    /// overflow policy and `on_error` hook stay as they were when it was
+    /// attached; a different capacity or policy is reported on stderr.
+    ///
+    /// A [`LoggerTransport`] otherwise attaches once, its clones included. One
+    /// listed twice, attached to another logger or already removed is skipped
+    /// and reported, and if that leaves none of a non-empty list, the current
+    /// transports stay.
     ///
     /// The change applies to every handle on this logger, children included,
     /// and does nothing once the logger is closed.
