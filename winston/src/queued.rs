@@ -7,6 +7,7 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use logform::FormattedEntry;
+use parking_lot::Mutex;
 use winston_transport::{Transport, TransportEntry};
 
 use crate::{
@@ -197,10 +198,11 @@ struct QueuedInner {
     /// Done when the worker has closed the transport or died.
     worker_done: Completion,
     stats: Arc<TransportStatsInner>,
-    /// Edge-trigger state for `BackpressureEvent`. Not synchronised across
-    /// concurrent producers: the swap on every push gives at least one
-    /// `Saturated` per transition, with duplicates bounded by producer count.
+    /// Edge-trigger state for `BackpressureEvent`. Changed only under `edge`.
     was_saturated: AtomicBool,
+    /// Held across a change of `was_saturated` and the send of its event, so
+    /// that events arrive in the order of the changes.
+    edge: Mutex<()>,
     event_senders: Option<EventSenders>,
 }
 
@@ -261,6 +263,7 @@ impl Queued {
                 worker_done,
                 stats,
                 was_saturated: AtomicBool::new(false),
+                edge: Mutex::new(()),
                 event_senders,
             }),
         }
@@ -279,6 +282,22 @@ impl Queued {
         self.inner.stats.snapshot()
     }
 
+    /// Record whether an offer found the mailbox full, and announce a change.
+    fn mark_saturated(&self, saturated: bool) {
+        let inner = &self.inner;
+        // Keeps the lock off the path where nothing changes.
+        if inner.was_saturated.load(Ordering::Relaxed) == saturated {
+            return;
+        }
+        let _edge = inner.edge.lock();
+        if inner.was_saturated.swap(saturated, Ordering::Relaxed) != saturated {
+            self.emit(|handle| match saturated {
+                true => BackpressureEvent::Saturated { handle },
+                false => BackpressureEvent::Recovered { handle },
+            });
+        }
+    }
+
     fn emit(&self, event: impl FnOnce(TransportHandle) -> BackpressureEvent) {
         if let (Some(handle), Some(senders)) = (self.inner.handle, &self.inner.event_senders) {
             emit_event(senders, event(handle));
@@ -292,15 +311,11 @@ impl Sink<FormattedEntry> for Queued {
         match inner.mailbox_tx.try_push(SlotMessage::Entry(entry)) {
             Ok(()) => {
                 inner.stats.dispatched_total.fetch_add(1, Ordering::Relaxed);
-                if inner.was_saturated.swap(false, Ordering::Relaxed) {
-                    self.emit(|handle| BackpressureEvent::Recovered { handle });
-                }
+                self.mark_saturated(false);
                 Offer::Accepted
             }
             Err(TryPushError::Full(msg)) => {
-                if !inner.was_saturated.swap(true, Ordering::Relaxed) {
-                    self.emit(|handle| BackpressureEvent::Saturated { handle });
-                }
+                self.mark_saturated(true);
                 match inner.overflow {
                     OverflowPolicy::Block => Offer::Pending(Box::new(PendingPush {
                         queued: Arc::clone(inner),
