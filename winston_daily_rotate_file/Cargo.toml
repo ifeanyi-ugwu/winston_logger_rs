@@ -2,12 +2,12 @@
 name = "winston_daily_rotate_file"
 version = "0.5.0-dev"
 edition = "2021"
-rust-version = "1.88"
+rust-version.workspace = true
 description = "winston-daily-rotate-file for rust"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 documentation = "https://docs.rs/winston_daily_rotate_file"
-repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
-authors = ["ifeanyi ugwu"]
+repository.workspace = true
+authors.workspace = true
 
 [dependencies]
 chrono = "0.4.39"

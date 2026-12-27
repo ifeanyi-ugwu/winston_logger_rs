@@ -14,6 +14,12 @@ members = [
     "winston_transport",
 ]
 
+[workspace.package]
+authors = ["ifeanyi ugwu"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
+rust-version = "1.88"
+
 [workspace.dependencies]
 logform = { path = "logform", version = "0.8.0-dev" }
 record_filter = { path = "record_filter", version = "0.1.0-dev" }
@@ -25,3 +31,6 @@ winston_transport = { path = "winston_transport", version = "0.8.0-dev" }
 whatwg_streams = { version = "=0.1.0-alpha.12", features = ["send"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 futures = "0.3"
+
+[profile.bench]
+debug = true
