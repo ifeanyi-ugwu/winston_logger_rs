@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 
 - `Finalizer` trait, `FormattedEntry`, `FormatPipeline`, `IntoFormatPipeline` and `FinalizeExt`, for running transforms once and rendering separately.
@@ -61,4 +63,5 @@ Releases before this file are recorded in the git tags and history.
 
 - `pretty_print` escapes control characters, terminal escape sequences, bidirectional controls and invisible characters in keys and values, so a logged value cannot forge lines or hide text. The colours written by `colorize` still pass through in the level and message.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/logform-v0.7.0...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/logform-v0.8.0...HEAD
+[0.8.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/logform-v0.7.0...logform-v0.8.0

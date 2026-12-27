@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "logform"
-version = "0.8.0-dev"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "colored",

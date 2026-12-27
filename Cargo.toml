@@ -21,7 +21,7 @@ repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
 rust-version = "1.88"
 
 [workspace.dependencies]
-logform = { path = "logform", version = "0.8.0-dev" }
+logform = { path = "logform", version = "0.8.0" }
 record_filter = { path = "record_filter", version = "0.1.0-dev" }
 winston = { path = "winston", version = "0.9.0-dev" }
 winston_file = { path = "winston_file", version = "0.4.0-dev" }
