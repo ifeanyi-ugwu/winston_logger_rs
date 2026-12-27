@@ -141,8 +141,9 @@ impl and a line in `registry!`.
 
 The terminal report prints the machine, rustc, git SHA, seed and a line saying
 winston's author wrote the harness. Each row shows tier, delivered records/s,
-range, caller ns/record, writes/record, bytes/record and encoder. A winston
-summary always prints, losses first.
+range, caller ns/record, writes/record, bytes/record and encoder. With at least
+6 rounds, a summary prints for `winston` and for `winston-direct`, whichever ran,
+losses first.
 
 - A run saves `results/<time>.json`, ignored by git. It holds every round, under
   a `schema` version and an environment block (CPU, core layout, OS, power source,
