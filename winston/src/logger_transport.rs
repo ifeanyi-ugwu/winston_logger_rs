@@ -97,6 +97,9 @@ impl LoggerTransport {
     /// called: a failed write is counted in `failed_total`. A panic in `flush`
     /// or `close` is caught when a [`Logger`](crate::Logger) flushes or closes
     /// the sink.
+    ///
+    /// Closing the transport closes `sink`, also for any other logger that
+    /// shares it.
     pub fn from_sink(sink: impl Sink<FormattedEntry> + 'static) -> Self {
         let mut this = Self::new::<FormattedEntry, _>(NoTransport);
         this.backend = Arc::new(Mutex::new(Some(Backend::Direct(Arc::new(sink)))));

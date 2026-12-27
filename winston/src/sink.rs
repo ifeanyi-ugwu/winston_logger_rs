@@ -296,6 +296,11 @@ impl<S: Sink<FormattedEntry>> Sink<LogInfo> for Formatted<S> {
 /// `close` flushes and drops the writer. Called from inside a writer that holds
 /// or blocks this one, it refuses later entries but leaves the writer to be
 /// dropped with the sink.
+///
+/// Loggers that share one sink through an [`Arc`] share its `close`: closing,
+/// removing or dropping it in one of them closes the writer for all. Entries the
+/// others log afterwards are lost, and neither their stats nor `failed_total`
+/// count them.
 pub struct WriteSink<W> {
     /// `None` once `close` has released it.
     writer: Mutex<Option<W>>,

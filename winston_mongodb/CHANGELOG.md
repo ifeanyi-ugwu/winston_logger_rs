@@ -25,7 +25,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** Metadata named `level`, `message` or `_id` is stored with a `meta_` prefix, and a `timestamp` that is not RFC 3339 as `original_timestamp`. The prefix is repeated if the metadata already has that name.
 - **Breaking:** A query returns `_id` only when `fields` names it.
 - A document's `timestamp` is taken from the entry's RFC 3339 `timestamp`, if it has one, instead of the time of the write.
-- When the queue is full, the newest entry is dropped.
+- **Breaking:** When the queue is full, the newest entry is dropped. Set `LoggerTransport::with_overflow_policy` to block.
 - The minimum supported Rust version is 1.88.
 
 ### Removed

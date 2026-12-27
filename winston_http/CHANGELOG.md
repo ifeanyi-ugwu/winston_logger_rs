@@ -22,8 +22,8 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `build` and `new` return `Result<_, BuildError>` instead of panicking. A URL whose scheme is not `http` or `https` is refused.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** `HttpTransportOptions` has a public `configure_client` field, which a struct literal must set.
-- Each entry carries an `_id` derived from its content, so a receiver can drop repeats.
-- When the queue is full, the newest entry is dropped instead of stalling the caller.
+- **Breaking:** Each entry carries an `_id` derived from its content, so a receiver can drop repeats. A receiver that refuses unknown fields has to allow it.
+- **Breaking:** When the queue is full, the newest entry is dropped instead of stalling the caller. Set `LoggerTransport::with_overflow_policy` to block.
 - The minimum supported Rust version is 1.88.
 
 ### Removed
