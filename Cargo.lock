@@ -4161,7 +4161,9 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tokio",
+ "whatwg_streams",
  "winston_file",
+ "winston_streams",
  "winston_transport",
 ]
 
@@ -4244,7 +4246,6 @@ dependencies = [
  "futures",
  "logform",
  "whatwg_streams",
- "winston",
  "winston_transport",
 ]
 
