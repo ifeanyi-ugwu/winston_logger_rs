@@ -184,6 +184,7 @@ impl std::fmt::Debug for LoggerOptions {
 /// matters more than completeness *and* the most recent entries are the
 /// useful ones (metrics, dashboards, last-known-state telemetry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum OverflowPolicy {
     /// The caller waits until the queue has room. This is the `Default` value of the
     /// enum; a transport's default follows its

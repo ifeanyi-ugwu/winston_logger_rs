@@ -36,6 +36,7 @@ use crate::queued::CancelGuard;
 /// All fields are monotonically non-decreasing. Queue depth is not exposed;
 /// derive throughput / drop rate by sampling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TransportStats {
     /// Entries successfully handed to the transport's mailbox, or accepted by a
     /// direct sink. Under [`DropOldest`](crate::OverflowPolicy::DropOldest) this
@@ -64,6 +65,7 @@ pub struct TransportStats {
 
 /// The transport call that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportOp {
     /// A `log` or `log_batch` call. The entries in it are not retried.
     Log,

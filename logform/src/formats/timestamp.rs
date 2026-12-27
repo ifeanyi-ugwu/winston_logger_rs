@@ -7,6 +7,7 @@ use std::fmt;
 
 /// The clock a [`Timestamp`] formats in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TimeZone {
     /// UTC, for the default RFC 3339 form and for custom formats alike.
     #[default]

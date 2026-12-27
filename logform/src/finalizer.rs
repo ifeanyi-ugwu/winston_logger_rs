@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// which yields `rendered` when present and otherwise the structured rendering
 /// of `info`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FormattedEntry {
     /// The entry after the transforms ran. A [`Finalizer`] only borrows it, so
     /// rendering leaves it unchanged. Structured transports read this.

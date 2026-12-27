@@ -98,6 +98,7 @@ fn flat_with_id(entry: &LogInfo) -> Value {
 
 /// The endpoint answered with a status other than 2xx.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HttpError {
     /// The HTTP status code.
     pub status: u16,

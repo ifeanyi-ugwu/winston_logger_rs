@@ -39,6 +39,7 @@ impl TransportHandle {
 
 /// One transport's answer to [`Logger::query`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct TransportQueryResult {
     /// The transport that was asked.
     pub handle: TransportHandle,
