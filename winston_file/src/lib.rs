@@ -70,9 +70,9 @@ mod side_file;
 pub mod shared;
 
 pub use line_reader::MAX_LINE;
-use line_reader::{Line, LineReader, Span};
+use line_reader::{Line, LineReader};
 use line_writer::LineWriter;
-use shared::{is_deleted, is_in_place};
+use shared::{is_deleted, is_in_place, non_entry_lines};
 use side_file::set_aside;
 
 /// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
@@ -525,23 +525,6 @@ impl FileDrain {
         drop(self.source);
         std::fs::remove_file(&self.path)
     }
-}
-
-/// The parts of a log that hold neither entries nor blank lines.
-pub fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
-    let mut reader = LineReader::new(log);
-    let mut found: Vec<Span> = Vec::new();
-    while let Some(line) = reader.next_line()? {
-        if line.is_blank() || line.is_entry() {
-            continue;
-        }
-        match found.last_mut() {
-            // A log in another format is one part, not one per line.
-            Some(last) if last.start + last.len == line.span.start => last.len += line.span.len,
-            _ => found.push(line.span),
-        }
-    }
-    Ok(found)
 }
 
 impl Line<'_> {

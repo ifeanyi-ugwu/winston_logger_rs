@@ -2,7 +2,7 @@
 //! published versions of `winston_daily_rotate_file` would not survive.
 
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use winston_file::shared::{
@@ -35,4 +35,16 @@ fn shared_signatures_are_unchanged() {
 
     // `new` also takes writers other than a file.
     let _: fn(Box<dyn Write>) -> LineWriter<Box<dyn Write>> = LineWriter::new;
+}
+
+/// Compiles only while the generic functions accept what daily rotate passes
+/// them: a reader that is not `Sync`, and a closure that borrows.
+#[allow(dead_code)]
+fn daily_rotate_calls(path: &Path) -> io::Result<()> {
+    let open = || -> io::Result<Box<dyn BufRead + Send>> {
+        Ok(Box::new(BufReader::new(File::open(path)?)))
+    };
+    let lines = non_entry_lines(open()?)?;
+    set_aside(path, open, &lines)?;
+    Ok(())
 }

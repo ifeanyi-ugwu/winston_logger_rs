@@ -4,15 +4,32 @@
 //! changing a signature or a behaviour here needs a breaking release.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead};
 use std::path::Path;
 
+use crate::line_reader::LineReader;
 pub use crate::line_reader::Span;
 pub use crate::line_writer::LineWriter;
 #[cfg(any(test, feature = "_test-sync-count"))]
 pub use crate::line_writer::syncs_on_this_thread;
-pub use crate::non_entry_lines;
 pub use crate::side_file::{create_beside, set_aside};
+
+/// The parts of a log that hold neither entries nor blank lines.
+pub fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
+    let mut reader = LineReader::new(log);
+    let mut found: Vec<Span> = Vec::new();
+    while let Some(line) = reader.next_line()? {
+        if line.is_blank() || line.is_entry() {
+            continue;
+        }
+        match found.last_mut() {
+            // A log in another format is one part, not one per line.
+            Some(last) if last.start + last.len == line.span.start => last.len += line.span.len,
+            _ => found.push(line.span),
+        }
+    }
+    Ok(found)
+}
 
 /// Whether `path` still leads to the open `file`. Another process can have
 /// renamed or deleted it, and put a different file there.
