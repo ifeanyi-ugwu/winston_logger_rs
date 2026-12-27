@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "winston_transport"
-version = "0.8.0-dev"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "chrono-tz",

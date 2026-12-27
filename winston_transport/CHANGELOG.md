@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 
 - `Queryable` and `Ingestible` traits for reading entries back and accepting batches.
@@ -50,4 +52,5 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** The `transport_adapters` module. `WriterTransport` is now `winston::transports::WriterTransport`. `TransportWriter`, `TransportWriterRef` and `WriterTransportRef` have no replacement.
 - **Breaking:** The `query_dsl` module and its macros. Build filters with `record_filter`.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_transport-v0.7.1...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_transport-v0.8.0...HEAD
+[0.8.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_transport-v0.7.1...winston_transport-v0.8.0

@@ -1,6 +1,6 @@
 [package]
 name = "winston_transport"
-version = "0.8.0-dev"
+version = "0.8.0"
 edition = "2021"
 rust-version.workspace = true
 description = "winston-transport for rust"
