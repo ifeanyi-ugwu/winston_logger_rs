@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Added
 
 - `archive::ship_rotated_files`, which sends rotated files to another transport and deletes them.
@@ -43,4 +45,5 @@ Releases before this file are recorded in the git tags and history.
 
 - A compressed file no longer gets default permissions, which could expose a log that others were not allowed to read.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_daily_rotate_file-v0.4.2...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_daily_rotate_file-v0.5.0...HEAD
+[0.5.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_daily_rotate_file-v0.4.2...winston_daily_rotate_file-v0.5.0
