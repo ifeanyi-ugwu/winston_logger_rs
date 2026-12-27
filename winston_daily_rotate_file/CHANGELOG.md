@@ -19,6 +19,7 @@ Releases before this file are recorded in the git tags and history.
 
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait.
 - **Breaking:** `level` and `format` are removed from the builder. Set them with `LoggerTransport::with_level` and `with_format`.
+- **Breaking:** `build` returns `std::io::Result` instead of `Result<_, String>`, so a caller can tell the causes apart by `ErrorKind`.
 - **Breaking:** A date pattern must include the year, have no path separator and render a date that can be read back from the file name; `build` returns an error otherwise.
 - `max_files` does not count empty files, and empty files of past dates are deleted.
 - Old files are also pruned at startup, not only on rotation.

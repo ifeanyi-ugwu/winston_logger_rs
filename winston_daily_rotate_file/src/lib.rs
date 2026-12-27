@@ -45,7 +45,7 @@
 //! log!(logger, info, "application started", port = 8080);
 //! logger.close();
 //! # std::fs::remove_dir_all(&dir).unwrap();
-//! # Ok::<(), String>(())
+//! # Ok::<(), std::io::Error>(())
 //! ```
 
 pub mod archive;
