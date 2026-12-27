@@ -18,6 +18,8 @@ When you begin editing a crate, bump its version to `x.y.z-dev` in its `Cargo.to
 version = "0.3.1-dev"
 ```
 
+If `[workspace.dependencies]` in the root `Cargo.toml` lists the crate, give its `version` there the same value. `^0.3.0` does not match `0.3.1-dev`, so the workspace stops resolving otherwise.
+
 The pre-push hook will block pushes to branches where a crate has source changes but its version is unchanged from `main`.
 
 When the work is ready to ship, the publish workflow handles stripping the `-dev` suffix, tagging, and publishing to crates.io — you do not do this manually.

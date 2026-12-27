@@ -8,19 +8,7 @@
 # clean (non-pre-release) version the branch has not yet moved past.
 
 MAIN_BRANCH="main"
-CRATES=(
-    logform
-    logmark
-    winston
-    winston_daily_rotate_file
-    winston_file
-    winston_http
-    winston_mongodb
-    winston_proxy_transport
-    winston_streams
-    winston_transport
-    winston_tracing
-)
+cd "$(git rev-parse --show-toplevel)" || exit 1
 
 # Nothing to check if main doesn't exist locally yet.
 if ! git rev-parse --verify "$MAIN_BRANCH" >/dev/null 2>&1; then
@@ -36,7 +24,8 @@ fi
 MERGE_BASE=$(git merge-base HEAD "$MAIN_BRANCH")
 FAILED=0
 
-for crate in "${CRATES[@]}"; do
+for manifest in */Cargo.toml; do
+    crate=${manifest%/Cargo.toml}
     # Check for any changed .rs files in this crate since branching from main.
     CHANGED_SOURCES=$(git diff --name-only "$MERGE_BASE" HEAD -- "${crate}/src" 2>/dev/null)
     [ -z "$CHANGED_SOURCES" ] && continue
@@ -63,6 +52,9 @@ for crate in "${CRATES[@]}"; do
         SUGGESTED="${MAJOR_MINOR}.${NEW_PATCH}-dev"
         echo "error: $crate has source changes but its version is still $BRANCH_VERSION (same as main)"
         echo "       bump it to ${SUGGESTED} in ${crate}/Cargo.toml before pushing"
+        if grep -q "^${crate} *=" Cargo.toml; then
+            echo "       and in [workspace.dependencies] in the root Cargo.toml"
+        fi
         FAILED=1
     fi
 done
