@@ -2,12 +2,12 @@
 name = "winston_mongodb"
 version = "0.6.0-dev"
 edition = "2021"
-rust-version = "1.88"
+rust-version.workspace = true
 description = "winston-mongodb for rust"
-license = "MIT OR Apache-2.0"
-authors = ["ifeanyi ugwu"]
+license.workspace = true
+authors.workspace = true
 keywords = ["winston", "logger", "logging"]
-repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
+repository.workspace = true
 
 [dependencies]
 chrono = { version = "0.4.39", features = ["serde"] }

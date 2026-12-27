@@ -2,11 +2,11 @@
 name = "winston_tracing"
 version = "0.2.0-dev"
 edition = "2021"
-rust-version = "1.88"
+rust-version.workspace = true
 description = "tracing-subscriber Layer for the winston logger"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
-authors = ["ifeanyi ugwu"]
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
 keywords = ["winston", "logger", "logging", "tracing"]
 categories = ["development-tools::debugging"]
 

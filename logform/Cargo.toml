@@ -2,12 +2,12 @@
 name = "logform"
 version = "0.8.0-dev"
 edition = "2021"
-rust-version = "1.88"
+rust-version.workspace = true
 description = "logform for rust"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 documentation = "https://docs.rs/logform"
-repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
-authors = ["ifeanyi ugwu"]
+repository.workspace = true
+authors.workspace = true
 keywords = ["winston", "logging", "format"]
 categories = ["development-tools::debugging"]
 
