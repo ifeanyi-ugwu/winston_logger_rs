@@ -118,4 +118,5 @@ Adapters to WHATWG streams live in [`winston_streams`](https://github.com/ifeany
 
 ## License
 
-MIT
+Licensed under either the [Apache License, Version 2.0](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-APACHE) or the
+[MIT license](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-MIT), at your option.

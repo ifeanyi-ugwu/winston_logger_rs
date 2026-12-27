@@ -185,4 +185,5 @@ API docs: `cargo doc -p winston_mongodb --open`. See
 
 ## License
 
-MIT
+Licensed under either the [Apache License, Version 2.0](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-APACHE) or the
+[MIT license](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-MIT), at your option.

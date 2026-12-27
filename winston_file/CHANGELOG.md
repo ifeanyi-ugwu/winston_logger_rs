@@ -16,6 +16,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** The transport implements the `winston_transport` 0.8 traits. To query it, register it with `LoggerTransport::queryable`.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** `FileTransport::new` returns an `io::Result`, and `FileTransportOptions::filename` is required.

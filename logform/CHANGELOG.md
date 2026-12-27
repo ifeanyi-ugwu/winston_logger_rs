@@ -19,6 +19,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** `Format` is now `Format<In>` with an associated `Out`; `type Input` is gone. Write `impl Format<LogInfo> for T { type Out = LogInfo; .. }`. A format that renders text implements `Finalizer`.
 - **Breaking:** `json`, `simple`, `printf`, `logstash`, `pretty_print` and `cli` no longer write their output into `LogInfo::message`. Applied as a format they return a `FormattedEntry`, with the text in `rendered` and the entry unchanged in `info`. Such a format comes last in a chain.
 - **Breaking:** `LogInfo::meta` is a `Meta` instead of a `HashMap<String, Value>`. `Meta` converts from a `HashMap`.

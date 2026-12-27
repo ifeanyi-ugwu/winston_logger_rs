@@ -19,6 +19,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** `Transport<L>` is redesigned. `log` is `async`, takes `&mut self` and returns a `TransportResult`; a `MEDIUM` constant is required; the entry type defaults to `FormattedEntry`. `query` moves to `Queryable`. `log_batch` is called only when `BATCHED` is `true`.
 - **Breaking:** `LogQuery` is `#[non_exhaustive]`. Build it with `LogQuery::new` or `LogQuery::all` instead of a struct literal.
 - **Breaking:** `LogQuery::filter` takes a `record_filter::Filter`.

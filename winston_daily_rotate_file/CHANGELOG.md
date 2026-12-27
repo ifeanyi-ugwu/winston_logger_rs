@@ -17,6 +17,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait.
 - **Breaking:** `level` and `format` are removed from the builder. Set them with `LoggerTransport::with_level` and `with_format`.
 - **Breaking:** `build` returns `std::io::Result` instead of `Result<_, String>`, so a caller can tell the causes apart by `ErrorKind`.
