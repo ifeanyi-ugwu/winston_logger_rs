@@ -39,17 +39,14 @@ Releases before this file are recorded in the git tags and history.
 - A query time without an offset uses the local offset of the date it names, not the one in force now.
 - Relative query times are no longer a day off when the local and UTC dates differ.
 - A count too large for a query time is an error instead of a panic.
+- A time that does not parse is an error instead of removing that end of the time window.
+- An invalid search term is an error instead of a panic.
+- An unrecognised order is an error instead of selecting descending.
 
 ### Removed
 
 - **Breaking:** `ThreadedTransport` and `BatchedTransport`. The logger runs each transport on its own worker; for bulk writes, set `BATCHED` and override `log_batch`.
 - **Breaking:** The `transport_adapters` module. `WriterTransport` is now `winston::transports::WriterTransport`. `TransportWriter`, `TransportWriterRef` and `WriterTransportRef` have no replacement.
 - **Breaking:** The `query_dsl` module and its macros. Build filters with `record_filter`.
-
-### Fixed
-
-- A time that does not parse is an error instead of removing that end of the time window.
-- An invalid search term is an error instead of a panic.
-- An unrecognised order is an error instead of selecting descending.
 
 [Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_transport-v0.7.1...HEAD
