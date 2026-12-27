@@ -459,14 +459,16 @@ impl DailyRotateFileBuilder {
     ///
     /// # Errors
     ///
-    /// `Filename is required` if none was set. Otherwise `Failed to open log file:`
-    /// followed by the cause: the filename does not end in a UTF-8 file name, the
-    /// [date pattern](DailyRotateFileBuilder::date_pattern) cannot be used, or an I/O
-    /// error resolving a relative path, creating the directory, listing it or creating
-    /// the file. A failed cleanup or retention is reported on stderr and does not fail
-    /// the call.
-    pub fn build(self) -> Result<DailyRotateFile, String> {
-        let filename = self.filename.ok_or("Filename is required")?;
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) if no filename was set, the
+    /// filename does not end in a UTF-8 file name or the
+    /// [date pattern](DailyRotateFileBuilder::date_pattern) cannot be used. Otherwise
+    /// the I/O error from resolving a relative path, creating the directory, listing it
+    /// or creating the file. A failed cleanup or retention is reported on stderr and
+    /// does not fail the call.
+    pub fn build(self) -> std::io::Result<DailyRotateFile> {
+        let filename = self.filename.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "a filename is required")
+        })?;
 
         let options = DailyRotateFileOptions {
             filename,
@@ -478,7 +480,7 @@ impl DailyRotateFileBuilder {
             utc: self.utc,
         };
 
-        DailyRotateFile::new(options).map_err(|e| format!("Failed to open log file: {}", e))
+        DailyRotateFile::new(options)
     }
 }
 

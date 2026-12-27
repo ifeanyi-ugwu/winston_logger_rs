@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use common::{entry, line, messages, names, today, Capture};
@@ -144,4 +145,23 @@ fn the_builder_can_be_named() {
         .unwrap();
     block_on(transport.log(entry("one"))).unwrap();
     assert_eq!(messages(&temp.path().join(today("app.log"))), ["one"]);
+}
+
+#[test]
+fn a_failed_build_reports_the_kind_of_error() {
+    let temp = TempDir::new().unwrap();
+    let kind = |builder: DailyRotateFileBuilder| builder.build().err().map(|e| e.kind());
+
+    assert_eq!(
+        kind(DailyRotateFile::builder()),
+        Some(ErrorKind::InvalidInput)
+    );
+
+    let not_a_directory = temp.path().join("file");
+    std::fs::write(&not_a_directory, "").unwrap();
+    let under_a_file = DailyRotateFile::builder().filename(not_a_directory.join("app.log"));
+    assert!(matches!(
+        kind(under_a_file),
+        Some(found) if found != ErrorKind::InvalidInput
+    ));
 }
