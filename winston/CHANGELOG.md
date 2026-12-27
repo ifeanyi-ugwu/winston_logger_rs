@@ -30,6 +30,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `configure` changes only what the options set. A change of level, format or level table keeps the transports; to remove them, call `clear_transports`. An unset level, format or level table is no longer reset to its default, so set it explicitly if you relied on that. There is no longer a way to have no level filter: name the least severe level instead.
 - **Breaking:** The fields of `LoggerOptions` are private and it is no longer `Clone`. Set them with its methods, and build a new value for each call.
 - **Breaking:** Transports implement the new `Transport` trait; see the `winston_transport` changelog. Use it with the matching releases of the transport crates.
+- **Breaking:** `LogQuery` changed: its setters return `Result` or take new types, it is `#[non_exhaustive]`, and named days in query times mean midnight. See the `winston_transport` changelog.
 - **Breaking:** Only transports registered as queryable are queried. Wrap a file transport in `LoggerTransport::queryable`, or use `queryable_transport` on the builder; `.transport(..)` alone returns no query results.
 - **Breaking:** `query` is async and returns one result per queryable transport instead of one combined `Result`. Use `query_blocking` from synchronous code.
 - **Breaking:** `flush` returns `Result<(), FlushError>` instead of `Result<(), String>`.
