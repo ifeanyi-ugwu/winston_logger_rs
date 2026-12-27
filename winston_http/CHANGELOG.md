@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Added
 
 - `tokio_spawner`, for running the logger's workers on tokio.
@@ -42,4 +44,5 @@ Releases before this file are recorded in the git tags and history.
 
 - Error messages no longer include the URL, which can carry a token.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_http-v0.4.0...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_http-v0.5.0...HEAD
+[0.5.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_http-v0.4.0...winston_http-v0.5.0
