@@ -70,7 +70,7 @@ mod side_file;
 pub use line_reader::Span;
 #[doc(hidden)]
 pub use line_writer::LineWriter;
-#[cfg(any(test, feature = "test-sync-count"))]
+#[cfg(any(test, feature = "_test-sync-count"))]
 #[doc(hidden)]
 pub use line_writer::syncs_on_this_thread;
 #[doc(hidden)]

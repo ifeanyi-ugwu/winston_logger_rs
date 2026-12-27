@@ -9,7 +9,7 @@ repository = "https://github.com/ifeanyi-ugwu/winston_logger_rs"
 
 [features]
 # For the tests of this workspace.
-test-sync-count = []
+_test-sync-count = []
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
