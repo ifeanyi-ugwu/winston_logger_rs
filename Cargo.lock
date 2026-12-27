@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "winston_tracing"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "futures",
  "log",

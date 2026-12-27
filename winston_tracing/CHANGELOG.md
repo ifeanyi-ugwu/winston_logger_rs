@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - `DirectLayer`, which sends events to formats and transports without a `Logger`.
@@ -35,4 +37,5 @@ Releases before this file are recorded in the git tags and history.
 - Events bridged from the `log` crate keep their own target and location.
 - Raising the logger's level at runtime now takes effect for call sites already seen.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_tracing-v0.1.1...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_tracing-v0.2.0...HEAD
+[0.2.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_tracing-v0.1.1...winston_tracing-v0.2.0
