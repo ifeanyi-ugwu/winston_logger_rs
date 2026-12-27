@@ -13,14 +13,12 @@ use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, Transpor
 use crate::file_names::FileNames;
 use crate::log_files::{Claim, LogFiles};
 
-/// What [`DailyRotateFile::new`] takes. [`DailyRotateFile::builder`] fills in
-/// the defaults.
+/// The settings [`DailyRotateFileBuilder`] collects.
 pub struct DailyRotateFileOptions {
     /// Name the files are built from. It may include a directory.
     pub filename: PathBuf,
     /// [strftime pattern](chrono::format::strftime). A new file starts when its
-    /// output changes. It must include the year and every unit from there down to
-    /// the smallest one, and have no path separator.
+    /// output changes.
     pub date_pattern: String,
     /// Files to keep, counting the current one. Empty files are not counted, and
     /// are deleted once their date has passed.
@@ -95,25 +93,7 @@ struct ActiveFile {
 }
 
 impl DailyRotateFile {
-    /// Create the directory if it is missing, and a new file for the current date,
-    /// numbered past every one in use for that date. A relative path is resolved
-    /// against the working directory once, here.
-    ///
-    /// This also removes what an interrupted compression left behind and applies
-    /// `max_files`, so **building a transport can delete old files**. Nothing is
-    /// compressed before a rotation.
-    ///
-    /// Use this in place of the builder when the [`std::io::ErrorKind`] matters.
-    ///
-    /// # Errors
-    ///
-    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) if the filename does not end
-    /// in a UTF-8 file name or the
-    /// [date pattern](DailyRotateFileOptions::date_pattern) cannot be used. Otherwise
-    /// the I/O error from resolving a relative path, creating the directory, listing it
-    /// or creating the file. A failed cleanup or retention is reported on stderr and
-    /// does not fail the call.
-    pub fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
+    fn new(options: DailyRotateFileOptions) -> std::io::Result<Self> {
         let now = Utc::now();
         let (files, file) = LogFiles::open(FileNames::new(&options)?, &now)?;
         if let Err(e) = files.recover() {
@@ -399,9 +379,10 @@ impl DailyRotateFileBuilder {
 
     /// The strftime pattern for the date in the name, `%Y-%m-%d` by default. It also
     /// sets how often a file starts: `%Y-%m-%d_%H` gives one per hour.
-    /// [`DailyRotateFileOptions::date_pattern`] has the rules. In addition, `%p` must
-    /// accompany a 12-hour `%I`, and `%Z` needs [`utc`](Self::utc). A pattern that
-    /// breaks them fails at [`build`](Self::build).
+    /// It must include the year and every unit from there down to the smallest one,
+    /// and have no path separator. `%p` must accompany a 12-hour `%I`, and `%Z` needs
+    /// [`utc`](Self::utc). A pattern that breaks these rules fails at
+    /// [`build`](Self::build).
     pub fn date_pattern<T: Into<String>>(mut self, pattern: T) -> Self {
         self.date_pattern = pattern.into();
         self
@@ -468,13 +449,22 @@ impl DailyRotateFileBuilder {
         self
     }
 
-    /// Create the transport, with the effects of [`DailyRotateFile::new`], which
-    /// include deleting old files.
+    /// Create the directory if it is missing, and a new file for the current date,
+    /// numbered past every one in use for that date. A relative path is resolved
+    /// against the working directory once, here.
+    ///
+    /// This also removes what an interrupted compression left behind and applies
+    /// `max_files`, so **building a transport can delete old files**. Nothing is
+    /// compressed before a rotation.
     ///
     /// # Errors
     ///
     /// `Filename is required` if none was set. Otherwise `Failed to open log file:`
-    /// followed by the cause, for whatever [`DailyRotateFile::new`] returns.
+    /// followed by the cause: the filename does not end in a UTF-8 file name, the
+    /// [date pattern](DailyRotateFileBuilder::date_pattern) cannot be used, or an I/O
+    /// error resolving a relative path, creating the directory, listing it or creating
+    /// the file. A failed cleanup or retention is reported on stderr and does not fail
+    /// the call.
     pub fn build(self) -> Result<DailyRotateFile, String> {
         let filename = self.filename.ok_or("Filename is required")?;
 

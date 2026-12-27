@@ -152,6 +152,7 @@ fn open_content(path: &Path) -> std::io::Result<Box<dyn BufRead + Send>> {
 /// `files_shipped`, `ship_failures` and `delete_failures`, or in none of them if
 /// it was left for the next pass.
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct ShipStats {
     /// Files for which both the ingest and the delete succeeded.
     pub files_shipped: usize,

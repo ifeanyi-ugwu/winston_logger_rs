@@ -488,7 +488,7 @@ mod tests {
 
     #[cfg(unix)]
     fn local_names(dir: &Path, pattern: &str) -> FileNames {
-        FileNames::new(&crate::DailyRotateFileOptions {
+        FileNames::new(&crate::daily_rotate_file::DailyRotateFileOptions {
             filename: dir.join("app.log"),
             date_pattern: pattern.to_owned(),
             max_files: None,
