@@ -5,7 +5,7 @@ run in memory or in a database without changing its meaning.
 
 ```toml
 [dependencies]
-record_filter = "0.1.0-dev"
+record_filter = "0.1"
 serde_json = "1"
 ```
 

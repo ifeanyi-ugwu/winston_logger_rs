@@ -11,7 +11,7 @@ runs for each transport.
 
 ```toml
 [dependencies]
-logform = "0.8.0-dev"
+logform = "0.8"
 ```
 
 Rust 1.88 or later (the oldest release the crate is built with).
