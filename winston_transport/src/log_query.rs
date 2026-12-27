@@ -1,5 +1,6 @@
 use crate::query_time;
 use chrono::{DateTime, Duration, Local, Utc};
+use logform::LogInfo;
 use record_filter::{field, Filter, Pattern};
 use std::fmt;
 use std::str::FromStr;
@@ -277,6 +278,25 @@ impl LogQuery {
         self
     }
 
+    /// Trim `entry` to [`fields`](field@LogQuery::fields), for a source that answers
+    /// queries. Apply it last, after the time window and
+    /// [`predicate`](Self::predicate), since both can use a field that is trimmed
+    /// here.
+    pub fn project(&self, mut entry: LogInfo) -> LogInfo {
+        if self.fields.is_empty() {
+            return entry;
+        }
+        let wanted = |name: &str| self.fields.iter().any(|field| field == name);
+        if !wanted("level") {
+            entry.level.clear();
+        }
+        if !wanted("message") {
+            entry.message.clear();
+        }
+        entry.meta.retain(|key, _| wanted(key));
+        entry
+    }
+
     /// `levels`, `search_term` and `filter` as one filter, to be matched
     /// against an [`EntryView`](crate::EntryView). The time window is left to
     /// the store, which knows where its timestamps are.
@@ -306,6 +326,7 @@ impl Default for LogQuery {
 #[cfg(test)]
 mod test {
     use chrono::{NaiveDate, TimeZone};
+    use serde_json::json;
 
     use super::*;
 
@@ -503,5 +524,29 @@ mod test {
             query2.until.unwrap(),
             Utc.with_ymd_and_hms(2020, 1, 2, 0, 0, 0).unwrap()
         );
+    }
+
+    fn entry() -> LogInfo {
+        LogInfo::new("warn", "disk low")
+            .with_meta("user", json!({"age": 3}))
+            .with_meta("host", "a")
+    }
+
+    #[test]
+    fn project_without_fields_keeps_the_entry() {
+        let kept = LogQuery::all().project(entry());
+        assert_eq!(kept.level, "warn");
+        assert_eq!(kept.message, "disk low");
+        assert_eq!(kept.meta.len(), 2);
+    }
+
+    #[test]
+    fn project_keeps_only_the_listed_names() {
+        let kept = LogQuery::all()
+            .fields(vec!["message", "host", "user.age"])
+            .project(entry());
+        assert_eq!(kept.level, "");
+        assert_eq!(kept.message, "disk low");
+        assert_eq!(kept.meta.keys().collect::<Vec<_>>(), ["host"]);
     }
 }
