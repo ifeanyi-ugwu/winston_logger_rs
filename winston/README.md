@@ -4,8 +4,10 @@
 ![docs.rs](https://img.shields.io/docsrs/winston)
 
 A logging library for Rust modeled on [Winston.js](https://github.com/winstonjs/winston).
-A logger fans each entry out to independent transports, each with its own level,
-format and queue, so a slow or failing destination does not hold up the others.
+A logger fans each entry out to independent transports, each with its own level
+and format. File and network transports also get their own queue and worker, so a
+slow one does not delay the others until its queue fills. A full queue then blocks
+the caller for a file and drops the newest entry for a network service.
 
 ## Install
 
