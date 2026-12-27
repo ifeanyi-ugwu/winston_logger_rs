@@ -17,6 +17,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** Requires `winston` 0.9.
 - **Breaking:** An event field named `level` is stored as `meta_level`, and a span field named `message` as `meta_message`.
 - An error field is one string that includes its sources.

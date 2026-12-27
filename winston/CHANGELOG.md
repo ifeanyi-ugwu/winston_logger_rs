@@ -26,6 +26,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** `configure` takes `LoggerOptions` instead of `Option<LoggerOptions>`. Replace `configure(Some(options))` with `configure(options)` and `configure(None)` with `clear_transports()`.
 - **Breaking:** `configure` changes only what the options set. A change of level, format or level table keeps the transports; to remove them, call `clear_transports`. An unset level, format or level table is no longer reset to its default, so set it explicitly if you relied on that. There is no longer a way to have no level filter: name the least severe level instead.
 - **Breaking:** The fields of `LoggerOptions` are private and it is no longer `Clone`. Set them with its methods, and build a new value for each call.

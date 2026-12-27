@@ -67,4 +67,9 @@ Implement `Backend` to translate the tests a store can decide exactly.
 `Filter::plan` returns that query and the part left to check with
 `Filter::matches`.
 
-Requires Rust 1.88. Licensed under MIT.
+Requires Rust 1.88.
+
+## License
+
+Licensed under either the [Apache License, Version 2.0](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-APACHE) or the
+[MIT license](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-MIT), at your option.

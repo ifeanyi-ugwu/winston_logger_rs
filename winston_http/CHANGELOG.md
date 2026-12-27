@@ -18,6 +18,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** The transport implements the `winston_transport` 0.8 `Transport` trait and needs a tokio runtime with time and IO enabled. Build it inside one, or use `tokio_spawner`. On a current-thread runtime, use `close_async` and `flush_async`.
 - **Breaking:** `build` and `new` return `Result<_, BuildError>` instead of panicking. A URL whose scheme is not `http` or `https` is refused.
 - **Breaking:** `level` and `format` are removed from the builder and options. Set them with `LoggerTransport::with_level` and `with_format`.

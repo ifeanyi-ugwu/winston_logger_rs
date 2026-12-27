@@ -142,4 +142,8 @@ than 16 MiB, even a valid entry. A crash while they are saved can leave a
 `<file>.torn.<pid>-<n>.tmp` file, which nothing reads or deletes.
 
 Requires Rust 1.88. API docs: [docs.rs](https://docs.rs/winston_daily_rotate_file).
-Licensed under MIT.
+
+## License
+
+Licensed under either the [Apache License, Version 2.0](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-APACHE) or the
+[MIT license](https://github.com/ifeanyi-ugwu/winston_logger_rs/blob/main/LICENSE-MIT), at your option.

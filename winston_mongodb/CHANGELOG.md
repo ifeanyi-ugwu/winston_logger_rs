@@ -18,6 +18,7 @@ Releases before this file are recorded in the git tags and history.
 
 ### Changed
 
+- Licensed under `MIT OR Apache-2.0` instead of `MIT` alone. Either license can be chosen.
 - **Breaking:** The transport implements the `winston_transport` 0.8 traits. Build it inside a tokio runtime. To query it, register it with `LoggerTransport::queryable`.
 - **Breaking:** `builder(..).build()` returns a `TransportResult<MongoDBTransport>` with no background task to spawn, and `new` returns the transport without a `Result`.
 - **Breaking:** `MongoDBTransportBuilder::new` is removed. Use `MongoDBTransport::builder`.
