@@ -16,6 +16,7 @@ Releases before this file are recorded in the git tags and history.
 - `TransportError`, which separates permanent errors from ones worth retrying and can carry a delay with `with_retry_after`.
 - `proxy` module to copy entries between transports (`pipe_to_ingest`, `fan_out_to_ingests`, `DrainReceipt`, `content_id`). It replaces the `winston_proxy_transport` crate.
 - `LogQuery::all`, which reads every entry, oldest first.
+- `LogQuery::project`, which trims an entry to the query's `fields`, for a transport that answers queries.
 
 ### Changed
 

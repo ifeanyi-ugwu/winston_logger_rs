@@ -562,7 +562,7 @@ struct Selection {
     residual: Option<Filter>,
     skip: usize,
     remaining: usize,
-    fields: Vec<String>,
+    query: LogQuery,
 }
 
 impl Selection {
@@ -592,7 +592,7 @@ impl Selection {
             residual,
             skip,
             remaining,
-            fields: query.fields.clone(),
+            query: query.clone(),
         })
     }
 
@@ -603,7 +603,7 @@ impl Selection {
                 break;
             };
             let raw = raw.map_err(driver_error)?;
-            let mut entry = document::to_entry(&raw, !self.fields.is_empty())?;
+            let mut entry = document::to_entry(&raw, !self.query.fields.is_empty())?;
             // `_id` is MongoDB's, not part of the entry. `fields` can ask for it.
             let id_in_meta = entry.meta.remove("_id");
             if let Some(residual) = &self.residual {
@@ -616,12 +616,10 @@ impl Selection {
                 continue;
             }
             self.remaining -= 1;
-            if let Some(id) = id_in_meta.filter(|_| self.fields.iter().any(|f| f == "_id")) {
+            if let Some(id) = id_in_meta.filter(|_| self.query.fields.iter().any(|f| f == "_id")) {
                 entry.meta.insert("_id", id);
             }
-            if !self.fields.is_empty() {
-                apply_field_projection(&mut entry, &self.fields);
-            }
+            let entry = self.query.project(entry);
             let id = raw.get("_id").map_err(TransportError::other)?;
             let id = id
                 .map(|id| Bson::try_from(id.to_raw_bson()))
@@ -733,19 +731,6 @@ fn build_find_options(query: &LogQuery) -> FindOptions {
     }
 
     options
-}
-
-fn apply_field_projection(log_info: &mut LogInfo, fields: &[String]) {
-    let normalized: std::collections::HashSet<&String> = fields.iter().collect();
-    if !normalized.contains(&"level".to_string()) {
-        log_info.level.clear();
-    }
-    if !normalized.contains(&"message".to_string()) {
-        log_info.message.clear();
-    }
-    log_info
-        .meta
-        .retain(|k, _| normalized.iter().any(|f| f.as_str() == k));
 }
 
 /// The spawner type [`tokio_spawner`] returns, accepted by `Logger::new_with_spawner`.

@@ -735,11 +735,7 @@ impl QuerySource for FileSource {
             return Ok(None);
         };
         self.remaining -= 1;
-        Ok(Some(if self.query.fields.is_empty() {
-            entry
-        } else {
-            project_fields(entry, &self.query.fields)
-        }))
+        Ok(Some(self.query.project(entry)))
     }
 }
 
@@ -784,27 +780,6 @@ fn within_window(query: &LogQuery, entry: &LogInfo) -> bool {
         }
     }
     true
-}
-
-fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
-    let wanted = |name: &str| fields.iter().any(|field| field == name);
-    LogInfo::from_parts(
-        if wanted("level") {
-            entry.level
-        } else {
-            String::new()
-        },
-        if wanted("message") {
-            entry.message
-        } else {
-            String::new()
-        },
-        entry
-            .meta
-            .into_iter()
-            .filter(|(key, _)| wanted(key))
-            .collect::<logform::Meta>(),
-    )
 }
 
 #[cfg(test)]
