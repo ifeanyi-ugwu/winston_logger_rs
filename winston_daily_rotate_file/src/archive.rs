@@ -11,7 +11,7 @@
 use std::{
     fs::File,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use flate2::read::GzDecoder;
@@ -194,15 +194,6 @@ impl std::fmt::Display for ShipError {
             ShipError::Pipe(e) => write!(f, "pipe: {e}"),
         }
     }
-}
-
-/// Convenience reference to the rotated-files PathBuf list, in case a caller
-/// wants to inspect what would be shipped without actually doing it.
-#[doc(hidden)]
-pub fn list_rotated_for_test(
-    rotation: &DailyRotateRotationHandle,
-) -> std::io::Result<Vec<PathBuf>> {
-    rotation.list_rotated_files()
 }
 
 #[cfg(test)]
