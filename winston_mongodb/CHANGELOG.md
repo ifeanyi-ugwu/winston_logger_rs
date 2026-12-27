@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
 ### Added
 
 - Builder settings `write_timeout`, `retry_window`, `expire_after`, `text_index` and `create_indexes`, and `builder_with_client` for an existing client.
@@ -45,4 +47,5 @@ Releases before this file are recorded in the git tags and history.
 - A `limit` of 0 returns nothing instead of everything.
 - A `limit` above `i64::MAX` no longer cuts the results short or panics, and a `start` above it returns nothing instead of an error.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_mongodb-v0.5.1...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_mongodb-v0.6.0...HEAD
+[0.6.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_mongodb-v0.5.1...winston_mongodb-v0.6.0
