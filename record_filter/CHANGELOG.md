@@ -13,3 +13,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Filters over structured records, built in code or read from JSON, with one meaning whether run in memory or translated for a database.
 - The `Record` trait, for filtering your own types.
+
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/record_filter-v0.1.0...HEAD
+[0.1.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/releases/tag/record_filter-v0.1.0
