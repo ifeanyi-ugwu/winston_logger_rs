@@ -54,7 +54,7 @@
 //! runtime failures [above](#runtime-requirement), are permanent too. Other
 //! failures are transient. No error text contains the URL.
 //!
-//! Each request waits at most the [timeout](HttpTransportOptions::timeout). Once
+//! Each request waits at most the [timeout](HttpTransportBuilder::timeout). Once
 //! [`Retry`](winston_transport::Retry)'s window is spent, every queued batch still
 //! gets one attempt unless a delay the endpoint asked for is still running, so
 //! closing against an endpoint that hangs takes roughly the `Retry` limit plus the
@@ -198,32 +198,6 @@ fn is_permanent_status(status: u16) -> bool {
 
 /// Adjusts the `reqwest` client the transport builds.
 type ConfigureClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>;
-
-/// The settings [`HttpTransport::new`] takes. [`HttpTransport::builder`] fills the
-/// same fields and needs only those that differ from the default.
-#[derive(Clone)]
-pub struct HttpTransportOptions {
-    /// The endpoint every entry is POSTed to, as an absolute `http` or `https` URL.
-    /// Redirects are not followed, so give the final address. Credentials in the URL
-    /// (`https://user:password@host`) are sent as basic authentication, unless
-    /// [`headers`](HttpTransportOptions::headers) sets `Authorization`.
-    pub url: String,
-    /// Headers sent with every request, such as an API key. `Content-Type` is
-    /// `application/json` unless this map sets its own, which is then the only one
-    /// sent. Names and values are not checked at build: an invalid one makes every
-    /// write fail with a permanent error. An `Authorization` entry replaces the
-    /// credentials in the URL.
-    pub headers: Option<HashMap<String, String>>,
-    /// Timeout for each request. Defaults to 10 seconds. It is applied after
-    /// [`configure_client`](HttpTransportOptions::configure_client), so a timeout
-    /// set there is replaced.
-    pub timeout: Option<Duration>,
-    /// Adjusts the client before it is built, for a private CA, a proxy or a
-    /// connection pool setting. The transport then turns redirects off and sets
-    /// the timeout, replacing whatever the closure chose for either. The type is
-    /// `reqwest` 0.12's, so the caller needs that version.
-    pub configure_client: Option<ConfigureClient>,
-}
 
 /// What a request needs, cheap to clone into a spawned task or an ingest handle.
 #[derive(Clone)]
@@ -405,51 +379,6 @@ impl Error for BuildError {
 }
 
 impl HttpTransport {
-    /// Builds a transport from `options`. [`builder`](Self::builder) reaches the same
-    /// result.
-    ///
-    /// Nothing is sent. The transport keeps the tokio runtime that is current, if
-    /// there is one. None is needed for this call; see the
-    /// [runtime requirement](crate#runtime-requirement).
-    ///
-    /// # Errors
-    ///
-    /// A [`BuildError`] if the URL is empty, does not parse or is not `http` or
-    /// `https`, or if the client cannot be built.
-    pub fn new(options: HttpTransportOptions) -> Result<Self, BuildError> {
-        if options.url.is_empty() {
-            return Err(BuildError::MissingUrl);
-        }
-        let url =
-            reqwest::Url::parse(&options.url).map_err(|e| BuildError::InvalidUrl(e.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            // The scheme is left out of the reason: in `user:password@host` it is the user name.
-            return Err(BuildError::InvalidUrl(
-                "it must start with http:// or https://".to_string(),
-            ));
-        }
-        let mut client = ClientBuilder::new();
-        if let Some(configure) = &options.configure_client {
-            client = configure(client);
-        }
-        // A followed redirect turns the POST into a GET without its body, so
-        // redirects stay off whatever the closure chose.
-        let client = client
-            .redirect(redirect::Policy::none())
-            .timeout(options.timeout.unwrap_or(DEFAULT_TIMEOUT))
-            .build()
-            .map_err(|e| BuildError::Client(e.without_url()))?;
-
-        Ok(Self {
-            sender: Sender {
-                client,
-                url: options.url,
-                headers: options.headers,
-                runtime: Arc::new(Mutex::new(Handle::try_current().ok())),
-            },
-        })
-    }
-
     /// Starts a builder. Only [`url`](HttpTransportBuilder::url) is required.
     pub fn builder() -> HttpTransportBuilder {
         HttpTransportBuilder::new()
@@ -499,7 +428,10 @@ impl DynIngestHandle for HttpIngestHandle {
 /// Settings for an [`HttpTransport`], from [`HttpTransport::builder`]. Nothing is
 /// checked until [`build`](Self::build).
 pub struct HttpTransportBuilder {
-    options: HttpTransportOptions,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    timeout: Option<Duration>,
+    configure_client: Option<ConfigureClient>,
 }
 
 impl Default for HttpTransportBuilder {
@@ -514,25 +446,31 @@ impl HttpTransportBuilder {
     /// [`HttpTransport::builder`].
     pub fn new() -> Self {
         Self {
-            options: HttpTransportOptions {
-                url: String::new(),
-                headers: None,
-                timeout: None,
-                configure_client: None,
-            },
+            url: String::new(),
+            headers: None,
+            timeout: None,
+            configure_client: None,
         }
     }
 
-    /// Sets the [endpoint](HttpTransportOptions::url). Required.
+    /// Sets the endpoint every entry is POSTed to, as an absolute `http` or `https`
+    /// URL. Required. Redirects are not followed, so give the final address.
+    /// Credentials in the URL (`https://user:password@host`) are sent as basic
+    /// authentication, unless [`headers`](Self::headers) sets `Authorization`.
     pub fn url(mut self, url: &str) -> Self {
-        self.options.url = url.to_string();
+        self.url = url.to_string();
         self
     }
 
-    /// Sets the [headers](HttpTransportOptions::headers) of every request. A second
-    /// call replaces the whole map.
+    /// Sets headers to send with every request, such as an API key. A second call
+    /// replaces the whole map.
+    ///
+    /// `Content-Type` is `application/json` unless this map sets its own, which is
+    /// then the only one sent. Names and values are not checked at build: an
+    /// invalid one makes every write fail with a permanent error. An
+    /// `Authorization` entry replaces the credentials in the URL.
     pub fn headers(mut self, headers: HashMap<String, String>) -> Self {
-        self.options.headers = Some(headers);
+        self.headers = Some(headers);
         self
     }
 
@@ -543,7 +481,7 @@ impl HttpTransportBuilder {
     /// [errors](crate#errors). The endpoint may have stored the entries of a request
     /// that timed out.
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.options.timeout = Some(timeout);
+        self.timeout = Some(timeout);
         self
     }
 
@@ -561,6 +499,8 @@ impl HttpTransportBuilder {
     /// # }
     /// ```
     ///
+    /// The closure's type is `reqwest` 0.12's, so the caller needs that version.
+    ///
     /// Redirects stay off and the timeout is the transport's, whatever `configure`
     /// sets for them. [`build`](HttpTransportBuilder::build) returns
     /// [`BuildError::Client`] if the configured client cannot be built.
@@ -568,16 +508,54 @@ impl HttpTransportBuilder {
         mut self,
         configure: impl Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static,
     ) -> Self {
-        self.options.configure_client = Some(Arc::new(configure));
+        self.configure_client = Some(Arc::new(configure));
         self
     }
 
     /// Builds the transport, or says why it cannot be built.
     ///
-    /// The URL needs an `http` or `https` scheme. `localhost:8080/logs` is
-    /// refused, because it parses with `localhost` as its scheme.
+    /// Nothing is sent. The transport keeps the tokio runtime that is current, if
+    /// there is one. None is needed for this call; see the
+    /// [runtime requirement](crate#runtime-requirement).
+    ///
+    /// # Errors
+    ///
+    /// A [`BuildError`] if the URL is unset or empty, does not parse or is not
+    /// `http` or `https`, or if the client cannot be built.
+    /// `localhost:8080/logs` is refused, because it parses with `localhost` as
+    /// its scheme.
     pub fn build(self) -> Result<HttpTransport, BuildError> {
-        HttpTransport::new(self.options)
+        if self.url.is_empty() {
+            return Err(BuildError::MissingUrl);
+        }
+        let url =
+            reqwest::Url::parse(&self.url).map_err(|e| BuildError::InvalidUrl(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            // The scheme is left out of the reason: in `user:password@host` it is the user name.
+            return Err(BuildError::InvalidUrl(
+                "it must start with http:// or https://".to_string(),
+            ));
+        }
+        let mut client = ClientBuilder::new();
+        if let Some(configure) = &self.configure_client {
+            client = configure(client);
+        }
+        // A followed redirect turns the POST into a GET without its body, so
+        // redirects stay off whatever the closure chose.
+        let client = client
+            .redirect(redirect::Policy::none())
+            .timeout(self.timeout.unwrap_or(DEFAULT_TIMEOUT))
+            .build()
+            .map_err(|e| BuildError::Client(e.without_url()))?;
+
+        Ok(HttpTransport {
+            sender: Sender {
+                client,
+                url: self.url,
+                headers: self.headers,
+                runtime: Arc::new(Mutex::new(Handle::try_current().ok())),
+            },
+        })
     }
 }
 
