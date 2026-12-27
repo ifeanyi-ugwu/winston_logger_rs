@@ -12,3 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Adapters between `winston` transports and WHATWG streams: `TransportSink`, `SinkTransport`, `readable` and `transform_stream`.
+
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_streams-v0.1.0...HEAD
+[0.1.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/releases/tag/winston_streams-v0.1.0
