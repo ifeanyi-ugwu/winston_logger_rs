@@ -1,6 +1,6 @@
 use crate::query_time;
 use chrono::{DateTime, Duration, Local, Utc};
-use logform::{LogInfo, Meta};
+use logform::LogInfo;
 use record_filter::{field, Filter, Pattern};
 use std::fmt;
 use std::str::FromStr;
@@ -279,23 +279,22 @@ impl LogQuery {
     }
 
     /// Trim `entry` to [`fields`](field@LogQuery::fields), for a source that answers
-    /// queries. Apply it after [`predicate`](Self::predicate), which can use a
-    /// field that is trimmed here.
-    pub fn project(&self, entry: LogInfo) -> LogInfo {
+    /// queries. Apply it last, after the time window and
+    /// [`predicate`](Self::predicate), since both can use a field that is trimmed
+    /// here.
+    pub fn project(&self, mut entry: LogInfo) -> LogInfo {
         if self.fields.is_empty() {
             return entry;
         }
         let wanted = |name: &str| self.fields.iter().any(|field| field == name);
-        let keep = |name: &str, value: String| if wanted(name) { value } else { String::new() };
-        LogInfo::from_parts(
-            keep("level", entry.level),
-            keep("message", entry.message),
-            entry
-                .meta
-                .into_iter()
-                .filter(|(key, _)| wanted(key))
-                .collect::<Meta>(),
-        )
+        if !wanted("level") {
+            entry.level.clear();
+        }
+        if !wanted("message") {
+            entry.message.clear();
+        }
+        entry.meta.retain(|key, _| wanted(key));
+        entry
     }
 
     /// `levels`, `search_term` and `filter` as one filter, to be matched
@@ -327,6 +326,7 @@ impl Default for LogQuery {
 #[cfg(test)]
 mod test {
     use chrono::{NaiveDate, TimeZone};
+    use serde_json::json;
 
     use super::*;
 
@@ -525,12 +525,6 @@ mod test {
             Utc.with_ymd_and_hms(2020, 1, 2, 0, 0, 0).unwrap()
         );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
     fn entry() -> LogInfo {
         LogInfo::new("warn", "disk low")
