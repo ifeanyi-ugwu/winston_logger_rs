@@ -521,19 +521,14 @@ mod tests {
     /// before assertions.
     fn drive<F, Fut>(transport: DailyRotateFile, body: F)
     where
-        F: FnOnce(
-            whatwg_streams::WritableStreamDefaultWriter<
-                FormattedEntry,
-                TransportSink<DailyRotateFile>,
-            >,
-        ) -> Fut,
+        F: FnOnce(whatwg_streams::WritableStreamDefaultWriter<FormattedEntry>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(64))
             .spawn(thread_spawner);
         futures::executor::block_on(async {
-            let (_locked, writer) = stream.get_writer().expect("get_writer");
+            let writer = stream.get_writer();
             body(writer).await;
         });
     }

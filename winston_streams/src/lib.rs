@@ -17,10 +17,9 @@ use std::pin::Pin;
 
 use logform::{FormattedEntry, LogInfo};
 use whatwg_streams::{
-    CountQueuingStrategy, DefaultStream, Locked, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult, TransformStream,
-    TransformStreamDefaultController, Transformer, Unlocked, WritableSink, WritableStream,
-    WritableStreamDefaultController, WritableStreamDefaultWriter,
+    CountQueuingStrategy, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+    WritableSink, WritableStream, WritableStreamDefaultController, WritableStreamDefaultWriter,
 };
 use winston_transport::{
     DynQuerySource, Format, Medium, Transport, TransportError, TransportResult,
@@ -61,7 +60,7 @@ where
         written.map_err(stream_error)
     }
 
-    async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+    async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
         self.0.flush().await.map_err(stream_error)
     }
 
@@ -111,29 +110,27 @@ impl ReadableSource<LogInfo> for BoxedQuerySource {
 ///
 /// The adapter is [`Medium::Local`], so a full queue blocks the caller. Override
 /// it with `LoggerTransport::with_overflow_policy` for a remote sink.
-pub struct SinkTransport<S: WritableSink<E>, E: Send + 'static = FormattedEntry> {
-    _lock: WritableStream<E, S, Locked>,
-    writer: WritableStreamDefaultWriter<E, S>,
+pub struct SinkTransport<E: Send + 'static = FormattedEntry> {
+    writer: WritableStreamDefaultWriter<E>,
 }
 
-impl<E: Send + 'static, S: WritableSink<E>> SinkTransport<S, E> {
+impl<E: Send + 'static> SinkTransport<E> {
     /// Start `sink` on `spawn`, the same kind of spawner you give a `Logger`.
-    pub fn new<F, R>(sink: S, spawn: F) -> Self
+    pub fn new<S, F, R>(sink: S, spawn: F) -> Self
     where
+        S: WritableSink<E>,
         F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> R,
     {
         let stream = WritableStream::builder(sink).spawn(spawn);
-        let (_lock, writer) = stream
-            .get_writer()
-            .expect("a new stream has no writer lock");
-        Self { _lock, writer }
+        Self {
+            writer: stream.get_writer(),
+        }
     }
 }
 
-impl<E, S> Transport<E> for SinkTransport<S, E>
+impl<E> Transport<E> for SinkTransport<E>
 where
     E: Send + 'static,
-    S: WritableSink<E> + Sync,
 {
     const MEDIUM: Medium = Medium::Local;
 
@@ -187,7 +184,7 @@ where
 }
 
 /// The stream type [`readable`] returns.
-pub type LogStream = ReadableStream<LogInfo, BoxedQuerySource, DefaultStream, Unlocked>;
+pub type LogStream = ReadableStream<LogInfo>;
 
 /// Entries the stream reads ahead of its consumer.
 const READ_AHEAD: usize = 64;
@@ -239,7 +236,7 @@ mod tests {
         let source =
             VecSource(vec![LogInfo::new("info", "a"), LogInfo::new("info", "b")].into_iter());
         let stream = readable(Box::new(source), thread_spawner);
-        let (_locked, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         let got = futures::executor::block_on(async {
             let mut out = Vec::new();
@@ -325,7 +322,7 @@ mod tests {
             store: Arc::clone(&store),
         }))
         .spawn(thread_spawner);
-        let (_locked, writer) = stream.get_writer().unwrap();
+        let writer = stream.get_writer();
 
         futures::executor::block_on(async {
             writer.write(LogInfo::new("info", "kept")).await.unwrap();
@@ -343,7 +340,7 @@ mod tests {
             store: Arc::clone(&store),
         }))
         .spawn(thread_spawner);
-        let (_locked, writer) = stream.get_writer().unwrap();
+        let writer = stream.get_writer();
 
         futures::executor::block_on(async {
             writer.write(LogInfo::new("info", "kept")).await.unwrap();
@@ -370,8 +367,8 @@ mod tests {
     #[test]
     fn a_format_runs_as_a_transform_stream() {
         let (readable, writable) = transform_stream(Upper, thread_spawner).split();
-        let (_w_lock, writer) = writable.get_writer().unwrap();
-        let (_r_lock, reader) = readable.get_reader().unwrap();
+        let writer = writable.get_writer();
+        let reader = readable.get_reader();
 
         // Write and read together: the readable side buffers little, so a
         // writer that finishes first would wait on a reader that never starts.
@@ -400,7 +397,7 @@ mod tests {
         let stream = WritableStream::builder(TransportSink(capture.clone()))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(thread_spawner);
-        let (_locked, writer) = stream.get_writer().unwrap();
+        let writer = stream.get_writer();
 
         futures::executor::block_on(async {
             for m in ["x", "y", "z"] {

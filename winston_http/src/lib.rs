@@ -747,7 +747,7 @@ mod tests {
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
 
         let log = timestamp()
             .transform(LogInfo::new("info", "Test single log"))
@@ -1191,7 +1191,7 @@ mod tests {
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(test_spawner);
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
 
         writer.write(entry("a")).await.expect("write");
         writer.close().await.expect("close");

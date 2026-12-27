@@ -245,12 +245,7 @@ mod tests {
     /// against the writer, then closes so rotation/flush completes.
     fn drive<F, Fut>(transport: DailyRotateFile, body: F)
     where
-        F: FnOnce(
-            whatwg_streams::WritableStreamDefaultWriter<
-                FormattedEntry,
-                TransportSink<DailyRotateFile>,
-            >,
-        ) -> Fut,
+        F: FnOnce(whatwg_streams::WritableStreamDefaultWriter<FormattedEntry>) -> Fut,
         Fut: Future<Output = ()>,
     {
         // Re-borrow the spawner because Fn-not-FnOnce traverses ownership.
@@ -260,7 +255,7 @@ mod tests {
                 std::thread::spawn(move || futures::executor::block_on(fut));
             });
         futures::executor::block_on(async {
-            let (_locked, writer) = stream.get_writer().expect("get_writer");
+            let writer = stream.get_writer();
             body(writer).await;
         });
     }
