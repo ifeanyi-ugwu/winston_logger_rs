@@ -4241,7 +4241,7 @@ dependencies = [
 
 [[package]]
 name = "winston_streams"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "futures",
  "logform",

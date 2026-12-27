@@ -1,6 +1,6 @@
 [package]
 name = "winston_streams"
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 description = "WHATWG streams adapters for winston transports"
