@@ -24,7 +24,7 @@ When the work is ready to ship, the publish workflow handles stripping the `-dev
 
 ## Publishing
 
-Releases are triggered via the [Publish workflow](.github/workflows/publish.yml) on GitHub Actions. Select the crate and version level (`patch`, `minor`, `major`, or `release` to finalize a `-dev` version).
+Releases are triggered via the [Publish workflow](.github/workflows/publish.yml) on GitHub Actions. Select the crate and version level. A `-dev` version takes `release`, or `rc` for a trial release. `patch`, `minor` and `major` are for a single crate on a released version.
 
 ## Changelog
 

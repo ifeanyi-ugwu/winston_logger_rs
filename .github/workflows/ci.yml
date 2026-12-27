@@ -25,6 +25,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # A workspace dependency without a version is dropped from the published
+      # manifest, and the packaged tests that use it do not compile.
+      - name: Check that workspace dependencies carry a version
+        run: |
+          set -o pipefail
+          bad=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish != []) | .name as $n | .dependencies[] | select(.path != null and .req == "*") | "\($n) -> \(.name)"')
+          if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
+
       - name: Build
         run: cargo build --workspace --all-features
 
