@@ -19,10 +19,8 @@ tokio = { version = "1", features = ["rt"] }
 winston_transport.workspace = true
 
 [dev-dependencies]
-# Workspace crates are path only, so that publishing this crate does not wait
-# on its tests' dependencies.
-winston = { path = "../winston" }
+winston.workspace = true
 futures.workspace = true
 whatwg_streams.workspace = true
-winston_streams = { path = "../winston_streams" }
+winston_streams.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }

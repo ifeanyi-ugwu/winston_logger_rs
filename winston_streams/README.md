@@ -11,6 +11,9 @@ depend on streams; this crate connects the two at the edge.
 winston_streams = "0.1"
 ```
 
+It requires exactly `whatwg_streams` 0.1.0-alpha.12, since a later alpha can change
+the stream types. A direct dependency on `whatwg_streams` has to use that version.
+
 ## What it provides
 
 | Item | Direction |

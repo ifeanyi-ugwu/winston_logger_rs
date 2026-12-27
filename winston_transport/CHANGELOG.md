@@ -20,6 +20,7 @@ Releases before this file are recorded in the git tags and history.
 ### Changed
 
 - **Breaking:** `Transport<L>` is redesigned. `log` is `async`, takes `&mut self` and returns a `TransportResult`; a `MEDIUM` constant is required; the entry type defaults to `FormattedEntry`. `query` moves to `Queryable`. `log_batch` is called only when `BATCHED` is `true`.
+- **Breaking:** `LogQuery` is `#[non_exhaustive]`. Build it with `LogQuery::new` or `LogQuery::all` instead of a struct literal.
 - **Breaking:** `LogQuery::filter` takes a `record_filter::Filter`.
 - **Breaking:** `LogQuery::from`, `until` and `search_term` return a `Result`.
 - **Breaking:** `LogQuery::order` takes an `Order`, which no longer converts from text or integers. Parse text with `str::parse`.
@@ -29,7 +30,7 @@ Releases before this file are recorded in the git tags and history.
 - **Breaking:** `now`, `today`, `yesterday` and `tomorrow` no longer combine with other terms in a query time. Write `now -1 hour` as `-1 hour`, and `yesterday 2 hours` as `-1 day 2 hours`.
 - **Breaking:** In a query time, the count follows `last` and `next`: `last 2 weeks`, not `2 last weeks`.
 - Words in query times are accepted in any case.
-- **Breaking:** In query times, `today`, `yesterday` and `tomorrow` are the local midnight that starts that day, and a weekday name is the most recent such day. Use `now` or `1 day ago` for the old meaning of `today` and `yesterday`.
+- **Breaking:** In query times, `today`, `yesterday` and `tomorrow` are the local midnight that starts that day, and a weekday name is the most recent such day. Use `now` or `1 day ago` for the old meaning of `today` and `yesterday`. `until("today")` leaves today out; use `until("now")` to include it.
 - The minimum supported Rust version is 1.88.
 
 ### Fixed

@@ -3935,9 +3935,9 @@ dependencies = [
 
 [[package]]
 name = "whatwg_streams"
-version = "0.1.0-alpha.11"
+version = "0.1.0-alpha.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b784e92e79a6abd53026d8184388cf276c5d4702f7d5cdc892768f3903149ca"
+checksum = "f5aa8ae36371c28489d7eb60e468e6a61e8908b7cd604cb5f454c1ae6155a65e"
 dependencies = [
  "bytes",
  "futures",
@@ -4161,7 +4161,9 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tokio",
+ "whatwg_streams",
  "winston_file",
+ "winston_streams",
  "winston_transport",
 ]
 
@@ -4244,7 +4246,6 @@ dependencies = [
  "futures",
  "logform",
  "whatwg_streams",
- "winston",
  "winston_transport",
 ]
 

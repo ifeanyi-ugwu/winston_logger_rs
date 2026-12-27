@@ -880,7 +880,7 @@ mod tests {
                 tokio::spawn(fut);
             });
 
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
         writer
             .write(fe("info", "writes_through_writable_stream"))
             .await
@@ -1171,7 +1171,7 @@ mod tests {
             .spawn(|fut| {
                 tokio::spawn(fut);
             });
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
         for i in 0..3 {
             writer
                 .write(fe("info", format!("query_streams_results {i}")))
@@ -1195,7 +1195,7 @@ mod tests {
                 tokio::spawn(fut);
             });
 
-        let (_locked_r, reader) = read_stream.get_reader().expect("get_reader");
+        let reader = read_stream.get_reader();
         let mut collected = Vec::new();
         while let Some(entry) = reader.read().await.expect("read") {
             collected.push(entry);

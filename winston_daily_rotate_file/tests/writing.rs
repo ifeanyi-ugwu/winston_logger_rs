@@ -7,7 +7,7 @@ use common::{entry, line, messages, names, today, Capture};
 use futures::executor::block_on;
 use tempfile::TempDir;
 use winston_daily_rotate_file::{
-    archive::ship_rotated_files, DailyRotateFile, DailyRotateFileBuilder, DailyRotateFileOptions,
+    archive::ship_rotated_files, DailyRotateFile, DailyRotateFileBuilder,
 };
 use winston_transport::{Ingestible, LogInfo, Transport};
 
@@ -135,19 +135,13 @@ fn a_failed_rotation_keeps_writing_to_the_open_file_and_is_retried() {
 }
 
 #[test]
-fn a_transport_can_be_built_from_options() {
+fn the_builder_can_be_named() {
     let temp = TempDir::new().unwrap();
-    let _builder: DailyRotateFileBuilder = DailyRotateFile::builder();
-    let options = DailyRotateFileOptions {
-        filename: temp.path().join("app.log"),
-        date_pattern: "%Y-%m-%d".to_owned(),
-        max_files: None,
-        max_size: None,
-        dirname: None,
-        zipped_archive: false,
-        utc: false,
-    };
-    let mut transport = DailyRotateFile::new(options).unwrap();
+    let builder: DailyRotateFileBuilder = DailyRotateFile::builder();
+    let mut transport = builder
+        .filename(temp.path().join("app.log"))
+        .build()
+        .unwrap();
     block_on(transport.log(entry("one"))).unwrap();
     assert_eq!(messages(&temp.path().join(today("app.log"))), ["one"]);
 }

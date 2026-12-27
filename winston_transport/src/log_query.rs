@@ -29,6 +29,7 @@ use std::str::FromStr;
 /// # Ok::<(), winston_transport::QueryError>(())
 /// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LogQuery {
     /// Earliest timestamp, inclusive. `None` sets no lower bound. When either bound
     /// is set, an entry without a readable `timestamp` in its meta is left out.

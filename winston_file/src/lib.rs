@@ -70,7 +70,7 @@ mod side_file;
 pub use line_reader::Span;
 #[doc(hidden)]
 pub use line_writer::LineWriter;
-#[cfg(any(test, feature = "test-sync-count"))]
+#[cfg(any(test, feature = "_test-sync-count"))]
 #[doc(hidden)]
 pub use line_writer::syncs_on_this_thread;
 #[doc(hidden)]
@@ -918,7 +918,7 @@ mod tests {
             .spawn(thread_spawner);
 
         futures::executor::block_on(async {
-            let (_locked, writer) = stream.get_writer().expect("get_writer");
+            let writer = stream.get_writer();
             writer.write(json_log("info", "alpha")).await.unwrap();
             writer.write(json_log("warn", "beta")).await.unwrap();
             writer.close().await.unwrap();
@@ -946,7 +946,7 @@ mod tests {
                 .spawn(thread_spawner);
 
             futures::executor::block_on(async {
-                let (_locked, writer) = stream.get_writer().expect("get_writer");
+                let writer = stream.get_writer();
                 writer.write(json_log("info", "first")).await.unwrap();
                 writer.write(json_log("error", "second")).await.unwrap();
                 writer.write(json_log("info", "third")).await.unwrap();
@@ -966,7 +966,7 @@ mod tests {
         let read_stream = readable(source, thread_spawner);
 
         let collected: Vec<LogInfo> = futures::executor::block_on(async {
-            let (_locked, reader) = read_stream.get_reader().expect("get_reader");
+            let reader = read_stream.get_reader();
             let mut out = Vec::new();
             while let Some(entry) = reader.read().await.expect("read") {
                 out.push(entry);
@@ -998,7 +998,7 @@ mod tests {
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(thread_spawner);
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
 
         // Phase 1: write two entries, then rotate.
         futures::executor::block_on(async {
@@ -1017,7 +1017,7 @@ mod tests {
         let drain_stream = readable(drain_source, thread_spawner);
 
         let drained: Vec<LogInfo> = futures::executor::block_on(async {
-            let (_locked_r, reader) = drain_stream.get_reader().expect("get_reader");
+            let reader = drain_stream.get_reader();
             let mut out = Vec::new();
             while let Some(entry) = reader.read().await.expect("read") {
                 out.push(entry);
@@ -1069,7 +1069,7 @@ mod tests {
         let stream = WritableStream::builder(TransportSink(transport))
             .strategy(CountQueuingStrategy::new(8))
             .spawn(thread_spawner);
-        let (_locked, writer) = stream.get_writer().expect("get_writer");
+        let writer = stream.get_writer();
         futures::executor::block_on(async {
             writer.write(json_log("info", "stranded")).await.unwrap();
         });
