@@ -9,6 +9,8 @@ Releases before this file are recorded in the git tags and history.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### Added
 
 - `FileTransportBuilder::try_build`, which returns open errors instead of panicking.
@@ -38,4 +40,5 @@ Releases before this file are recorded in the git tags and history.
 - Entries are no longer written to a file that has been deleted or renamed by something else; the path is opened again (Unix).
 - Buffered entries are no longer lost when the process is killed.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_file-v0.3.1...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_file-v0.4.0...HEAD
+[0.4.0]: https://github.com/ifeanyi-ugwu/winston_logger_rs/compare/winston_file-v0.3.1...winston_file-v0.4.0

@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "winston_file"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dateparser",
