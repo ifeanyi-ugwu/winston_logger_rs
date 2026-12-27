@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use winston_file::{is_at, is_deleted, is_in_place, report, LineWriter};
+use winston_file::shared::{is_at, is_deleted, is_in_place, LineWriter};
 use winston_transport::{DynIngestHandle, Ingestible, Medium, Transport, TransportResult};
 
 use crate::file_names::FileNames;
 use crate::log_files::{Claim, LogFiles};
+use crate::report;
 
 /// The settings [`DailyRotateFileBuilder`] collects.
 pub struct DailyRotateFileOptions {
@@ -772,10 +773,10 @@ mod tests {
             .expect("build transport");
         let handle = transport.ingest_handle();
 
-        let before = winston_file::syncs_on_this_thread();
+        let before = winston_file::shared::syncs_on_this_thread();
         futures::executor::block_on(handle.ingest(vec![LogInfo::new("info", "one")])).unwrap();
 
-        assert_eq!(winston_file::syncs_on_this_thread() - before, 1);
+        assert_eq!(winston_file::shared::syncs_on_this_thread() - before, 1);
     }
 
     /// A sync per chunk and one per rotation. A single sync at the end would
@@ -793,10 +794,10 @@ mod tests {
         let handle = transport.ingest_handle();
         let batch = ["one", "two", "three"].map(|m| LogInfo::new("info", m));
 
-        let before = winston_file::syncs_on_this_thread();
+        let before = winston_file::shared::syncs_on_this_thread();
         futures::executor::block_on(handle.ingest(batch.into())).unwrap();
 
-        assert_eq!(winston_file::syncs_on_this_thread() - before, 5);
+        assert_eq!(winston_file::shared::syncs_on_this_thread() - before, 5);
     }
 
     /// Verifies that `rotation_handle().list_rotated_files()` returns every

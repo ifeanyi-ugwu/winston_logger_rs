@@ -10,7 +10,6 @@ use std::io::{self, ErrorKind, Write};
 /// cut is completed rather than run into another.
 /// [`append_all`](Self::append_all) reports the failure and keeps only the
 /// newline that ends the cut line.
-#[doc(hidden)]
 pub struct LineWriter<W: Write = File> {
     out: W,
     unwritten: Vec<u8>,
@@ -97,7 +96,6 @@ thread_local! {
 
 /// Syncs completed by this thread. A test has no other way to see one.
 #[cfg(any(test, feature = "_test-sync-count"))]
-#[doc(hidden)]
 pub fn syncs_on_this_thread() -> usize {
     SYNCS.get()
 }

@@ -54,3 +54,10 @@ mod file_names;
 mod log_files;
 
 pub use daily_rotate_file::{DailyRotateFile, DailyRotateFileBuilder, DailyRotateRotationHandle};
+
+/// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
+/// is a pipe nobody reads any more, which must not take logging down with it.
+fn report(message: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}

@@ -7,9 +7,10 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use parking_lot::Mutex;
-use winston_file::{create_beside, is_at, report};
+use winston_file::shared::{create_beside, is_at};
 
 use crate::file_names::{FileNames, GeneratedName};
+use crate::report;
 
 /// The files of one transport on disk, shared by the live writer and the
 /// rotation handles.

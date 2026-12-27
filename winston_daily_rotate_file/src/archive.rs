@@ -15,7 +15,8 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use winston_file::{non_entry_lines, set_aside, FileSource};
+use winston_file::shared::{non_entry_lines, set_aside};
+use winston_file::FileSource;
 use winston_transport::{proxy::pipe_to_ingest, DynIngestHandle, LogQuery};
 
 use crate::DailyRotateRotationHandle;

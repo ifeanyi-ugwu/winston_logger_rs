@@ -21,7 +21,6 @@ pub struct Line<'a> {
     pub text: Option<&'a [u8]>,
 }
 
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub start: u64,

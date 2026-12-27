@@ -13,7 +13,6 @@ const MAX_SIDE_FILES: u32 = 1000;
 /// Fails if anything is at `path`, a symlink included: a name that can be
 /// predicted must not lead a write out of the log directory. The check and the
 /// creation are one system call, so nothing can be put there in between.
-#[doc(hidden)]
 pub fn create_beside(path: &Path, log: &Metadata) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -41,7 +40,6 @@ pub fn create_beside(path: &Path, log: &Metadata) -> io::Result<File> {
 /// Saving the same parts again changes nothing, so a caller that is interrupted
 /// can start over. The name appears only once the copy is complete. A process
 /// that is killed while copying leaves a `<path>.torn.<pid>-<n>.tmp` file.
-#[doc(hidden)]
 pub fn set_aside<R: Read>(
     path: &Path,
     open: impl Fn() -> io::Result<R>,

@@ -67,70 +67,18 @@ mod line_writer;
 mod side_file;
 
 #[doc(hidden)]
-pub use line_reader::Span;
-#[doc(hidden)]
-pub use line_writer::LineWriter;
-#[cfg(any(test, feature = "_test-sync-count"))]
-#[doc(hidden)]
-pub use line_writer::syncs_on_this_thread;
-#[doc(hidden)]
-pub use side_file::{create_beside, set_aside};
+pub mod shared;
 
 pub use line_reader::MAX_LINE;
 use line_reader::{Line, LineReader};
+use line_writer::LineWriter;
+use shared::{is_deleted, is_in_place, non_entry_lines};
+use side_file::set_aside;
 
 /// Write a problem to stderr. Unlike `eprintln!` this does not panic when stderr
 /// is a pipe nobody reads any more, which must not take logging down with it.
-#[doc(hidden)]
-pub fn report(message: std::fmt::Arguments) {
+fn report(message: std::fmt::Arguments) {
     let _ = writeln!(io::stderr(), "{message}");
-}
-
-/// Whether `path` still leads to the open `file`. Another process can have
-/// renamed or deleted it, and put a different file there.
-#[doc(hidden)]
-#[cfg(unix)]
-pub fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    let there = match std::fs::metadata(path) {
-        Ok(there) => there,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let open = file.metadata()?;
-    Ok((there.dev(), there.ino()) == (open.dev(), open.ino()))
-}
-
-#[doc(hidden)]
-#[cfg(not(unix))]
-pub fn is_at(_file: &File, path: &Path) -> io::Result<bool> {
-    path.try_exists()
-}
-
-/// Whether nothing leads to `file` any more, so that what is written to it is
-/// lost.
-#[doc(hidden)]
-#[cfg(unix)]
-pub fn is_deleted(file: &File) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    Ok(file.metadata()?.nlink() == 0)
-}
-
-#[doc(hidden)]
-#[cfg(not(unix))]
-pub fn is_deleted(_file: &File) -> io::Result<bool> {
-    Ok(false)
-}
-
-/// Whether writes to `file` can still be found through `path`.
-///
-/// If `path` cannot be read, for example because its directory became
-/// unreadable, that depends on whether the file itself still exists.
-#[doc(hidden)]
-pub fn is_in_place(file: &File, path: &Path) -> io::Result<bool> {
-    is_at(file, path).or_else(|_| is_deleted(file).map(|deleted| !deleted))
 }
 
 /// What [`FileTransport::new`] takes. [`FileTransport::builder`] is the other way
@@ -579,24 +527,6 @@ impl FileDrain {
     }
 }
 
-/// The parts of a log that hold neither entries nor blank lines.
-#[doc(hidden)]
-pub fn non_entry_lines(log: impl BufRead) -> io::Result<Vec<Span>> {
-    let mut reader = LineReader::new(log);
-    let mut found: Vec<Span> = Vec::new();
-    while let Some(line) = reader.next_line()? {
-        if line.is_blank() || line.is_entry() {
-            continue;
-        }
-        match found.last_mut() {
-            // A log in another format is one part, not one per line.
-            Some(last) if last.start + last.len == line.span.start => last.len += line.span.len,
-            _ => found.push(line.span),
-        }
-    }
-    Ok(found)
-}
-
 impl Line<'_> {
     fn is_blank(&self) -> bool {
         self.text.is_some_and(|text| text.trim_ascii().is_empty())
@@ -880,6 +810,7 @@ fn project_fields(entry: LogInfo, fields: &[String]) -> LogInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::syncs_on_this_thread;
     use logform::{FinalizeExt, json, timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use whatwg_streams::{CountQueuingStrategy, WritableStream};
